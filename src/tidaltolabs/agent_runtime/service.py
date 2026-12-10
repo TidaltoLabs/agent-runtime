@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import uuid
 from collections.abc import AsyncIterator
 from typing import Any
@@ -14,6 +15,7 @@ from tidaltolabs.agent_protocol import (
     ContentDeltaPayload,
     SseEventFrame,
     TextBlock,
+    format_sse_frame,
 )
 
 from tidaltolabs.agent_runtime.artifacts import ArtifactStore
@@ -53,6 +55,8 @@ class AgentSessionService:
         artifacts: ArtifactStore,
         history_limit: int = 40,
         artifact_ttl_seconds: int | None = None,
+        auto_compact_history: bool = True,
+        compactor_slot: str = "chat.compactor",
     ) -> None:
         self.app = app
         self.broker = broker
@@ -60,6 +64,8 @@ class AgentSessionService:
         self.task_ledger = task_ledger
         self.artifacts = artifacts
         self._history_limit = history_limit
+        self._auto_compact_history = auto_compact_history
+        self._compactor_slot = compactor_slot
         self.jobs = AsyncJobManager(
             task_ledger=task_ledger,
             artifacts=artifacts,
@@ -153,6 +159,28 @@ class AgentSessionService:
                             )
                         ],
                     )
+                if self._auto_compact_history and final_text:
+                    with contextlib.suppress(Exception):
+                        all_msgs = await self.conversations.get_messages(
+                            conv.conversation_uid,
+                            limit=max(self._history_limit * 2, 100),
+                        )
+                        all_history = _canonical_to_history_dicts(all_msgs)
+                        latest_conv = await self.conversations.get_conversation(conv.conversation_uid)
+                        existing_summary = (
+                            latest_conv.rolling_summary if latest_conv is not None else conv.rolling_summary
+                        )
+                        outcome = await self.app.compaction.maybe_compact_history(
+                            llm=self.app.llm,
+                            compactor_slot=self._compactor_slot,
+                            existing_summary=existing_summary,
+                            history=all_history,
+                        )
+                        if outcome.compacted and outcome.summary:
+                            await self.conversations.update_conversation(
+                                conv.conversation_uid,
+                                rolling_summary=outcome.summary,
+                            )
 
             try:
                 async for frame in self.app.run_turn(
@@ -206,6 +234,11 @@ class AgentSessionService:
         """订阅或断点续流回放指定 run 的全部事件帧。"""
         async for frame in self.broker.subscribe(run_id, after_seq=after_seq):
             yield frame
+
+    async def stream_sse(self, run_id: str, *, after_seq: int = 0) -> AsyncIterator[str]:
+        """按标准 SSE 文本帧格式订阅或断点续流回放指定 run 的事件流。"""
+        async for frame in self.stream_run(run_id, after_seq=after_seq):
+            yield format_sse_frame(frame.event, frame.payload)
 
     async def cancel_run(self, run_id: str) -> bool:
         """取消正在进行的流式运行。"""

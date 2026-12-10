@@ -38,7 +38,10 @@ from tidaltolabs.agent_runtime.stores import (
     TaskLedgerStore,
 )
 
+__version__ = "0.1.0"
+
 __all__ = [
+    "__version__",
     "AgentSessionService",
     "ArtifactSecurityError",
     "ArtifactStore",

@@ -88,6 +88,7 @@ class _MemRunState:
         self.cond = asyncio.Condition()
         self.task: asyncio.Task[None] | None = None
         self.cancel_requested = False
+        self.started = False
 
 
 class InMemoryRunBroker:
@@ -130,6 +131,7 @@ class InMemoryRunBroker:
         return rid
 
     async def _drive_run(self, state: _MemRunState, runner_factory: RunnerFactory) -> None:
+        state.started = True
         rid = state.meta.run_id
         saw_terminal = False
         try:
@@ -262,6 +264,26 @@ class InMemoryRunBroker:
         state.cancel_requested = True
         if state.task and not state.task.done():
             state.task.cancel()
+        if not state.started:
+            # 后台任务尚未进入 _drive_run try 块时即被取消，直接补充终态避免订阅方无限等待
+            seq = state.meta.last_seq + 1
+            await self._append_frame_direct(
+                state,
+                SseEventFrame(
+                    event="error",
+                    seq=seq,
+                    payload=ErrorPayload(
+                        seq=seq,
+                        error_code="RUN_CANCELLED",
+                        message="运行已取消",
+                        retryable=False,
+                    ),
+                ),
+            )
+            await self._finish_run(state, status="cancelled")
+            async with self._lock:
+                if self._active_by_conv.get(state.meta.conversation_uid) == run_id:
+                    self._active_by_conv.pop(state.meta.conversation_uid, None)
         return True
 
     async def is_cancelled(self, run_id: str) -> bool:
