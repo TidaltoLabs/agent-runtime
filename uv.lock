@@ -1174,28 +1174,40 @@ wheels = [
 [[package]]
 name = "tidaltolabs-agent-core"
 version = "0.1.0"
-source = { git = "https://github.com/TidaltoLabs/agent-core.git?branch=main#504709d0406dc664b4d51143d63a8dcafdbbf0bf" }
+source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "httpx" },
     { name = "tidaltolabs-agent-llm" },
     { name = "tidaltolabs-agent-protocol" },
 ]
+sdist = { url = "https://files.pythonhosted.org/packages/1e/6f/1a3eac99cbc45051be98d77906a51fa90e719548bf91584ca543af045320/tidaltolabs_agent_core-0.1.0.tar.gz", hash = "sha256:848be7c68f0d5ddd1b2da673ecd0d3d25964384c32c822662f60b5826f7441d7", size = 128878, upload-time = "2026-12-10T08:05:55.434Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/04/3d/a5de4e871ab42b492bb61c127bb277912ab53135a835e3b3d813078c49cd/tidaltolabs_agent_core-0.1.0-py3-none-any.whl", hash = "sha256:f0a74972ad705d707e3f2ee90e32fa56b53cf98ddfc36f60e804d9af6db00248", size = 41963, upload-time = "2026-12-10T08:05:54.334Z" },
+]
 
 [[package]]
 name = "tidaltolabs-agent-llm"
 version = "0.1.0"
-source = { git = "https://github.com/TidaltoLabs/agent-llm.git?branch=main#e526965a458059bac852a50dd405ab7c7c8b353f" }
+source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "httpx" },
     { name = "pyyaml" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/01/09/05899f4030e2dde5ddbd6ae336fc62be5abc3fd407c9329d79f1e7f5c838/tidaltolabs_agent_llm-0.1.0.tar.gz", hash = "sha256:4e7275752eba56e4184de509275ca5b90a60c534dca7f8ee902dbf168b3f5b63", size = 113556, upload-time = "2026-12-10T08:04:10.821Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/b1/7d/d4a9625f5736d7276f76872bc8d69f161641e5bd34731e96b007d03d1d97/tidaltolabs_agent_llm-0.1.0-py3-none-any.whl", hash = "sha256:9d7a4dd0bf49c7a8814d6f51a3676aeba53dc00df3a825feca40ef8cacad07c5", size = 48952, upload-time = "2026-12-10T08:04:09.595Z" },
 ]
 
 [[package]]
 name = "tidaltolabs-agent-protocol"
 version = "0.1.0"
-source = { git = "https://github.com/TidaltoLabs/agent-protocol.git?subdirectory=python&branch=main#7b33210bc8a6d119c66a8c9e813d014c158c3d06" }
+source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "pydantic" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/24/e4/38b993b323335dad985e2b7b33f50eafb98abd7f7ac85142a156fc53bab4/tidaltolabs_agent_protocol-0.1.0.tar.gz", hash = "sha256:5a1d6cebfba9611f3683b51b57a03315fb395983cd37653b7d3c89d0aa2a2700", size = 88164, upload-time = "2026-12-10T08:04:34.612Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/66/db/212e538424f2f6821963a5c6bcdb0d9512bd9f0140868de2514e7d26ba37/tidaltolabs_agent_protocol-0.1.0-py3-none-any.whl", hash = "sha256:185a54240f43beebd5b1bc2e506a74032da8612dea0e2567636cb8c6d51f7869", size = 14802, upload-time = "2026-12-10T08:04:33.44Z" },
 ]
 
 [[package]]
@@ -1241,8 +1253,8 @@ requires-dist = [
     { name = "redis", marker = "extra == 'dev'", specifier = ">=5.0" },
     { name = "redis", marker = "extra == 'redis'", specifier = ">=5.0" },
     { name = "ruff", marker = "extra == 'dev'", specifier = ">=0.8" },
-    { name = "tidaltolabs-agent-core", git = "https://github.com/TidaltoLabs/agent-core.git?branch=main" },
-    { name = "tidaltolabs-agent-protocol", git = "https://github.com/TidaltoLabs/agent-protocol.git?subdirectory=python&branch=main" },
+    { name = "tidaltolabs-agent-core", specifier = ">=0.1.0" },
+    { name = "tidaltolabs-agent-protocol", specifier = ">=0.1.0" },
 ]
 provides-extras = ["redis", "fastapi", "dev"]
 
