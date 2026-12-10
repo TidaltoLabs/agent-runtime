@@ -1,0 +1,281 @@
+"""产物存储端口（ArtifactStore）、内存参考实现与本地文件系统安全适配器。"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import re
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Protocol
+
+from pydantic import BaseModel
+from tidaltolabs.agent_protocol import ArtifactRef
+
+from tidaltolabs.agent_runtime.errors import ArtifactSecurityError
+
+_SAFE_SEGMENT_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+
+
+def _utc_now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def _validate_segment(val: str, *, field_name: str) -> str:
+    """校验路径段，防止目录穿越与非法分隔符。"""
+    cleaned = val.strip()
+    if not cleaned or cleaned in {".", ".."} or "/" in cleaned or "\\" in cleaned:
+        raise ArtifactSecurityError(f"非法 {field_name}: {val!r}")
+    if not _SAFE_SEGMENT_RE.match(cleaned):
+        raise ArtifactSecurityError(f"{field_name} 包含不允许的字符: {val!r}")
+    return cleaned
+
+
+def _sanitize_filename(filename: str) -> str:
+    """保留可读文件名并剥离任何目录成分。"""
+    base = Path(filename.replace("\\", "/")).name.strip()
+    if not base or base in {".", ".."}:
+        return "artifact.bin"
+    return re.sub(r"[^A-Za-z0-9._\-\u4e00-\u9fff]", "_", base)
+
+
+class StoredArtifactRecord(BaseModel):
+    """包含归属者元数据的存储索引记录。"""
+
+    ref: ArtifactRef
+    owner_id: str | None = None
+    created_at: datetime
+
+
+class ArtifactStore(Protocol):
+    """异步产出物归档、隔离读取与 TTL 清理端口协议。"""
+
+    async def save(
+        self,
+        artifact_uid: str,
+        filename: str,
+        mime_type: str,
+        content: bytes,
+        *,
+        scope: str = "default",
+        owner_id: str | None = None,
+        ttl_seconds: int | None = None,
+    ) -> ArtifactRef: ...
+
+    async def read_bytes(
+        self,
+        storage_key: str,
+        *,
+        expected_owner_id: str | None = None,
+    ) -> tuple[ArtifactRef, bytes]: ...
+
+    async def get_ref(self, artifact_uid: str) -> ArtifactRef | None: ...
+
+    async def delete(self, storage_key: str) -> bool: ...
+
+    async def purge_expired(self, now: datetime | None = None) -> int: ...
+
+
+class InMemoryArtifactStore:
+    """内存产物存储实现，支持归属隔离校验与 TTL 过期清理。"""
+
+    def __init__(self) -> None:
+        self._lock = asyncio.Lock()
+        self._by_key: dict[str, tuple[StoredArtifactRecord, bytes]] = {}
+        self._uid_to_key: dict[str, str] = {}
+
+    async def save(
+        self,
+        artifact_uid: str,
+        filename: str,
+        mime_type: str,
+        content: bytes,
+        *,
+        scope: str = "default",
+        owner_id: str | None = None,
+        ttl_seconds: int | None = None,
+    ) -> ArtifactRef:
+        safe_scope = _validate_segment(scope, field_name="scope")
+        safe_uid = _validate_segment(artifact_uid, field_name="artifact_uid")
+        safe_name = _sanitize_filename(filename)
+        storage_key = f"{safe_scope}/{safe_uid}/{safe_name}"
+        now = _utc_now()
+        expires_at = now + timedelta(seconds=ttl_seconds) if ttl_seconds and ttl_seconds > 0 else None
+        ref = ArtifactRef(
+            artifact_uid=safe_uid,
+            filename=safe_name,
+            mime_type=mime_type,
+            size_bytes=len(content),
+            storage_key=storage_key,
+            expires_at=expires_at,
+        )
+        rec = StoredArtifactRecord(ref=ref, owner_id=owner_id, created_at=now)
+        async with self._lock:
+            self._by_key[storage_key] = (rec, bytes(content))
+            self._uid_to_key[safe_uid] = storage_key
+        return ref
+
+    async def read_bytes(
+        self,
+        storage_key: str,
+        *,
+        expected_owner_id: str | None = None,
+    ) -> tuple[ArtifactRef, bytes]:
+        async with self._lock:
+            item = self._by_key.get(storage_key)
+        if item is None:
+            raise FileNotFoundError(f"产物不存在: {storage_key}")
+        rec, data = item
+        if expected_owner_id is not None and rec.owner_id is not None and rec.owner_id != expected_owner_id:
+            raise ArtifactSecurityError("无权读取其他用户的产物。")
+        if rec.ref.expires_at is not None and rec.ref.expires_at <= _utc_now():
+            raise FileNotFoundError(f"产物已过期: {storage_key}")
+        return rec.ref, data
+
+    async def get_ref(self, artifact_uid: str) -> ArtifactRef | None:
+        async with self._lock:
+            key = self._uid_to_key.get(artifact_uid)
+            if key is None:
+                return None
+            item = self._by_key.get(key)
+            return item[0].ref if item else None
+
+    async def delete(self, storage_key: str) -> bool:
+        async with self._lock:
+            item = self._by_key.pop(storage_key, None)
+            if item is None:
+                return False
+            self._uid_to_key.pop(item[0].ref.artifact_uid, None)
+            return True
+
+    async def purge_expired(self, now: datetime | None = None) -> int:
+        cutoff = now or _utc_now()
+        removed = 0
+        async with self._lock:
+            expired_keys = [
+                k
+                for k, (rec, _) in self._by_key.items()
+                if rec.ref.expires_at is not None and rec.ref.expires_at <= cutoff
+            ]
+            for k in expired_keys:
+                item = self._by_key.pop(k)
+                self._uid_to_key.pop(item[0].ref.artifact_uid, None)
+                removed += 1
+        return removed
+
+
+class LocalFsArtifactStore:
+    """基于本地目录的产物存储实现（严格防止路径穿越与支持 TTL 清理）。"""
+
+    def __init__(self, root_dir: str | Path) -> None:
+        self._root = Path(root_dir).resolve()
+        self._root.mkdir(parents=True, exist_ok=True)
+        self._lock = asyncio.Lock()
+
+    def _resolve_safe_path(self, storage_key: str) -> Path:
+        if not storage_key or storage_key.startswith("/") or storage_key.startswith("\\"):
+            raise ArtifactSecurityError(f"非法 storage_key: {storage_key!r}")
+        parts = storage_key.replace("\\", "/").split("/")
+        if any(p in {"", ".", ".."} for p in parts):
+            raise ArtifactSecurityError(f"检测到路径穿越成分: {storage_key!r}")
+        candidate = (self._root / Path(*parts)).resolve()
+        try:
+            candidate.relative_to(self._root)
+        except ValueError as exc:
+            raise ArtifactSecurityError(f"目标路径越界: {storage_key!r}") from exc
+        return candidate
+
+    def _meta_path(self, data_path: Path) -> Path:
+        return data_path.with_name(f"{data_path.name}.meta.json")
+
+    async def save(
+        self,
+        artifact_uid: str,
+        filename: str,
+        mime_type: str,
+        content: bytes,
+        *,
+        scope: str = "default",
+        owner_id: str | None = None,
+        ttl_seconds: int | None = None,
+    ) -> ArtifactRef:
+        safe_scope = _validate_segment(scope, field_name="scope")
+        safe_uid = _validate_segment(artifact_uid, field_name="artifact_uid")
+        safe_name = _sanitize_filename(filename)
+        storage_key = f"{safe_scope}/{safe_uid}/{safe_name}"
+        target = self._resolve_safe_path(storage_key)
+
+        now = _utc_now()
+        expires_at = now + timedelta(seconds=ttl_seconds) if ttl_seconds and ttl_seconds > 0 else None
+        ref = ArtifactRef(
+            artifact_uid=safe_uid,
+            filename=safe_name,
+            mime_type=mime_type,
+            size_bytes=len(content),
+            storage_key=storage_key,
+            expires_at=expires_at,
+        )
+        rec = StoredArtifactRecord(ref=ref, owner_id=owner_id, created_at=now)
+        meta_path = self._meta_path(target)
+
+        async with self._lock:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(content)
+            meta_path.write_text(rec.model_dump_json(by_alias=True), encoding="utf-8")
+        return ref
+
+    async def read_bytes(
+        self,
+        storage_key: str,
+        *,
+        expected_owner_id: str | None = None,
+    ) -> tuple[ArtifactRef, bytes]:
+        target = self._resolve_safe_path(storage_key)
+        meta_path = self._meta_path(target)
+        async with self._lock:
+            if not target.is_file() or not meta_path.is_file():
+                raise FileNotFoundError(f"产物不存在: {storage_key}")
+            rec = StoredArtifactRecord.model_validate_json(meta_path.read_text(encoding="utf-8"))
+            if expected_owner_id is not None and rec.owner_id is not None and rec.owner_id != expected_owner_id:
+                raise ArtifactSecurityError("无权读取其他用户的产物。")
+            if rec.ref.expires_at is not None and rec.ref.expires_at <= _utc_now():
+                raise FileNotFoundError(f"产物已过期: {storage_key}")
+            return rec.ref, target.read_bytes()
+
+    async def get_ref(self, artifact_uid: str) -> ArtifactRef | None:
+        safe_uid = _validate_segment(artifact_uid, field_name="artifact_uid")
+        async with self._lock:
+            for meta in self._root.glob(f"*/{safe_uid}/*.meta.json"):
+                rec = StoredArtifactRecord.model_validate_json(meta.read_text(encoding="utf-8"))
+                return rec.ref
+        return None
+
+    async def delete(self, storage_key: str) -> bool:
+        target = self._resolve_safe_path(storage_key)
+        meta_path = self._meta_path(target)
+        async with self._lock:
+            existed = target.exists() or meta_path.exists()
+            if target.exists():
+                target.unlink()
+            if meta_path.exists():
+                meta_path.unlink()
+            return existed
+
+    async def purge_expired(self, now: datetime | None = None) -> int:
+        cutoff = now or _utc_now()
+        removed = 0
+        async with self._lock:
+            for meta_path in list(self._root.rglob("*.meta.json")):
+                try:
+                    raw = json.loads(meta_path.read_text(encoding="utf-8"))
+                    rec = StoredArtifactRecord.model_validate(raw)
+                except Exception:
+                    continue
+                if rec.ref.expires_at is not None and rec.ref.expires_at <= cutoff:
+                    data_path = self._resolve_safe_path(rec.ref.storage_key)
+                    if data_path.exists():
+                        data_path.unlink()
+                    if meta_path.exists():
+                        meta_path.unlink()
+                    removed += 1
+        return removed

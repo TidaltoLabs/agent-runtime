@@ -1,0 +1,427 @@
+"""会话、消息历史与异步任务账本存储端口及内存参考实现。"""
+
+from __future__ import annotations
+
+import asyncio
+from datetime import datetime, timezone
+from typing import Any, Protocol
+
+from pydantic import BaseModel, ConfigDict, Field
+from pydantic.alias_generators import to_camel
+from tidaltolabs.agent_protocol import ArtifactRef, AsyncTaskRecord, CanonicalMessage, TaskStatus
+
+
+def _utc_now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+class ConversationRecord(BaseModel):
+    """会话元信息记录。"""
+
+    model_config = ConfigDict(alias_generator=to_camel, populate_by_name=True)
+
+    conversation_uid: str
+    user_id: str | int
+    principal: str | None = None
+    mode: str = "default"
+    title: str = "新对话"
+    group_name: str | None = None
+    rolling_summary: str | None = None
+    message_count: int = 0
+    metadata: dict[str, Any] = Field(default_factory=dict)
+    created_at: datetime = Field(default_factory=_utc_now)
+    updated_at: datetime = Field(default_factory=_utc_now)
+
+
+class ConversationStore(Protocol):
+    """会话 CRUD、游标消息读取、摘要保存与异步交付卡片幂等回写端口。"""
+
+    async def create_conversation(
+        self,
+        conversation_uid: str,
+        *,
+        user_id: str | int,
+        mode: str = "default",
+        title: str = "新对话",
+        principal: str | None = None,
+        group_name: str | None = None,
+        metadata: dict[str, Any] | None = None,
+    ) -> ConversationRecord: ...
+
+    async def get_conversation(
+        self,
+        conversation_uid: str,
+        *,
+        user_id: str | int | None = None,
+    ) -> ConversationRecord | None: ...
+
+    async def list_conversations(
+        self,
+        user_id: str | int,
+        *,
+        mode: str | None = None,
+        group_name: str | None = None,
+        limit: int = 50,
+        offset: int = 0,
+    ) -> list[ConversationRecord]: ...
+
+    async def update_conversation(
+        self,
+        conversation_uid: str,
+        *,
+        title: str | None = None,
+        group_name: str | None = None,
+        rolling_summary: str | None = None,
+        metadata: dict[str, Any] | None = None,
+    ) -> ConversationRecord | None: ...
+
+    async def append_messages(
+        self,
+        conversation_uid: str,
+        messages: list[CanonicalMessage],
+    ) -> int: ...
+
+    async def get_messages(
+        self,
+        conversation_uid: str,
+        *,
+        after_seq: int = 0,
+        limit: int = 100,
+    ) -> list[CanonicalMessage]: ...
+
+    async def delete_conversation(self, conversation_uid: str) -> bool: ...
+
+    async def append_delivery_message_atomic(
+        self,
+        conversation_uid: str,
+        message: CanonicalMessage,
+        task_uid: str,
+    ) -> bool: ...
+
+
+class InMemoryConversationStore:
+    """线程/协程安全的内存会话存储，支持按 task_uid 幂等交付卡片回写。"""
+
+    def __init__(self) -> None:
+        self._lock = asyncio.Lock()
+        self._conversations: dict[str, ConversationRecord] = {}
+        self._messages: dict[str, list[CanonicalMessage]] = {}
+        self._delivered_tasks: set[tuple[str, str]] = set()
+
+    async def create_conversation(
+        self,
+        conversation_uid: str,
+        *,
+        user_id: str | int,
+        mode: str = "default",
+        title: str = "新对话",
+        principal: str | None = None,
+        group_name: str | None = None,
+        metadata: dict[str, Any] | None = None,
+    ) -> ConversationRecord:
+        now = _utc_now()
+        rec = ConversationRecord(
+            conversation_uid=conversation_uid,
+            user_id=user_id,
+            principal=principal,
+            mode=mode,
+            title=title,
+            group_name=group_name,
+            metadata=dict(metadata or {}),
+            created_at=now,
+            updated_at=now,
+        )
+        async with self._lock:
+            self._conversations[conversation_uid] = rec
+            self._messages.setdefault(conversation_uid, [])
+        return rec.model_copy(deep=True)
+
+    async def get_conversation(
+        self,
+        conversation_uid: str,
+        *,
+        user_id: str | int | None = None,
+    ) -> ConversationRecord | None:
+        async with self._lock:
+            rec = self._conversations.get(conversation_uid)
+            if rec is None:
+                return None
+            if user_id is not None and str(rec.user_id) != str(user_id):
+                return None
+            return rec.model_copy(deep=True)
+
+    async def list_conversations(
+        self,
+        user_id: str | int,
+        *,
+        mode: str | None = None,
+        group_name: str | None = None,
+        limit: int = 50,
+        offset: int = 0,
+    ) -> list[ConversationRecord]:
+        async with self._lock:
+            items = [c for c in self._conversations.values() if str(c.user_id) == str(user_id)]
+            if mode is not None:
+                items = [c for c in items if c.mode == mode]
+            if group_name is not None:
+                items = [c for c in items if c.group_name == group_name]
+            items.sort(key=lambda c: c.updated_at, reverse=True)
+            sliced = items[offset : offset + limit]
+            return [c.model_copy(deep=True) for c in sliced]
+
+    async def update_conversation(
+        self,
+        conversation_uid: str,
+        *,
+        title: str | None = None,
+        group_name: str | None = None,
+        rolling_summary: str | None = None,
+        metadata: dict[str, Any] | None = None,
+    ) -> ConversationRecord | None:
+        async with self._lock:
+            rec = self._conversations.get(conversation_uid)
+            if rec is None:
+                return None
+            if title is not None:
+                rec.title = title
+            if group_name is not None:
+                rec.group_name = group_name
+            if rolling_summary is not None:
+                rec.rolling_summary = rolling_summary
+            if metadata is not None:
+                rec.metadata.update(metadata)
+            rec.updated_at = _utc_now()
+            return rec.model_copy(deep=True)
+
+    async def append_messages(
+        self,
+        conversation_uid: str,
+        messages: list[CanonicalMessage],
+    ) -> int:
+        if not messages:
+            return 0
+        async with self._lock:
+            rec = self._conversations.get(conversation_uid)
+            buf = self._messages.setdefault(conversation_uid, [])
+            buf.extend(m.model_copy(deep=True) for m in messages)
+            if rec is not None:
+                rec.message_count = len(buf)
+                rec.updated_at = _utc_now()
+            return len(buf)
+
+    async def get_messages(
+        self,
+        conversation_uid: str,
+        *,
+        after_seq: int = 0,
+        limit: int = 100,
+    ) -> list[CanonicalMessage]:
+        async with self._lock:
+            buf = self._messages.get(conversation_uid, [])
+            start = max(0, after_seq)
+            return [m.model_copy(deep=True) for m in buf[start : start + limit]]
+
+    async def delete_conversation(self, conversation_uid: str) -> bool:
+        async with self._lock:
+            existed = conversation_uid in self._conversations or conversation_uid in self._messages
+            self._conversations.pop(conversation_uid, None)
+            self._messages.pop(conversation_uid, None)
+            self._delivered_tasks = {pair for pair in self._delivered_tasks if pair[0] != conversation_uid}
+            return existed
+
+    async def append_delivery_message_atomic(
+        self,
+        conversation_uid: str,
+        message: CanonicalMessage,
+        task_uid: str,
+    ) -> bool:
+        """在同一锁/事务内按 (conversation_uid, task_uid) 幂等写入异步交付卡片。"""
+        async with self._lock:
+            key = (conversation_uid, task_uid)
+            if key in self._delivered_tasks:
+                return False
+            self._delivered_tasks.add(key)
+            buf = self._messages.setdefault(conversation_uid, [])
+            buf.append(message.model_copy(deep=True))
+            rec = self._conversations.get(conversation_uid)
+            if rec is not None:
+                rec.message_count = len(buf)
+                rec.updated_at = _utc_now()
+            return True
+
+
+class TaskLedgerStore(Protocol):
+    """异步长任务状态机与进度账本端口协议。"""
+
+    async def create_task(self, record: AsyncTaskRecord) -> AsyncTaskRecord: ...
+
+    async def get_task(self, task_uid: str) -> AsyncTaskRecord | None: ...
+
+    async def list_tasks(
+        self,
+        *,
+        conversation_uid: str | None = None,
+        status: TaskStatus | None = None,
+        limit: int = 50,
+    ) -> list[AsyncTaskRecord]: ...
+
+    async def update_task_progress(
+        self,
+        task_uid: str,
+        *,
+        status: TaskStatus | None = None,
+        stage: str | None = None,
+        progress_pct: int | None = None,
+        summary_payload: dict[str, Any] | None = None,
+    ) -> AsyncTaskRecord: ...
+
+    async def complete_task(
+        self,
+        task_uid: str,
+        *,
+        artifact: ArtifactRef | None = None,
+        summary_payload: dict[str, Any] | None = None,
+    ) -> AsyncTaskRecord: ...
+
+    async def fail_task(
+        self,
+        task_uid: str,
+        *,
+        error_message: str,
+        status: TaskStatus = "failed",
+    ) -> AsyncTaskRecord: ...
+
+    async def mark_interrupted_running_tasks(self) -> int: ...
+
+
+class InMemoryTaskLedgerStore:
+    """内存异步任务账本实现。"""
+
+    def __init__(self) -> None:
+        self._lock = asyncio.Lock()
+        self._tasks: dict[str, AsyncTaskRecord] = {}
+
+    async def create_task(self, record: AsyncTaskRecord) -> AsyncTaskRecord:
+        now = _utc_now()
+        stored = record.model_copy(
+            update={
+                "created_at": record.created_at or now,
+                "updated_at": record.updated_at or now,
+            },
+            deep=True,
+        )
+        async with self._lock:
+            self._tasks[stored.task_uid] = stored
+        return stored.model_copy(deep=True)
+
+    async def get_task(self, task_uid: str) -> AsyncTaskRecord | None:
+        async with self._lock:
+            rec = self._tasks.get(task_uid)
+            return rec.model_copy(deep=True) if rec else None
+
+    async def list_tasks(
+        self,
+        *,
+        conversation_uid: str | None = None,
+        status: TaskStatus | None = None,
+        limit: int = 50,
+    ) -> list[AsyncTaskRecord]:
+        async with self._lock:
+            items = list(self._tasks.values())
+            if conversation_uid is not None:
+                items = [t for t in items if t.conversation_uid == conversation_uid]
+            if status is not None:
+                items = [t for t in items if t.status == status]
+            items.sort(key=lambda t: t.created_at or _utc_now(), reverse=True)
+            return [t.model_copy(deep=True) for t in items[:limit]]
+
+    async def update_task_progress(
+        self,
+        task_uid: str,
+        *,
+        status: TaskStatus | None = None,
+        stage: str | None = None,
+        progress_pct: int | None = None,
+        summary_payload: dict[str, Any] | None = None,
+    ) -> AsyncTaskRecord:
+        async with self._lock:
+            rec = self._tasks.get(task_uid)
+            if rec is None:
+                raise KeyError(f"任务不存在: {task_uid}")
+            merged_summary = dict(rec.summary_payload)
+            if summary_payload:
+                merged_summary.update(summary_payload)
+            updated = rec.model_copy(
+                update={
+                    "status": status if status is not None else rec.status,
+                    "stage": stage if stage is not None else rec.stage,
+                    "progress_pct": progress_pct if progress_pct is not None else rec.progress_pct,
+                    "summary_payload": merged_summary,
+                    "updated_at": _utc_now(),
+                }
+            )
+            self._tasks[task_uid] = updated
+            return updated.model_copy(deep=True)
+
+    async def complete_task(
+        self,
+        task_uid: str,
+        *,
+        artifact: ArtifactRef | None = None,
+        summary_payload: dict[str, Any] | None = None,
+    ) -> AsyncTaskRecord:
+        async with self._lock:
+            rec = self._tasks.get(task_uid)
+            if rec is None:
+                raise KeyError(f"任务不存在: {task_uid}")
+            merged_summary = dict(rec.summary_payload)
+            if summary_payload:
+                merged_summary.update(summary_payload)
+            updated = rec.model_copy(
+                update={
+                    "status": "succeeded",
+                    "progress_pct": 100,
+                    "artifact": artifact,
+                    "summary_payload": merged_summary,
+                    "updated_at": _utc_now(),
+                }
+            )
+            self._tasks[task_uid] = updated
+            return updated.model_copy(deep=True)
+
+    async def fail_task(
+        self,
+        task_uid: str,
+        *,
+        error_message: str,
+        status: TaskStatus = "failed",
+    ) -> AsyncTaskRecord:
+        async with self._lock:
+            rec = self._tasks.get(task_uid)
+            if rec is None:
+                raise KeyError(f"任务不存在: {task_uid}")
+            updated = rec.model_copy(
+                update={
+                    "status": status,
+                    "error_message": error_message,
+                    "updated_at": _utc_now(),
+                }
+            )
+            self._tasks[task_uid] = updated
+            return updated.model_copy(deep=True)
+
+    async def mark_interrupted_running_tasks(self) -> int:
+        count = 0
+        now = _utc_now()
+        async with self._lock:
+            for uid, rec in list(self._tasks.items()):
+                if rec.status in {"queued", "running"}:
+                    self._tasks[uid] = rec.model_copy(
+                        update={
+                            "status": "interrupted",
+                            "error_message": rec.error_message or "服务重启或主动停止导致任务中断",
+                            "updated_at": now,
+                        }
+                    )
+                    count += 1
+        return count
