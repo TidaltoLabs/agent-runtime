@@ -297,3 +297,90 @@ async def test_agent_session_service_end_to_end_turn_and_async_dispatch() -> Non
     assert await svc.cancel_run(rid3) is False
     await svc.shutdown(grace_seconds=0.5)
     await app.aclose()
+
+
+async def test_v03_cron_scheduler_and_service_content_reset() -> None:
+    """验证标准 5 段 Cron + 时区调度计算，以及 AgentSessionService 消费 content_reset 清理脏草稿。"""
+    from tidaltolabs.agent_core import ExitForceContinue, ExitVerdict
+
+    from tidaltolabs.agent_runtime import compute_next_cron_run
+
+    # 1. 验证 Asia/Shanghai 09:30 -> UTC 01:30
+    after_utc = datetime(2026, 12, 10, 1, 20, tzinfo=timezone.utc)
+    next_utc = compute_next_cron_run("30 9 * * 1-5", after_utc, tz_name="Asia/Shanghai")
+    assert next_utc == datetime(2026, 12, 10, 1, 30, tzinfo=timezone.utc)
+
+    store = InMemoryScheduleStore()
+    cron_now = datetime(2026, 12, 10, 1, 30, tzinfo=timezone.utc)
+    await store.upsert_job(
+        ScheduledJobRecord(
+            job_uid="job_cron",
+            name="工作日早报",
+            cron_expr="30 9 * * 1-5",
+            timezone="Asia/Shanghai",
+            next_run_at=cron_now,
+            prompt="生成早报",
+        )
+    )
+    ran: list[str] = []
+
+    async def _cron_trigger(job: ScheduledJobRecord) -> None:
+        ran.append(job.job_uid)
+
+    runner = ScheduleRunner(store=store, trigger_fn=_cron_trigger, worker_id="w_cron")
+    executed = await runner.tick_once(now=cron_now)
+    assert executed == ["job_cron"] and ran == ["job_cron"]
+    updated_job = await store.get_job("job_cron")
+    assert updated_job is not None and updated_job.next_run_at == datetime(2026, 12, 11, 1, 30, tzinfo=timezone.utc)
+
+    # 2. 验证 PreExitGate 触发 content_reset 后，持久化消息仅保留重置后的最终正文
+    step_num = 0
+
+    def rewrite_handler(req: httpx.Request) -> httpx.Response:
+        nonlocal step_num
+        step_num += 1
+        _ = req
+        if step_num == 1:
+            return _sse_response([{"choices": [{"delta": {"content": "脏草稿"}, "finish_reason": "stop"}]}])
+        return _sse_response([{"choices": [{"delta": {"content": "终版干净回复"}, "finish_reason": "stop"}]}])
+
+    class _RequireCleanGate:
+        order = 1
+
+        async def check_exit(self, draft_text: str, mode: ModeSpec, ctx: AgentContext) -> ExitVerdict:
+            _ = (mode, ctx)
+            if "终版" not in draft_text:
+                return ExitForceContinue(nudge_message="请输出终版干净回复")
+            from tidaltolabs.agent_core import ExitAccept
+
+            return ExitAccept(final_text=draft_text)
+
+    router = LlmRouter(
+        LlmKitConfig(
+            providers={"p": ProviderConfig(id="p", base_url="http://mock.local/v1")},
+            models={"p/c": ModelSpec(id="p/c", provider="p", model_name="c", kind="chat", api="openai-completions")},
+            slots={"chat.main": SlotBinding(slot="chat.main", kind="chat", primary="p/c")},
+        ),
+        http_client=httpx.AsyncClient(transport=httpx.MockTransport(rewrite_handler)),
+    )
+    app = AgentRuntimeApp(llm=router)
+    app.register_mode(ModeSpec(name="default", system_prompt="sys"))
+    app.register_hook(_RequireCleanGate())
+
+    convs = InMemoryConversationStore()
+    svc = AgentSessionService(
+        app=app,
+        broker=InMemoryRunBroker(),
+        conversations=convs,
+        task_ledger=InMemoryTaskLedgerStore(),
+        artifacts=InMemoryArtifactStore(),
+    )
+    cid, rid = await svc.start_turn(message="生成回答", user_id="u1", username="alice")
+    sse_lines = [line async for line in svc.stream_sse(rid, after_seq=0)]
+    assert any("content_reset" in line for line in sse_lines)
+    saved = await convs.get_messages(cid)
+    asst_msgs = [m for m in saved if m.role == "assistant"]
+    assert len(asst_msgs) == 1
+    assert asst_msgs[0].blocks[0].text == "终版干净回复"  # type: ignore[union-attr]
+    await svc.shutdown(grace_seconds=0.5)
+    await app.aclose()

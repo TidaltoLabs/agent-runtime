@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "tidaltolabs-agent-runtime"
-version = "0.2.1"
+version = "0.3.0"
 description = "Runtime infrastructure ports, Redis/in-memory SSE stream resumption broker, conversation/task/artifact stores, async job workbench, and distributed scheduler for TidaltoLabs Agent Kit."
 readme = "README.md"
 license = "Apache-2.0"
@@ -33,8 +33,8 @@ classifiers = [
   "Typing :: Typed",
 ]
 dependencies = [
-  "tidaltolabs-agent-protocol>=0.1.0",
-  "tidaltolabs-agent-core>=0.2.0",
+  "tidaltolabs-agent-protocol>=0.3.0",
+  "tidaltolabs-agent-core>=0.4.0",
 ]
 
 [project.optional-dependencies]

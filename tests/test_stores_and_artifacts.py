@@ -145,3 +145,36 @@ async def test_memory_and_local_fs_artifact_stores_security_and_ttl(tmp_path: Pa
     fs_store = LocalFsArtifactStore(tmp_path / "artifacts2")
     with pytest.raises(ArtifactSecurityError):
         await fs_store.read_bytes("../../etc/passwd")
+
+    # 验证 save_file 与 open_stream 流式大文件归档读取及权限拦截
+    src_copy = tmp_path / "big_copy.bin"
+    src_copy.write_bytes(b"0123456789ABCDEF")
+    src_move = tmp_path / "big_move.bin"
+    src_move.write_bytes(b"MOVED_PAYLOAD")
+
+    for store in (InMemoryArtifactStore(), LocalFsArtifactStore(tmp_path / "artifacts_stream")):
+        ref_c = await store.save_file(
+            "art_stream_1",
+            "export.bin",
+            "application/octet-stream",
+            src_copy,
+            owner_id="owner_x",
+        )
+        assert ref_c.size_bytes == 16
+        stream_ref, stream = await store.open_stream(ref_c.storage_key, expected_owner_id="owner_x", chunk_size=5)
+        parts = [chunk async for chunk in stream]
+        assert stream_ref.artifact_uid == "art_stream_1"
+        assert parts == [b"01234", b"56789", b"ABCDE", b"F"]
+        with pytest.raises(ArtifactSecurityError):
+            await store.open_stream(ref_c.storage_key, expected_owner_id="owner_other")
+
+    ref_m = await fs_store.save_file(
+        "art_stream_mv",
+        "moved.bin",
+        "application/octet-stream",
+        src_move,
+        move=True,
+    )
+    assert not src_move.exists()
+    _, raw_m = await fs_store.read_bytes(ref_m.storage_key)
+    assert raw_m == b"MOVED_PAYLOAD"

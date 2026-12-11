@@ -36,6 +36,7 @@ from tidaltolabs.agent_runtime.scheduler import (
     ScheduledJobRecord,
     ScheduleRunner,
     ScheduleStore,
+    compute_next_cron_run,
 )
 from tidaltolabs.agent_runtime.service import AgentSessionService
 from tidaltolabs.agent_runtime.stores import (
@@ -46,7 +47,7 @@ from tidaltolabs.agent_runtime.stores import (
     TaskLedgerStore,
 )
 
-__version__ = "0.2.1"
+__version__ = "0.3.0"
 
 __all__ = [
     "__version__",
@@ -81,6 +82,7 @@ __all__ = [
     "TaskConflictError",
     "TaskLedgerStore",
     "build_scoped_object_key",
+    "compute_next_cron_run",
     "format_raw_sse_frame",
     "parse_raw_sse_frame",
     "validate_object_key",

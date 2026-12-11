@@ -242,3 +242,66 @@ async def test_redis_stream_broker_resumption_cancel_and_fallback() -> None:
     fb_rid = await fallback_broker.start_run(conversation_uid="fb1", user_id="u", runner_factory=ok_runner)
     fb_frames = [f async for f in fallback_broker.subscribe(fb_rid, after_seq=0)]
     assert [f.event for f in fb_frames] == ["content_delta", "done"]
+
+
+async def test_v03_subscribe_sse_heartbeat_xread_and_deferred_conv_uid() -> None:
+    """验证 subscribe_sse 心跳保活、XREAD BLOCK 独立订阅客户端与延迟 conversation_uid 绑定。"""
+
+    class _XreadFakeRedis(_FakeAsyncRedis):
+        def __init__(self) -> None:
+            super().__init__()
+            self.xread_calls = 0
+
+        async def xread(
+            self,
+            streams: dict[str, str],
+            *,
+            count: int = 100,
+            block: int = 5000,
+        ) -> list[tuple[str, list[tuple[str, dict[str, str]]]]]:
+            _ = (count, block)
+            self.xread_calls += 1
+            key, min_id = next(iter(streams.items()))
+            items = self.streams.get(key, [])
+            cur_num = 0 if min_id == "0-0" else int(min_id.split("-")[0])
+            matched = [(eid, fds) for eid, fds in items if int(eid.split("-")[0]) > cur_num]
+            if not matched:
+                await asyncio.sleep(0.01)
+                return []
+            return [(key, matched)]
+
+    pub_redis = _XreadFakeRedis()
+    sub_redis = pub_redis
+    broker = RedisStreamBroker(
+        redis_provider=lambda: pub_redis,
+        sub_redis_provider=lambda: sub_redis,
+        xread_block_ms=50,
+        heartbeat_interval_seconds=0.02,
+    )
+
+    gate = asyncio.Event()
+
+    async def deferred_runner(run_id: str) -> AsyncIterator[SseEventFrame]:
+        yield SseEventFrame(
+            event="run_started",
+            seq=1,
+            payload=RunStartedPayload(seq=1, run_id=run_id, conversation_uid="conv_lazy", mode="default"),
+        )
+        await gate.wait()
+        # 校验在活跃期间锁确实已按 run_started 绑定
+        assert await broker.get_active_run_id("conv_lazy") == run_id
+        yield SseEventFrame(event="done", seq=2, payload=DonePayload(seq=2, finish_reason="stop"))
+
+    rid = await broker.start_run(conversation_uid="", user_id="u9", runner_factory=deferred_runner)
+
+    async def _unlock_later() -> None:
+        await asyncio.sleep(0.05)
+        gate.set()
+
+    unlocker = asyncio.create_task(_unlock_later())
+    chunks = [c async for c in broker.subscribe_sse(rid, after_seq=0, heartbeat_interval_seconds=0.015)]
+    await unlocker
+    assert any(c == ": ping\n\n" for c in chunks)
+    assert any("event: done" in c for c in chunks)
+    assert pub_redis.xread_calls >= 1
+    assert await broker.get_active_run_id("conv_lazy") is None

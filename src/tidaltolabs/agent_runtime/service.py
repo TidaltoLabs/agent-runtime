@@ -193,6 +193,9 @@ class AgentSessionService:
                 ):
                     if isinstance(frame.payload, ContentDeltaPayload):
                         assistant_chunks.append(frame.payload.delta)
+                    elif frame.event == "content_reset":
+                        # 出口改写或独白重置前清理暂存分片，避免旧草稿污染落库消息
+                        assistant_chunks.clear()
                     elif isinstance(frame.payload, AsyncTaskCreatedPayload):
                         task_type = frame.payload.task_type
                         handler = self.app.get_executor(task_type)
@@ -236,7 +239,12 @@ class AgentSessionService:
             yield frame
 
     async def stream_sse(self, run_id: str, *, after_seq: int = 0) -> AsyncIterator[str]:
-        """按标准 SSE 文本帧格式订阅或断点续流回放指定 run 的事件流。"""
+        """按标准 SSE 文本帧格式订阅或断点续流回放指定 run 的事件流（含心跳注释保活）。"""
+        subscribe_sse = getattr(self.broker, "subscribe_sse", None)
+        if callable(subscribe_sse):
+            async for chunk in subscribe_sse(run_id, after_seq=after_seq):
+                yield chunk
+            return
         async for frame in self.stream_run(run_id, after_seq=after_seq):
             yield format_sse_frame(frame.event, frame.payload)
 

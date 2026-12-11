@@ -2,6 +2,15 @@
 
 所有重要变更都将记录在本文件中。格式遵循 Keep a Changelog。
 
+## [0.3.0] - 2026-12-11
+
+### Added & Changed
+- 对齐 `tidaltolabs-agent-protocol>=0.3.0` 与 `tidaltolabs-agent-core>=0.4.0`；
+- `RedisStreamBroker` 吸收 `RedisRawStreamBroker` 生产特性：`sub_redis_client` / `redis_provider` 独立订阅连接注入、`XREAD BLOCK` 流式阻塞消费、空闲 `: ping\n\n` 心跳 `subscribe_sse()`、首帧 `run_started` 延迟绑定 `conversation_uid` 及终态落流前置解锁（含 3 次退避重试）；`InMemoryRunBroker` 同步对齐 `subscribe_sse()`；
+- `AgentSessionService` 新增消费 `content_reset` 清理暂存分片（防重写脏草稿入库），`stream_sse()` 优先委派 `broker.subscribe_sse()`；
+- `ArtifactStore`（`InMemoryArtifactStore` & `LocalFsArtifactStore`）新增大文件零拷贝流式读写方法 `save_file()` 与 `open_stream()`；
+- `ScheduledJobRecord` 与 `ScheduleRunner` 新增 `cron_expr` + `timezone` 支持与标准 5 段 Cron 计算函数 `compute_next_cron_run()`。
+
 ## [0.2.1] - 2026-12-11
 
 ### Fixed

@@ -8,8 +8,9 @@ import uuid
 from collections.abc import Awaitable, Callable
 from datetime import datetime, timedelta, timezone
 from typing import Any, Protocol
+from zoneinfo import ZoneInfo
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 from pydantic.alias_generators import to_camel
 
 
@@ -17,14 +18,95 @@ def _utc_now() -> datetime:
     return datetime.now(timezone.utc)
 
 
+def _parse_cron_field(expr: str, low: int, high: int, *, sunday_seven: bool = False) -> set[int]:
+    """解析标准 Cron 单字段（支持 `*`、`*/n`、`a-b`、`a-b/n`、`a,b`）。"""
+    out: set[int] = set()
+    for part in expr.split(","):
+        token = part.strip()
+        if not token:
+            raise ValueError(f"非法 Cron 字段片段: {expr!r}")
+        step = 1
+        if "/" in token:
+            base, step_s = token.split("/", 1)
+            step = int(step_s)
+            if step <= 0:
+                raise ValueError(f"Cron 步长必须大于 0: {token!r}")
+        else:
+            base = token
+        if base == "*":
+            start, end = low, high
+        elif "-" in base:
+            s_a, s_b = base.split("-", 1)
+            start, end = int(s_a), int(s_b)
+        else:
+            start = end = int(base)
+        if sunday_seven and high == 6:
+            if start == 7:
+                start = 0
+            if end == 7:
+                end = 6 if base != "7" else 0
+        if start < low or end > high or start > end:
+            raise ValueError(f"Cron 范围越界 [{low}..{high}]: {token!r}")
+        for val in range(start, end + 1, step):
+            out.add(0 if sunday_seven and val == 7 else val)
+    if not out:
+        raise ValueError(f"Cron 字段不能为空集: {expr!r}")
+    return out
+
+
+def compute_next_cron_run(
+    cron_expr: str,
+    after: datetime,
+    tz_name: str = "UTC",
+) -> datetime:
+    """计算 5 段标准 Cron（分 时 日 月 周，支持指定时区）在 `after` 之后的下一次 UTC 触发时间。"""
+    parts = [p for p in cron_expr.strip().split() if p]
+    if len(parts) != 5:
+        raise ValueError(f"仅支持标准 5 段 Cron 表达式: {cron_expr!r}")
+    mins = _parse_cron_field(parts[0], 0, 59)
+    hours = _parse_cron_field(parts[1], 0, 23)
+    doms = _parse_cron_field(parts[2], 1, 31)
+    months = _parse_cron_field(parts[3], 1, 12)
+    dows = _parse_cron_field(parts[4], 0, 7, sunday_seven=True)
+    dom_wildcard = parts[2].strip() == "*"
+    dow_wildcard = parts[4].strip() == "*"
+
+    tz = ZoneInfo(tz_name)
+    aware_after = after.replace(tzinfo=timezone.utc) if after.tzinfo is None else after
+    cur = aware_after.astimezone(tz).replace(second=0, microsecond=0) + timedelta(minutes=1)
+
+    # 最多向后推演 4 年（覆盖闰年 2 月 29 日场景）
+    limit_minutes = 4 * 366 * 24 * 60
+    for _ in range(limit_minutes):
+        # Python weekday(): Mon=0..Sun=6 -> Cron: Sun=0, Mon=1..Sat=6
+        cron_dow = (cur.weekday() + 1) % 7
+        if cur.month in months and cur.hour in hours and cur.minute in mins:
+            dom_match = cur.day in doms
+            dow_match = cron_dow in dows
+            if dom_wildcard and dow_wildcard:
+                day_ok = True
+            elif dom_wildcard:
+                day_ok = dow_match
+            elif dow_wildcard:
+                day_ok = dom_match
+            else:
+                day_ok = dom_match or dow_match
+            if day_ok:
+                return cur.astimezone(timezone.utc)
+        cur += timedelta(minutes=1)
+    raise ValueError(f"无法在 4 年窗口内推导出下一次 Cron 触发时间: {cron_expr!r}")
+
+
 class ScheduledJobRecord(BaseModel):
-    """定时任务配置与最近执行状态记录。"""
+    """定时任务配置与最近执行状态记录（支持固定间隔或 5 段 Cron + 时区）。"""
 
     model_config = ConfigDict(alias_generator=to_camel, populate_by_name=True)
 
     job_uid: str
     name: str
-    interval_seconds: int = Field(ge=1)
+    interval_seconds: int | None = Field(default=None, ge=1)
+    cron_expr: str | None = None
+    timezone: str = "UTC"
     next_run_at: datetime
     enabled: bool = True
     mode: str = "default"
@@ -35,6 +117,16 @@ class ScheduledJobRecord(BaseModel):
     last_run_at: datetime | None = None
     last_status: str | None = None
     last_error: str | None = None
+
+    @model_validator(mode="after")
+    def _validate_schedule_rule(self) -> ScheduledJobRecord:
+        if self.interval_seconds is None and not self.cron_expr:
+            raise ValueError("ScheduledJobRecord 必须至少设置 interval_seconds 或 cron_expr")
+        if self.cron_expr:
+            compute_next_cron_run(self.cron_expr, _utc_now(), tz_name=self.timezone)
+        else:
+            ZoneInfo(self.timezone)
+        return self
 
 
 class ScheduleStore(Protocol):
@@ -191,7 +283,11 @@ class ScheduleRunner:
                 if latest is None or not latest.enabled or latest.next_run_at > cur:
                     continue
 
-                next_at = cur + timedelta(seconds=latest.interval_seconds)
+                if latest.cron_expr:
+                    next_at = compute_next_cron_run(latest.cron_expr, cur, tz_name=latest.timezone)
+                else:
+                    assert latest.interval_seconds is not None
+                    next_at = cur + timedelta(seconds=latest.interval_seconds)
                 try:
                     await self._trigger_fn(latest)
                 except Exception as exc:

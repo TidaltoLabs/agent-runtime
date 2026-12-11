@@ -21,12 +21,12 @@ pip install "tidaltolabs-agent-runtime[fastapi]"
 
 | 模块 | 核心对象 | 职责说明 |
 | --- | --- | --- |
-| `broker` | `RunStreamBroker`、`InMemoryRunBroker`、`RedisStreamBroker` | 基于单调 `seq` 托管后台执行与 SSE 帧缓存；支持 `?afterSeq=` 历史回放与新帧无缝拼接；Redis 异常时支持降级模式 |
+| `broker` | `RunStreamBroker`、`InMemoryRunBroker`、`RedisStreamBroker` | 基于单调 `seq` 托管后台执行与 SSE 帧缓存；支持 `?afterSeq=` 历史回放、`XREAD BLOCK`、`subscribe_sse` `: ping` 心跳保活、终态前置解锁及降级模式 |
 | `stores` | `ConversationStore`、`TaskLedgerStore`、`InMemory*Store` | 会话历史、滚动摘要持久化，以及按 `(conversation_uid, task_uid)` 幂等回写异步交付卡片 |
-| `artifacts` | `ArtifactStore`、`InMemoryArtifactStore`、`LocalFsArtifactStore` | 隔离产物读写、路径穿越拦截（`ArtifactSecurityError`）、owner 校验与 TTL 过期清理 |
+| `artifacts` | `ArtifactStore`、`InMemoryArtifactStore`、`LocalFsArtifactStore` | 隔离产物读写、流式大文件 `save_file`/`open_stream`、路径穿越拦截与 TTL 过期清理 |
 | `async_runner` | `AsyncJobManager` | 衔接 `agent-core` 的 `AsyncExecutionHandler`，统一进度上报、产物归档、卡片回写与停机中断自愈 |
-| `scheduler` | `ScheduleStore`、`ScheduleRunner` | 基于分布式互斥锁（`acquire_due_lock`）防重入触发 `app.run_turn(..., headless=True)` |
-| `service` | `AgentSessionService` | 高层运行门面：加载历史与滚动摘要、防重入启动 Run、自动触发上下文历史压缩、托管异步任务与输出 SSE 流 |
+| `scheduler` | `ScheduleStore`、`ScheduleRunner`、`compute_next_cron_run` | 基于分布式互斥锁（`acquire_due_lock`）防重入触发，支持固定间隔与标准 5 段 `cron_expr` + 时区调度 |
+| `service` | `AgentSessionService` | 高层运行门面：加载历史与滚动摘要、防重入启动 Run、处理 `content_reset`、托管异步任务与输出 SSE 心跳流 |
 | `fastapi` | `create_fastapi_router`、`RequestUser` | 可选依赖适配器，直接暴露与前端 `@tidaltolabs/agent-client` 100% 对齐的 REST/SSE 路由 |
 
 ## FastAPI 快速挂载示例

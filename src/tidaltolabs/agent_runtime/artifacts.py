@@ -5,6 +5,8 @@ from __future__ import annotations
 import asyncio
 import json
 import re
+import shutil
+from collections.abc import AsyncIterator
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Protocol
@@ -103,6 +105,27 @@ class ArtifactStore(Protocol):
         expected_owner_id: str | None = None,
     ) -> tuple[ArtifactRef, bytes]: ...
 
+    async def save_file(
+        self,
+        artifact_uid: str,
+        filename: str,
+        mime_type: str,
+        source_path: str | Path,
+        *,
+        scope: str = "default",
+        owner_id: str | None = None,
+        ttl_seconds: int | None = None,
+        move: bool = False,
+    ) -> ArtifactRef: ...
+
+    async def open_stream(
+        self,
+        storage_key: str,
+        *,
+        expected_owner_id: str | None = None,
+        chunk_size: int = 65536,
+    ) -> tuple[ArtifactRef, AsyncIterator[bytes]]: ...
+
     async def get_ref(self, artifact_uid: str) -> ArtifactRef | None: ...
 
     async def delete(self, storage_key: str) -> bool: ...
@@ -165,6 +188,49 @@ class InMemoryArtifactStore:
         if rec.ref.expires_at is not None and rec.ref.expires_at <= _utc_now():
             raise FileNotFoundError(f"产物已过期: {storage_key}")
         return rec.ref, data
+
+    async def save_file(
+        self,
+        artifact_uid: str,
+        filename: str,
+        mime_type: str,
+        source_path: str | Path,
+        *,
+        scope: str = "default",
+        owner_id: str | None = None,
+        ttl_seconds: int | None = None,
+        move: bool = False,
+    ) -> ArtifactRef:
+        src = Path(source_path)
+        data = src.read_bytes()
+        ref = await self.save(
+            artifact_uid,
+            filename,
+            mime_type,
+            data,
+            scope=scope,
+            owner_id=owner_id,
+            ttl_seconds=ttl_seconds,
+        )
+        if move and src.exists():
+            src.unlink()
+        return ref
+
+    async def open_stream(
+        self,
+        storage_key: str,
+        *,
+        expected_owner_id: str | None = None,
+        chunk_size: int = 65536,
+    ) -> tuple[ArtifactRef, AsyncIterator[bytes]]:
+        ref, data = await self.read_bytes(storage_key, expected_owner_id=expected_owner_id)
+        step = max(1, int(chunk_size))
+
+        async def _iter() -> AsyncIterator[bytes]:
+            for pos in range(0, len(data), step):
+                yield data[pos : pos + step]
+
+        return ref, _iter()
 
     async def get_ref(self, artifact_uid: str) -> ArtifactRef | None:
         async with self._lock:
@@ -275,6 +341,82 @@ class LocalFsArtifactStore:
             if rec.ref.expires_at is not None and rec.ref.expires_at <= _utc_now():
                 raise FileNotFoundError(f"产物已过期: {storage_key}")
             return rec.ref, target.read_bytes()
+
+    async def save_file(
+        self,
+        artifact_uid: str,
+        filename: str,
+        mime_type: str,
+        source_path: str | Path,
+        *,
+        scope: str = "default",
+        owner_id: str | None = None,
+        ttl_seconds: int | None = None,
+        move: bool = False,
+    ) -> ArtifactRef:
+        """从磁盘源文件流式拷贝或原子移动归档大体积产物，避免整文件读入内存。"""
+        src = Path(source_path)
+        if not src.is_file():
+            raise FileNotFoundError(f"源产物文件不存在: {source_path}")
+        safe_scope = _validate_segment(scope, field_name="scope")
+        safe_uid = _validate_segment(artifact_uid, field_name="artifact_uid")
+        safe_name = _sanitize_filename(filename)
+        storage_key = f"{safe_scope}/{safe_uid}/{safe_name}"
+        target = self._resolve_safe_path(storage_key)
+
+        now = _utc_now()
+        expires_at = now + timedelta(seconds=ttl_seconds) if ttl_seconds and ttl_seconds > 0 else None
+        size_bytes = src.stat().st_size
+        ref = ArtifactRef(
+            artifact_uid=safe_uid,
+            filename=safe_name,
+            mime_type=mime_type,
+            size_bytes=size_bytes,
+            storage_key=storage_key,
+            expires_at=expires_at,
+        )
+        rec = StoredArtifactRecord(ref=ref, owner_id=owner_id, created_at=now)
+        meta_path = self._meta_path(target)
+
+        async with self._lock:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            if move:
+                shutil.move(str(src), str(target))
+            else:
+                shutil.copyfile(str(src), str(target))
+            meta_path.write_text(rec.model_dump_json(by_alias=True), encoding="utf-8")
+        return ref
+
+    async def open_stream(
+        self,
+        storage_key: str,
+        *,
+        expected_owner_id: str | None = None,
+        chunk_size: int = 65536,
+    ) -> tuple[ArtifactRef, AsyncIterator[bytes]]:
+        """先校权与有效期，再返回异步分块流式读取器。"""
+        target = self._resolve_safe_path(storage_key)
+        meta_path = self._meta_path(target)
+        async with self._lock:
+            if not target.is_file() or not meta_path.is_file():
+                raise FileNotFoundError(f"产物不存在: {storage_key}")
+            rec = StoredArtifactRecord.model_validate_json(meta_path.read_text(encoding="utf-8"))
+            if expected_owner_id is not None and rec.owner_id is not None and rec.owner_id != expected_owner_id:
+                raise ArtifactSecurityError("无权读取其他用户的产物。")
+            if rec.ref.expires_at is not None and rec.ref.expires_at <= _utc_now():
+                raise FileNotFoundError(f"产物已过期: {storage_key}")
+
+        step = max(1, int(chunk_size))
+
+        async def _file_chunks() -> AsyncIterator[bytes]:
+            with target.open("rb") as fh:
+                while True:
+                    chunk = fh.read(step)
+                    if not chunk:
+                        break
+                    yield chunk
+
+        return rec.ref, _file_chunks()
 
     async def get_ref(self, artifact_uid: str) -> ArtifactRef | None:
         safe_uid = _validate_segment(artifact_uid, field_name="artifact_uid")

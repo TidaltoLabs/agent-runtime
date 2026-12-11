@@ -15,6 +15,7 @@ from pydantic.alias_generators import to_camel
 from tidaltolabs.agent_protocol import (
     DonePayload,
     ErrorPayload,
+    RunStartedPayload,
     SseEventFrame,
     parse_sse_frame,
 )
@@ -34,6 +35,51 @@ _LUA_CLEAR_ACTIVE_RUN = (
 
 def _utc_now() -> datetime:
     return datetime.now(timezone.utc)
+
+
+_SSE_SENTINEL = object()
+
+
+async def _frames_to_sse_with_heartbeat(
+    frames: AsyncIterator[SseEventFrame],
+    *,
+    heartbeat_interval_seconds: float | None,
+) -> AsyncIterator[str]:
+    """将异步事件帧迭代器包装为带空闲 `: ping` 心跳的 SSE 文本流（不取消上游迭代器）。"""
+    if heartbeat_interval_seconds is None or heartbeat_interval_seconds <= 0:
+        async for frame in frames:
+            yield frame.to_sse()
+        return
+
+    queue: asyncio.Queue[object] = asyncio.Queue()
+
+    async def _pump() -> None:
+        try:
+            async for frame in frames:
+                await queue.put(frame)
+            await queue.put(_SSE_SENTINEL)
+        except BaseException as exc:
+            await queue.put(exc)
+
+    pump_task = asyncio.create_task(_pump())
+    try:
+        while True:
+            try:
+                item = await asyncio.wait_for(queue.get(), timeout=heartbeat_interval_seconds)
+            except asyncio.TimeoutError:
+                yield ": ping\n\n"
+                continue
+            if item is _SSE_SENTINEL:
+                break
+            if isinstance(item, BaseException):
+                raise item
+            assert isinstance(item, SseEventFrame)
+            yield item.to_sse()
+    finally:
+        if not pump_task.done():
+            pump_task.cancel()
+        with contextlib.suppress(BaseException):
+            await pump_task
 
 
 class RunMeta(BaseModel):
@@ -100,6 +146,13 @@ class InMemoryRunBroker:
         self._runs: dict[str, _MemRunState] = {}
         self._active_by_conv: dict[str, str] = {}
 
+    async def _release_active_lock(self, state: _MemRunState) -> None:
+        if not state.meta.conversation_uid:
+            return
+        async with self._lock:
+            if self._active_by_conv.get(state.meta.conversation_uid) == state.meta.run_id:
+                self._active_by_conv.pop(state.meta.conversation_uid, None)
+
     async def start_run(
         self,
         *,
@@ -110,9 +163,10 @@ class InMemoryRunBroker:
     ) -> str:
         rid = run_id or f"run_{uuid.uuid4().hex[:12]}"
         async with self._lock:
-            existing = self._active_by_conv.get(conversation_uid)
-            if existing and existing in self._runs and self._runs[existing].meta.status == "running":
-                raise RunBusyError(conversation_uid, existing)
+            if conversation_uid:
+                existing = self._active_by_conv.get(conversation_uid)
+                if existing and existing in self._runs and self._runs[existing].meta.status == "running":
+                    raise RunBusyError(conversation_uid, existing)
             now = _utc_now()
             meta = RunMeta(
                 run_id=rid,
@@ -125,7 +179,8 @@ class InMemoryRunBroker:
             )
             state = _MemRunState(meta=meta)
             self._runs[rid] = state
-            self._active_by_conv[conversation_uid] = rid
+            if conversation_uid:
+                self._active_by_conv[conversation_uid] = rid
 
         state.task = asyncio.create_task(self._drive_run(state, runner_factory), name=f"agent-run-{rid}")
         return rid
@@ -138,8 +193,15 @@ class InMemoryRunBroker:
             async for raw_frame in runner_factory(rid):
                 if state.cancel_requested:
                     break
-                await self.publish(rid, raw_frame)
+                if not state.meta.conversation_uid and isinstance(raw_frame.payload, RunStartedPayload):
+                    cid = raw_frame.payload.conversation_uid
+                    if cid:
+                        async with self._lock:
+                            state.meta.conversation_uid = cid
+                            self._active_by_conv.setdefault(cid, rid)
                 if raw_frame.event in _TERMINAL_EVENTS:
+                    await self._release_active_lock(state)
+                    await self.publish(rid, raw_frame)
                     saw_terminal = True
                     finish = (
                         raw_frame.payload.finish_reason
@@ -153,8 +215,10 @@ class InMemoryRunBroker:
                     )
                     await self._finish_run(state, status=final_status)
                     break
+                await self.publish(rid, raw_frame)
 
             if state.cancel_requested and not saw_terminal:
+                await self._release_active_lock(state)
                 seq = state.meta.last_seq + 1
                 await self.publish(
                     rid,
@@ -162,6 +226,7 @@ class InMemoryRunBroker:
                 )
                 await self._finish_run(state, status="cancelled")
             elif not saw_terminal:
+                await self._release_active_lock(state)
                 seq = state.meta.last_seq + 1
                 await self.publish(
                     rid,
@@ -169,6 +234,7 @@ class InMemoryRunBroker:
                 )
                 await self._finish_run(state, status="completed")
         except asyncio.CancelledError:
+            await self._release_active_lock(state)
             if not saw_terminal:
                 seq = state.meta.last_seq + 1
                 await self._append_frame_direct(
@@ -186,6 +252,7 @@ class InMemoryRunBroker:
                 )
             await self._finish_run(state, status="cancelled")
         except Exception as exc:
+            await self._release_active_lock(state)
             seq = state.meta.last_seq + 1
             await self._append_frame_direct(
                 state,
@@ -202,9 +269,7 @@ class InMemoryRunBroker:
             )
             await self._finish_run(state, status="failed", error_message=str(exc))
         finally:
-            async with self._lock:
-                if self._active_by_conv.get(state.meta.conversation_uid) == rid:
-                    self._active_by_conv.pop(state.meta.conversation_uid, None)
+            await self._release_active_lock(state)
 
     async def _append_frame_direct(self, state: _MemRunState, frame: SseEventFrame) -> int:
         async with state.cond:
@@ -256,6 +321,20 @@ class InMemoryRunBroker:
 
             if done_after_batch and cursor >= len(state.frames):
                 break
+
+    async def subscribe_sse(
+        self,
+        run_id: str,
+        *,
+        after_seq: int = 0,
+        heartbeat_interval_seconds: float | None = 15.0,
+    ) -> AsyncIterator[str]:
+        """订阅标准 SSE 文本帧，并在空闲超时周期内输出 `: ping` 心跳保活注释。"""
+        async for chunk in _frames_to_sse_with_heartbeat(
+            self.subscribe(run_id, after_seq=after_seq),
+            heartbeat_interval_seconds=heartbeat_interval_seconds,
+        ):
+            yield chunk
 
     async def cancel_run(self, run_id: str) -> bool:
         state = self._runs.get(run_id)
@@ -331,25 +410,33 @@ class InMemoryRunBroker:
 
 
 class RedisStreamBroker:
-    """基于 Redis Streams 的跨 Worker SSE 断点续流经纪人（支持无 Redis 自动降级）。"""
+    """基于 Redis Streams 的跨 Worker SSE 断点续流经纪人（支持 XREAD 阻塞、心跳保活与无 Redis 自动降级）。"""
 
     def __init__(
         self,
         *,
         redis_client: Any = None,
+        sub_redis_client: Any = None,
+        redis_provider: Callable[[], Any] | None = None,
+        sub_redis_provider: Callable[[], Any] | None = None,
         redis_url: str | None = None,
         key_prefix: str = "agent:run:",
         stream_ttl_seconds: int = 3600,
         active_lock_ttl_seconds: int = 600,
         poll_interval_seconds: float = 0.05,
+        xread_block_ms: int = 5000,
+        heartbeat_interval_seconds: float = 15.0,
         auto_fallback: bool = True,
     ) -> None:
-        self._client = redis_client
+        self._client = redis_client or (redis_provider() if redis_provider is not None else None)
+        self._sub_client = sub_redis_client or (sub_redis_provider() if sub_redis_provider is not None else None)
         self._redis_url = redis_url
         self._prefix = key_prefix
         self._stream_ttl = stream_ttl_seconds
         self._active_ttl = active_lock_ttl_seconds
         self._poll_interval = poll_interval_seconds
+        self._xread_block_ms = max(50, int(xread_block_ms))
+        self._heartbeat_interval = float(heartbeat_interval_seconds)
         self._auto_fallback = auto_fallback
         self._fallback = InMemoryRunBroker(retention_seconds=stream_ttl_seconds)
         self._using_fallback = False
@@ -369,6 +456,26 @@ class RedisStreamBroker:
             if not self._auto_fallback:
                 raise ValueError("未提供 redis_client 或 redis_url，且禁用了 auto_fallback。")
             self._using_fallback = True
+
+    def _get_sub_client(self) -> Any:
+        return self._sub_client if self._sub_client is not None else self._client
+
+    async def _release_active_lock(self, conversation_uid: str, run_id: str) -> None:
+        if self._client is None or not conversation_uid:
+            return
+        with contextlib.suppress(Exception):
+            await self._client.eval(_LUA_CLEAR_ACTIVE_RUN, 1, self._k_active(conversation_uid), run_id)
+
+    async def _publish_terminal_with_retry(self, run_id: str, frame: SseEventFrame) -> int:
+        last_exc: Exception | None = None
+        for attempt in range(3):
+            try:
+                return await self.publish(run_id, frame)
+            except Exception as exc:
+                last_exc = exc
+                await asyncio.sleep(0.02 * (attempt + 1))
+        assert last_exc is not None
+        raise last_exc
 
     @property
     def is_using_fallback(self) -> bool:
@@ -409,23 +516,24 @@ class RedisStreamBroker:
             )
 
         rid = run_id or f"run_{uuid.uuid4().hex[:12]}"
-        active_key = self._k_active(conversation_uid)
-        try:
-            acquired = await self._client.set(active_key, rid, nx=True, ex=self._active_ttl)
-        except Exception:
-            if not self._auto_fallback:
-                raise
-            self._using_fallback = True
-            return await self._fallback.start_run(
-                conversation_uid=conversation_uid,
-                user_id=user_id,
-                runner_factory=runner_factory,
-                run_id=run_id,
-            )
+        if conversation_uid:
+            active_key = self._k_active(conversation_uid)
+            try:
+                acquired = await self._client.set(active_key, rid, nx=True, ex=self._active_ttl)
+            except Exception:
+                if not self._auto_fallback:
+                    raise
+                self._using_fallback = True
+                return await self._fallback.start_run(
+                    conversation_uid=conversation_uid,
+                    user_id=user_id,
+                    runner_factory=runner_factory,
+                    run_id=run_id,
+                )
 
-        if not acquired:
-            current = await self._client.get(active_key)
-            raise RunBusyError(conversation_uid, str(current or "unknown"))
+            if not acquired:
+                current = await self._client.get(active_key)
+                raise RunBusyError(conversation_uid, str(current or "unknown"))
 
         now = _utc_now()
         meta = RunMeta(
@@ -466,9 +574,19 @@ class RedisStreamBroker:
             async for raw_frame in runner_factory(rid):
                 if await self.is_cancelled(rid):
                     break
-                seq = await self.publish(rid, raw_frame)
-                meta.last_seq = seq
+                if not meta.conversation_uid and isinstance(raw_frame.payload, RunStartedPayload):
+                    cid = raw_frame.payload.conversation_uid
+                    if cid and self._client is not None:
+                        meta.conversation_uid = cid
+                        await self._save_meta(meta)
+                        with contextlib.suppress(Exception):
+                            await self._client.set(self._k_active(cid), rid, nx=True, ex=self._active_ttl)
+
                 if raw_frame.event in _TERMINAL_EVENTS:
+                    # 终态帧落流前先行原子释放会话防重入锁，避免客户端收到 done 立即续问误碰 409
+                    await self._release_active_lock(meta.conversation_uid, rid)
+                    seq = await self._publish_terminal_with_retry(rid, raw_frame)
+                    meta.last_seq = seq
                     saw_terminal = True
                     finish = (
                         raw_frame.payload.finish_reason
@@ -485,10 +603,14 @@ class RedisStreamBroker:
                     await self._save_meta(meta)
                     break
 
+                seq = await self.publish(rid, raw_frame)
+                meta.last_seq = seq
+
             if not saw_terminal:
                 cancelled = await self.is_cancelled(rid)
+                await self._release_active_lock(meta.conversation_uid, rid)
                 seq = meta.last_seq + 1
-                await self.publish(
+                await self._publish_terminal_with_retry(
                     rid,
                     SseEventFrame(
                         event="done",
@@ -501,9 +623,10 @@ class RedisStreamBroker:
                 meta.updated_at = _utc_now()
                 await self._save_meta(meta)
         except asyncio.CancelledError:
+            await self._release_active_lock(meta.conversation_uid, rid)
             if not saw_terminal:
                 seq = meta.last_seq + 1
-                await self.publish(
+                await self._publish_terminal_with_retry(
                     rid,
                     SseEventFrame(
                         event="error",
@@ -521,8 +644,9 @@ class RedisStreamBroker:
             meta.updated_at = _utc_now()
             await self._save_meta(meta)
         except Exception as exc:
+            await self._release_active_lock(meta.conversation_uid, rid)
             seq = meta.last_seq + 1
-            await self.publish(
+            await self._publish_terminal_with_retry(
                 rid,
                 SseEventFrame(
                     event="error",
@@ -543,9 +667,7 @@ class RedisStreamBroker:
         finally:
             self._local_tasks.pop(rid, None)
             self._wake_subscribers(rid)
-            if self._client is not None:
-                with contextlib.suppress(Exception):
-                    await self._client.eval(_LUA_CLEAR_ACTIVE_RUN, 1, self._k_active(meta.conversation_uid), rid)
+            await self._release_active_lock(meta.conversation_uid, rid)
 
     async def publish(self, run_id: str, frame: SseEventFrame) -> int:
         if self._using_fallback or self._client is None:
@@ -579,43 +701,70 @@ class RedisStreamBroker:
         last_redis_id = "-"
         sent_max_seq = max(0, after_seq)
         wake = self._local_wake.setdefault(run_id, asyncio.Event())
+        sub_client = self._get_sub_client()
+        has_xread = callable(getattr(sub_client, "xread", None))
+
+        def _decode_entry(entry_id: Any, fields: dict[Any, Any]) -> SseEventFrame | None:
+            nonlocal last_redis_id, sent_max_seq
+            last_redis_id = entry_id if isinstance(entry_id, str) else entry_id.decode("utf-8")
+            seq_raw = fields.get("seq") or fields.get(b"seq")
+            ev_raw = fields.get("event") or fields.get(b"event")
+            pl_raw = fields.get("payload") or fields.get(b"payload")
+            seq = int(seq_raw.decode("utf-8") if isinstance(seq_raw, bytes) else (seq_raw or 0))
+            ev = ev_raw.decode("utf-8") if isinstance(ev_raw, bytes) else str(ev_raw)
+            pl_str = pl_raw.decode("utf-8") if isinstance(pl_raw, bytes) else str(pl_raw)
+            if seq <= sent_max_seq:
+                return None
+            sent_max_seq = seq
+            return parse_sse_frame(f"event: {ev}\ndata: {pl_str}\n\n")
 
         while True:
             start_id = "-" if last_redis_id == "-" else f"({last_redis_id}"
-            entries = await self._client.xrange(stream_key, min=start_id, max="+")
+            entries = await sub_client.xrange(stream_key, min=start_id, max="+")
+            if not entries and has_xread:
+                xread_cursor = "0-0" if last_redis_id == "-" else last_redis_id
+                xread_res = await sub_client.xread(
+                    {stream_key: xread_cursor},
+                    count=100,
+                    block=self._xread_block_ms,
+                )
+                if xread_res:
+                    entries = xread_res[0][1]
+
             for entry_id, fields in entries:
-                last_redis_id = entry_id if isinstance(entry_id, str) else entry_id.decode("utf-8")
-                seq_raw = fields.get("seq") or fields.get(b"seq")
-                ev_raw = fields.get("event") or fields.get(b"event")
-                pl_raw = fields.get("payload") or fields.get(b"payload")
-                seq = int(seq_raw.decode("utf-8") if isinstance(seq_raw, bytes) else seq_raw)
-                ev = ev_raw.decode("utf-8") if isinstance(ev_raw, bytes) else str(ev_raw)
-                pl_str = pl_raw.decode("utf-8") if isinstance(pl_raw, bytes) else str(pl_raw)
-                if seq <= sent_max_seq:
-                    continue
-                sent_max_seq = seq
-                yield parse_sse_frame(f"event: {ev}\ndata: {pl_str}\n\n")
+                decoded = _decode_entry(entry_id, fields)
+                if decoded is not None:
+                    yield decoded
 
             cur_meta = await self.get_meta(run_id)
             if cur_meta is None or cur_meta.status != "running":
                 tail_start = "-" if last_redis_id == "-" else f"({last_redis_id}"
-                tail_entries = await self._client.xrange(stream_key, min=tail_start, max="+")
+                tail_entries = await sub_client.xrange(stream_key, min=tail_start, max="+")
                 for entry_id, fields in tail_entries:
-                    last_redis_id = entry_id if isinstance(entry_id, str) else entry_id.decode("utf-8")
-                    seq_raw = fields.get("seq") or fields.get(b"seq")
-                    ev_raw = fields.get("event") or fields.get(b"event")
-                    pl_raw = fields.get("payload") or fields.get(b"payload")
-                    seq = int(seq_raw.decode("utf-8") if isinstance(seq_raw, bytes) else seq_raw)
-                    ev = ev_raw.decode("utf-8") if isinstance(ev_raw, bytes) else str(ev_raw)
-                    pl_str = pl_raw.decode("utf-8") if isinstance(pl_raw, bytes) else str(pl_raw)
-                    if seq > sent_max_seq:
-                        sent_max_seq = seq
-                        yield parse_sse_frame(f"event: {ev}\ndata: {pl_str}\n\n")
+                    decoded = _decode_entry(entry_id, fields)
+                    if decoded is not None:
+                        yield decoded
                 break
 
-            wake.clear()
-            with contextlib.suppress(asyncio.TimeoutError):
-                await asyncio.wait_for(wake.wait(), timeout=self._poll_interval)
+            if not has_xread:
+                wake.clear()
+                with contextlib.suppress(asyncio.TimeoutError):
+                    await asyncio.wait_for(wake.wait(), timeout=self._poll_interval)
+
+    async def subscribe_sse(
+        self,
+        run_id: str,
+        *,
+        after_seq: int = 0,
+        heartbeat_interval_seconds: float | None = None,
+    ) -> AsyncIterator[str]:
+        """订阅标准 SSE 文本帧并在空闲超时期间周期性输出 `: ping` 心跳保活注释。"""
+        hb = self._heartbeat_interval if heartbeat_interval_seconds is None else heartbeat_interval_seconds
+        async for chunk in _frames_to_sse_with_heartbeat(
+            self.subscribe(run_id, after_seq=after_seq),
+            heartbeat_interval_seconds=hb,
+        ):
+            yield chunk
 
     async def cancel_run(self, run_id: str) -> bool:
         if self._using_fallback or self._client is None:
