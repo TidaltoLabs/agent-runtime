@@ -2,6 +2,12 @@
 
 所有重要变更都将记录在本文件中。格式遵循 Keep a Changelog。
 
+## [0.2.1] - 2026-12-11
+
+### Fixed
+- 修复 `RedisRawStreamBroker` 在配合 `agent-protocol@0.2.0` 时未识别首帧 `run_started` / `conversationUid` 导致新建会话未写入活跃锁（刷新召回 `activeRun` 为空）的缺陷，并同时向后兼容 `run_start` / `conversation_id`。
+- 兼容 `done` 帧中的 `finishReason == "cancelled"`，并将 `error` 纳入 `done` / `error` 双终态退出及异常兜底帧标准字段（`errorCode`、`runId`、`finishReason`）。
+
 ## [0.2.0] - 2026-12-11
 
 ### Added
