@@ -181,9 +181,9 @@ async def test_raw_broker_memory_replay_crash_cancel_and_ping_no_deadlock() -> N
     assert [d["seq"] for _, d in collected] == [2, 3, 4]
     assert await broker.get_conversation_active_run("c-1", 10) is None
 
-    # 覆盖后台异常崩溃自动补充 error + done 终态
+    # 覆盖后台异常崩溃自动补充 error 终态（符合 agent-protocol 规范）
     async def _crashing_stream(_cancel_check: Callable[[], Awaitable[bool]]) -> AsyncIterator[str]:
-        yield 'event: run_start\ndata: {"seq":1,"conversation_id":"c-err"}\n\n'
+        yield 'event: run_started\ndata: {"seq":1,"runId":"r-err","conversationUid":"c-err","mode":"data"}\n\n'
         raise RuntimeError("boom")
 
     await broker.start_background_run(
@@ -200,9 +200,9 @@ async def test_raw_broker_memory_replay_crash_cancel_and_ping_no_deadlock() -> N
         async for raw in broker.subscribe_raw("r-err")
         if (p := parse_raw_sse_frame(raw)) is not None
     ]
-    assert [ev for ev, _ in err_frames] == ["run_start", "error", "done"]
-    assert err_frames[1][1]["code"] == "RUN_CRASHED"
-    assert err_frames[2][1]["finish_reason"] == "error"
+    assert [ev for ev, _ in err_frames] == ["run_started", "error"]
+    assert err_frames[1][1]["errorCode"] == "RUN_CRASHED"
+    assert await broker.get_conversation_active_run("c-err", 10) is None
 
     # 覆盖未知 run 报错与取消隔离校验
     with pytest.raises(RunNotFoundError):
@@ -269,10 +269,10 @@ async def test_raw_broker_full_redis_lifecycle_and_xread_resilience() -> None:
 
     async def _redis_stream(cancel_check: Callable[[], Awaitable[bool]]) -> AsyncIterator[str]:
         assert await cancel_check() is False
-        yield 'event: run_start\ndata: {"seq":1,"run_id":"r-red-1","conversation_id":"c-red-1","mode":"ops"}\n\n'
+        yield 'event: run_started\ndata: {"seq":1,"runId":"r-red-1","conversationUid":"c-red-1","mode":"ops"}\n\n'
         await gate.wait()
-        yield 'event: answer_delta\ndata: {"seq":2,"delta":"线上就绪"}\n\n'
-        yield 'event: done\ndata: {"seq":3,"finish_reason":"stop"}\n\n'
+        yield 'event: content_delta\ndata: {"seq":2,"delta":"线上就绪"}\n\n'
+        yield 'event: done\ndata: {"seq":3,"finishReason":"stop"}\n\n'
 
     await broker.start_background_run(
         run_id="r-red-1",
@@ -284,7 +284,7 @@ async def test_raw_broker_full_redis_lifecycle_and_xread_resilience() -> None:
     )
     await asyncio.sleep(0.05)
 
-    # 通过 run_start 动态绑定的 conversation_id 应能被查到活跃锁
+    # 通过 run_started 动态绑定的 conversationUid 应能被查到活跃锁
     active = await broker.get_conversation_active_run("c-red-1", 20)
     assert active is not None and active["runId"] == "r-red-1"
 
@@ -301,8 +301,32 @@ async def test_raw_broker_full_redis_lifecycle_and_xread_resilience() -> None:
     gate.set()
     await sub_task
 
-    assert [ev for ev, _ in collected] == ["run_start", "answer_delta", "done"]
+    assert [ev for ev, _ in collected] == ["run_started", "content_delta", "done"]
     assert await broker.get_conversation_active_run("c-red-1", 20) is None
+
+    # 覆盖 run_started + finishReason="cancelled" + 历史 run_start 兼容场景
+    gate_cancel = asyncio.Event()
+
+    async def _cancelled_stream(_cancel_check: Callable[[], Awaitable[bool]]) -> AsyncIterator[str]:
+        yield 'event: run_started\ndata: {"seq":1,"runId":"r-red-c","conversationUid":"c-red-c","mode":"data"}\n\n'
+        await gate_cancel.wait()
+        yield 'event: done\ndata: {"seq":2,"finishReason":"cancelled"}\n\n'
+
+    await broker.start_background_run(
+        run_id="r-red-c",
+        user_id=21,
+        mode="data",
+        user_message="取消",
+        conversation_uid="",
+        runner_factory=_cancelled_stream,
+    )
+    await asyncio.sleep(0.03)
+    assert (await broker.get_conversation_active_run("c-red-c", 21)) is not None
+    gate_cancel.set()
+    await asyncio.sleep(0.05)
+    meta_c = await broker.get_run_meta("r-red-c")
+    assert meta_c is not None and meta_c.get("status") == "cancelled"
+    assert await broker.get_conversation_active_run("c-red-c", 21) is None
 
     # 模拟不带 eval 的简单 Redis 客户端 + request_cancel + 非 Lua clear
     simple_redis = _StatefulFakeRedis(use_eval=False)

@@ -26,6 +26,20 @@ end
 return 0
 """
 
+_TERMINAL_EVENTS = frozenset({"done", "error"})
+
+
+def _extract_conversation_uid(event_name: str, data: dict[str, Any]) -> str:
+    """从首帧 run_started / run_start 中提取会话唯一标识（兼容 camelCase 与 snake_case）。"""
+    if event_name not in ("run_started", "run_start"):
+        return ""
+    return str(
+        data.get("conversationUid")
+        or data.get("conversation_id")
+        or data.get("conversation_uid")
+        or ""
+    )
+
 
 def parse_raw_sse_frame(raw: str) -> tuple[str, dict[str, Any]] | None:
     """将标准 `event: ...\\ndata: ...\\n\\n` SSE 字符串解析为 `(event_name, json_dict)`。"""
@@ -278,10 +292,10 @@ class RedisRawStreamBroker:
         """写入单帧 SSE 事件至 Redis Stream（终态重试 3 次）或内存缓冲。"""
         ttl = self._ttl()
         seq = int(data.get("seq") or 0)
-        conv_uid = str(data.get("conversation_id") or "") if event_name == "run_start" else ""
+        conv_uid = _extract_conversation_uid(event_name, data)
         redis = self._get_redis()
         if redis is not None and run_id not in self._mem_runs:
-            max_attempts = 3 if event_name == "done" else 1
+            max_attempts = 3 if event_name in _TERMINAL_EVENTS else 1
             for attempt in range(max_attempts):
                 try:
                     skey = self._k_events(run_id)
@@ -426,6 +440,7 @@ class RedisRawStreamBroker:
         async def _runner() -> None:
             final_status = "done"
             saw_done = False
+            saw_error = False
             seq_fallback = 0
             resolved_conv_uid = conversation_uid or ""
 
@@ -438,8 +453,9 @@ class RedisRawStreamBroker:
                     if not parsed:
                         continue
                     ev_name, data = parsed
-                    if ev_name == "run_start" and data.get("conversation_id"):
-                        resolved_conv_uid = str(data["conversation_id"])
+                    conv_from_ev = _extract_conversation_uid(ev_name, data)
+                    if conv_from_ev:
+                        resolved_conv_uid = conv_from_ev
                     if "seq" not in data or not data["seq"]:
                         seq_fallback += 1
                         data["seq"] = seq_fallback
@@ -447,12 +463,14 @@ class RedisRawStreamBroker:
                         seq_fallback = max(seq_fallback, int(data["seq"]))
                     if ev_name == "done":
                         saw_done = True
-                        if data.get("finish_reason") == "cancelled":
+                        finish_val = data.get("finishReason") or data.get("finish_reason")
+                        if finish_val == "cancelled":
                             final_status = "cancelled"
                         if resolved_conv_uid:
                             # 发布终态帧前抢先释放活跃锁，消除收到 done 后紧邻追问的毫秒级 409 竞态
                             await self.clear_conversation_active_run(resolved_conv_uid, run_id)
                     elif ev_name == "error":
+                        saw_error = True
                         final_status = "error"
                         if resolved_conv_uid:
                             await self.clear_conversation_active_run(resolved_conv_uid, run_id)
@@ -463,29 +481,32 @@ class RedisRawStreamBroker:
             except Exception as exc:
                 logger.exception("后台运行任务异常 run_id=%s", run_id)
                 final_status = "error"
+                saw_error = True
                 seq_fallback += 1
                 await self.publish_frame(
                     run_id,
                     "error",
                     {
                         "seq": seq_fallback,
-                        "run_id": run_id,
-                        "code": "RUN_CRASHED",
+                        "runId": run_id,
+                        "errorCode": "RUN_CRASHED",
                         "message": f"后台推理异常中断: {type(exc).__name__}",
                         "retryable": True,
                     },
                 )
             finally:
-                if not saw_done:
+                if not saw_done and not saw_error:
                     seq_fallback += 1
+                    fallback_reason = "cancelled" if final_status == "cancelled" else "stop"
                     await self.publish_frame(
                         run_id,
                         "done",
                         {
                             "seq": seq_fallback,
-                            "run_id": run_id,
-                            "finish_reason": final_status,
-                            "conversation_id": resolved_conv_uid,
+                            "runId": run_id,
+                            "finishReason": fallback_reason,
+                            "conversationUid": resolved_conv_uid,
+                            "usage": {},
                         },
                     )
                 await self.finish_run(run_id, status=final_status)
@@ -524,7 +545,7 @@ class RedisRawStreamBroker:
                 if seq > last_seq:
                     last_seq = seq
                     yield format_raw_sse_frame(ev_name, data)
-                if ev_name == "done":
+                if ev_name in _TERMINAL_EVENTS:
                     terminal_seen = True
 
             while not terminal_seen and time.monotonic() < deadline:
@@ -553,7 +574,7 @@ class RedisRawStreamBroker:
                             if seq > last_seq:
                                 last_seq = seq
                                 yield format_raw_sse_frame(ev_name, data)
-                            if ev_name == "done":
+                            if ev_name in _TERMINAL_EVENTS:
                                 terminal_seen = True
                     continue
 
@@ -622,7 +643,7 @@ class RedisRawStreamBroker:
                 if seq > last_seq:
                     last_seq = seq
                     yield format_raw_sse_frame(ev_name, data)
-                if ev_name == "done":
+                if ev_name in _TERMINAL_EVENTS:
                     terminal_seen = True
             if terminal_seen or (not is_running and cursor_idx >= len(st.events)):
                 break
