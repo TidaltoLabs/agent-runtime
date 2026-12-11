@@ -2,6 +2,19 @@
 
 所有重要变更都将记录在本文件中。格式遵循 Keep a Changelog。
 
+## [0.4.0] - 2026-12-11
+
+### Added & Changed
+- 核心依赖升级对齐 `tidaltolabs-agent-protocol>=0.4.0` 与 `tidaltolabs-agent-core>=0.5.0`；
+- 新增标准化可观测审计端口 `AuditStore` 与 `InMemoryAuditStore`（内置 `TextSanitizer` 敏感凭据/键名脱敏：`sanitize_turn_audit`、`sanitize_tool_audit`）；
+- 新增可选 `sqlalchemy` extra（`tidaltolabs.agent_runtime.sqlalchemy`）：
+  - 基于**独立 `MetaData`** 定义 7 张标准化 Core 套表（`{prefix}schema_version`、`{prefix}conversation`、`{prefix}message`、`{prefix}async_task`、`{prefix}scheduled_job`、`{prefix}turn_audit`、`{prefix}tool_audit`）；
+  - 提供独立版本迁移 `upgrade_agent_schema()` / `upgrade_agent_schema_sync()`（PG 自动带 `pg_advisory_xact_lock`）、`get_agent_schema_version()` 与离线 DDL 导出 `render_agent_schema_sql()`；
+  - 提供宿主业务 Alembic 零冲突守卫 `make_alembic_include_object()` 与 `is_agent_table()`，使业务自己的 `alembic_version` 与 `--autogenerate` 对 Agent 套表完全无感知；
+  - 提供 `SqlAlchemyConversationStore`、`SqlAlchemyTaskLedgerStore`、`SqlAlchemyScheduleStore`、`SqlAlchemyAuditStore` 与一站式 `SqlAlchemyStoreSuite`；
+- `AgentSessionService` 支持可选 `audits: AuditStore`，每轮自动聚合 `TurnFrameAccumulator` 生成与前端同构的 `TurnSnapshot` 写入 assistant `CanonicalMessage.metadata["turnSnapshot"]`（覆盖 HITL 暂停及纯产物/图表回合），并同步沉淀 `TurnAuditRecord` 与通过 `ToolRegistry.add_audit_listener` 自动捕获的 `ToolAuditRecord`；
+- `create_fastapi_router` 补齐与 `@tidaltolabs/agent-client@0.4.0` 全量对齐端点：`POST /runs/stream`、`GET/POST /conversations`、`GET/PATCH/DELETE /conversations/{conversation_uid}`、`GET /capabilities`、`GET /audits/turns`、`GET /audits/tools`。
+
 ## [0.3.0] - 2026-12-11
 
 ### Added & Changed

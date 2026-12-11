@@ -3,23 +3,31 @@
 from __future__ import annotations
 
 import contextlib
+import time
 import uuid
 from collections.abc import AsyncIterator
 from typing import Any
 
-from tidaltolabs.agent_core import AgentRuntimeApp, HitlResolution, TurnInput
+from tidaltolabs.agent_core import AgentContext, AgentRuntimeApp, HitlResolution, ToolAuditEvent, TurnInput
 from tidaltolabs.agent_protocol import (
     ArtifactRefBlock,
     AsyncTaskCreatedPayload,
     CanonicalMessage,
+    ContentBlock,
     ContentDeltaPayload,
     SseEventFrame,
     TextBlock,
+    ToolAuditRecord,
+    TurnAuditRecord,
+    TurnAuditStatus,
+    TurnFrameAccumulator,
+    TurnSnapshot,
     format_sse_frame,
 )
 
 from tidaltolabs.agent_runtime.artifacts import ArtifactStore
 from tidaltolabs.agent_runtime.async_runner import AsyncJobManager
+from tidaltolabs.agent_runtime.audit import AuditStore
 from tidaltolabs.agent_runtime.broker import RunMeta, RunStreamBroker
 from tidaltolabs.agent_runtime.stores import ConversationRecord, ConversationStore, TaskLedgerStore
 
@@ -53,6 +61,7 @@ class AgentSessionService:
         conversations: ConversationStore,
         task_ledger: TaskLedgerStore,
         artifacts: ArtifactStore,
+        audits: AuditStore | None = None,
         history_limit: int = 40,
         artifact_ttl_seconds: int | None = None,
         auto_compact_history: bool = True,
@@ -63,6 +72,7 @@ class AgentSessionService:
         self.conversations = conversations
         self.task_ledger = task_ledger
         self.artifacts = artifacts
+        self.audits = audits
         self._history_limit = history_limit
         self._auto_compact_history = auto_compact_history
         self._compactor_slot = compactor_slot
@@ -73,6 +83,39 @@ class AgentSessionService:
             broker=broker,
             artifact_ttl_seconds=artifact_ttl_seconds,
         )
+        if self.audits is not None:
+            self.app.registry.add_audit_listener(self._on_tool_audit_event)
+
+    async def _on_tool_audit_event(self, event: ToolAuditEvent, ctx: AgentContext) -> None:
+        """将控制平面发出的标准化工具审计事件异步持久化至 AuditStore。"""
+        if self.audits is None:
+            return
+        with contextlib.suppress(Exception):
+            rec = ToolAuditRecord(
+                audit_uid=f"aud_{uuid.uuid4().hex[:12]}",
+                run_id=ctx.run_id,
+                conversation_uid=ctx.conversation_uid,
+                user_id=str(ctx.user_id),
+                mode=ctx.mode,
+                step_id=event.step_id,
+                parent_step_id=event.parent_step_id,
+                subagent_id=event.subagent_id,
+                phase=event.phase,
+                tool_name=event.tool_name,
+                pack=event.pack,
+                risk_level=event.risk_level,
+                status=event.status,
+                ok=event.ok,
+                masked=event.masked,
+                guard_passed=event.guard_passed,
+                retry_count=event.retry_count,
+                latency_ms=event.latency_ms,
+                error_code=event.error_code,
+                reject_reason=event.reject_reason,
+                args_summary=dict(event.args_summary),
+                result_summary=dict(event.result_summary),
+            )
+            await self.audits.record_tool_audit(rec)
 
     async def ensure_conversation(
         self,
@@ -141,24 +184,109 @@ class AgentSessionService:
         async def _runner(assigned_run_id: str) -> AsyncIterator[SseEventFrame]:
             assistant_chunks: list[str] = []
             saved_assistant = False
+            acc = TurnFrameAccumulator(
+                run_id=assigned_run_id,
+                conversation_uid=conv.conversation_uid,
+                mode=mode,
+            )
+            started_at = time.perf_counter()
+            ttft_ms: int | None = None
+
+            def _build_turn_audit(snap: TurnSnapshot, elapsed_ms: int) -> TurnAuditRecord:
+                status_map: dict[str, TurnAuditStatus] = {
+                    "cancelled": "cancelled",
+                    "awaiting_hitl": "hitl_paused",
+                    "error": "failed",
+                }
+                audit_status: TurnAuditStatus = status_map.get(snap.status, "succeeded")
+                telem = snap.telemetry or {}
+                usage = snap.usage or {}
+                err = snap.error or {}
+                subagent_count = sum(len(s.subagent_steps) for s in snap.steps)
+                compacted = telem.get("compactedLayers") or telem.get("compacted_layers") or []
+                tripped = telem.get("trippedScopes") or telem.get("tripped_scopes") or []
+                guard_lat = telem.get("guardLatencyMs") or telem.get("guard_latency_ms") or 0
+                return TurnAuditRecord(
+                    run_id=assigned_run_id,
+                    conversation_uid=conv.conversation_uid,
+                    user_id=str(user_id),
+                    principal=str(principal) if principal is not None else None,
+                    mode=mode,
+                    status=audit_status,
+                    finish_reason=snap.finish_reason,
+                    reason_detail=snap.reason_detail,
+                    total_steps=snap.total_steps if snap.total_steps is not None else len(snap.steps),
+                    tool_call_count=len(snap.steps),
+                    subagent_count=subagent_count,
+                    latency_ms=snap.total_ms if snap.total_ms is not None else elapsed_ms,
+                    ttft_ms=ttft_ms,
+                    prompt_tokens=int(usage.get("promptTokens") or usage.get("prompt_tokens") or 0),
+                    completion_tokens=int(usage.get("completionTokens") or usage.get("completion_tokens") or 0),
+                    total_tokens=int(usage.get("totalTokens") or usage.get("total_tokens") or 0),
+                    cached_tokens=int(usage.get("cachedTokens") or usage.get("cached_tokens") or 0),
+                    model_slot=str(telem.get("modelSlot") or telem.get("model_slot"))
+                    if (telem.get("modelSlot") or telem.get("model_slot")) is not None
+                    else None,
+                    provider_id=str(telem.get("providerId") or telem.get("provider_id"))
+                    if (telem.get("providerId") or telem.get("provider_id")) is not None
+                    else None,
+                    system1_ready=bool(telem.get("system1Ready") or telem.get("system1_ready") or False),
+                    guard_verdict=str(telem.get("guardVerdict") or telem.get("guard_verdict"))
+                    if (telem.get("guardVerdict") or telem.get("guard_verdict")) is not None
+                    else None,
+                    guard_source=str(telem.get("guardSource") or telem.get("guard_source"))
+                    if (telem.get("guardSource") or telem.get("guard_source")) is not None
+                    else None,
+                    guard_latency_ms=int(guard_lat),
+                    fast_lane_route=str(telem.get("fastLaneRoute") or telem.get("fast_lane_route"))
+                    if (telem.get("fastLaneRoute") or telem.get("fast_lane_route")) is not None
+                    else None,
+                    compacted_layers=[str(x) for x in compacted] if isinstance(compacted, list) else [],
+                    tripped_scopes=[str(x) for x in tripped] if isinstance(tripped, list) else [],
+                    error_code=str(err.get("errorCode") or err.get("error_code"))
+                    if (err.get("errorCode") or err.get("error_code")) is not None
+                    else None,
+                    error_message=str(err.get("message")) if err.get("message") is not None else None,
+                    telemetry=dict(telem),
+                )
 
             async def _flush_assistant() -> None:
                 nonlocal saved_assistant
                 if saved_assistant:
                     return
                 saved_assistant = True
-                final_text = "".join(assistant_chunks).strip()
-                if final_text:
+                elapsed_ms = max(0, int((time.perf_counter() - started_at) * 1000))
+                snap = acc.to_snapshot()
+                final_text = (snap.clean_content or "".join(assistant_chunks)).strip()
+                has_deliverable = bool(
+                    final_text
+                    or snap.steps
+                    or snap.charts
+                    or snap.custom_artifacts
+                    or snap.evidence_tables
+                    or snap.tasks
+                    or snap.pending_hitl is not None
+                    or snap.error is not None
+                )
+                if has_deliverable:
+                    blocks: list[ContentBlock] = [TextBlock(text=final_text)] if final_text else []
                     await self.conversations.append_messages(
                         conv.conversation_uid,
                         [
                             CanonicalMessage(
                                 id=f"msg_{uuid.uuid4().hex[:10]}",
                                 role="assistant",
-                                blocks=[TextBlock(text=final_text)],
+                                blocks=blocks,
+                                metadata={
+                                    "runId": assigned_run_id,
+                                    "turnSnapshot": snap.model_dump(by_alias=True, mode="json"),
+                                },
                             )
                         ],
                     )
+                if self.audits is not None:
+                    with contextlib.suppress(Exception):
+                        await self.audits.record_turn_audit(_build_turn_audit(snap, elapsed_ms))
                 if self._auto_compact_history and final_text:
                     with contextlib.suppress(Exception):
                         all_msgs = await self.conversations.get_messages(
@@ -191,7 +319,10 @@ class AgentSessionService:
                     conversation_uid=conv.conversation_uid,
                     run_id=assigned_run_id,
                 ):
+                    acc.apply(frame)
                     if isinstance(frame.payload, ContentDeltaPayload):
+                        if ttft_ms is None and frame.payload.delta:
+                            ttft_ms = max(0, int((time.perf_counter() - started_at) * 1000))
                         assistant_chunks.append(frame.payload.delta)
                     elif frame.event == "content_reset":
                         # 出口改写或独白重置前清理暂存分片，避免旧草稿污染落库消息

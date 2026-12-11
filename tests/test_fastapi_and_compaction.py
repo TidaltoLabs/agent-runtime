@@ -18,13 +18,16 @@ from tidaltolabs.agent_core import (
     RouteContinue,
     RouteDispatchAsync,
     RouteVerdict,
+    ToolResult,
     TurnInput,
+    local_tool,
 )
 from tidaltolabs.agent_llm import LlmKitConfig, LlmRouter, ModelSpec, ProviderConfig, SlotBinding
 
 from tidaltolabs.agent_runtime import (
     AgentSessionService,
     InMemoryArtifactStore,
+    InMemoryAuditStore,
     InMemoryConversationStore,
     InMemoryRunBroker,
     InMemoryTaskLedgerStore,
@@ -130,7 +133,7 @@ def _header_user_resolver(request: Request) -> RequestUser:
 
 
 async def test_fastapi_router_end_to_end_and_ownership_guards() -> None:
-    assert __version__ == "0.3.0"
+    assert __version__ == "0.4.0"
     llm = _build_llm()
     app = AgentRuntimeApp(llm=llm)
     app.register_mode(ModeSpec(name="default", system_prompt="你是测试助手"))
@@ -309,6 +312,106 @@ async def test_session_service_auto_compacts_history_into_rolling_summary() -> N
     conv = await svc.conversations.get_conversation("conv_cmp")
     assert conv is not None
     assert conv.rolling_summary == "总结：用户连续追问星环集群与网关指标。"
+
+    await svc.shutdown()
+    await llm.aclose()
+
+
+async def test_fastapi_new_endpoints_conversations_snapshots_and_audits() -> None:
+    """验证 /runs/stream、会话 CRUD、turnSnapshot 持久化、/capabilities 与 /audits/* 隔离。"""
+    llm = _build_llm()
+    app = AgentRuntimeApp(llm=llm)
+    app.register_mode(ModeSpec(name="default", system_prompt="你是测试助手"))
+
+    @local_tool(
+        name="echo_tool",
+        description="回显工具",
+        parameters_schema={"type": "object", "properties": {"q": {"type": "string"}}},
+    )
+    async def _echo(args: dict[str, Any], _ctx: AgentContext) -> ToolResult:
+        return ToolResult(ok=True, text=f"echo:{args.get('q', '')}")
+
+    app.register_tool(_echo)
+
+    svc = AgentSessionService(
+        app=app,
+        broker=InMemoryRunBroker(),
+        conversations=InMemoryConversationStore(),
+        task_ledger=InMemoryTaskLedgerStore(),
+        artifacts=InMemoryArtifactStore(),
+        audits=InMemoryAuditStore(),
+        auto_compact_history=False,
+    )
+    web = FastAPI()
+    web.include_router(create_fastapi_router(svc, user_resolver=_header_user_resolver))
+
+    headers_alice = {"x-user-id": "u_alice"}
+    headers_bob = {"x-user-id": "u_bob"}
+
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=web), base_url="http://test") as client:
+        # 1. /capabilities 探活
+        cap_resp = await client.get("/capabilities", headers=headers_alice)
+        assert cap_resp.status_code == 200
+        cap_body = cap_resp.json()
+        assert cap_body["features"]["auditEnabled"] is True
+        assert any(m["name"] == "default" for m in cap_body["modes"])
+
+        # 2. 会话 CRUD 与跨用户越权拦截
+        c_resp = await client.post(
+            "/conversations",
+            headers=headers_alice,
+            json={"conversationUid": "conv_crud_1", "title": "初始标题", "groupName": "分组1"},
+        )
+        assert c_resp.status_code == 200
+        assert c_resp.json()["title"] == "初始标题"
+
+        list_resp = await client.get("/conversations?groupName=分组1", headers=headers_alice)
+        assert list_resp.status_code == 200 and len(list_resp.json()) == 1
+
+        p_resp = await client.patch(
+            "/conversations/conv_crud_1",
+            headers=headers_alice,
+            json={"title": "更新标题"},
+        )
+        assert p_resp.status_code == 200 and p_resp.json()["title"] == "更新标题"
+        assert (await client.get("/conversations/conv_crud_1", headers=headers_bob)).status_code == 403
+        assert (await client.get("/conversations/conv_missing", headers=headers_alice)).status_code == 404
+
+        # 3. POST /runs/stream 一步直连流式执行并落库 turnSnapshot
+        stream_resp = await client.post(
+            "/runs/stream",
+            headers=headers_alice,
+            json={"conversationUid": "conv_crud_1", "message": "请直接回答"},
+        )
+        assert stream_resp.status_code == 200
+        assert "event: done" in stream_resp.text
+
+        detail = (await client.get("/conversations/conv_crud_1", headers=headers_alice)).json()
+        assert len(detail["messages"]) == 2
+        snap = detail["messages"][1]["metadata"]["turnSnapshot"]
+        assert snap["status"] == "completed"
+        assert snap["cleanContent"]
+
+        # 4. 手动调用一次工具触发 ToolAuditEvent -> /audits/turns & /audits/tools
+        ctx = app.create_context(user_id="u_alice", username="alice", conversation_uid="conv_crud_1", run_id="r_tool")
+        await app.registry.dispatch(
+            "echo_tool",
+            {"q": "hi"},
+            app.get_mode("default"),
+            ctx,
+        )
+
+        turns_alice = (await client.get("/audits/turns", headers=headers_alice)).json()
+        tools_alice = (await client.get("/audits/tools", headers=headers_alice)).json()
+        assert len(turns_alice) == 1
+        assert len(tools_alice) == 1 and tools_alice[0]["toolName"] == "echo_tool"
+        # Bob 看不到 Alice 的审计且访问他人 conversationUid 返 403
+        assert (await client.get("/audits/turns", headers=headers_bob)).json() == []
+        assert (await client.get("/audits/tools?conversationUid=conv_crud_1", headers=headers_bob)).status_code == 403
+
+        # 5. 删除会话
+        del_resp = await client.delete("/conversations/conv_crud_1", headers=headers_alice)
+        assert del_resp.status_code == 200 and del_resp.json()["deleted"] is True
 
     await svc.shutdown()
     await llm.aclose()

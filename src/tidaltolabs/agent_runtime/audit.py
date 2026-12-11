@@ -1,0 +1,177 @@
+"""标准化可观测审计日志端口（AuditStore）与内置脱敏内存实现。"""
+
+from __future__ import annotations
+
+import asyncio
+from datetime import datetime, timezone
+from typing import Any, Protocol
+
+from tidaltolabs.agent_core import TextSanitizer
+from tidaltolabs.agent_protocol import ToolAuditRecord, ToolAuditStatus, TurnAuditRecord, TurnAuditStatus
+
+_DEFAULT_SANITIZER = TextSanitizer()
+
+
+def _utc_now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def sanitize_turn_audit(
+    record: TurnAuditRecord,
+    sanitizer: TextSanitizer | None = None,
+) -> TurnAuditRecord:
+    """对轮次审计记录的错误信息、原因明细及遥测扩展字典执行通用敏感凭据脱敏。"""
+    san = sanitizer or _DEFAULT_SANITIZER
+    cleaned_telemetry: Any = san.sanitize_payload(dict(record.telemetry))
+    return record.model_copy(
+        update={
+            "reason_detail": san.sanitize_text(record.reason_detail, max_len=2000)
+            if record.reason_detail is not None
+            else None,
+            "error_message": san.sanitize_text(record.error_message, max_len=2000)
+            if record.error_message is not None
+            else None,
+            "telemetry": dict(cleaned_telemetry) if isinstance(cleaned_telemetry, dict) else {},
+            "created_at": record.created_at or _utc_now(),
+        },
+        deep=True,
+    )
+
+
+def sanitize_tool_audit(
+    record: ToolAuditRecord,
+    sanitizer: TextSanitizer | None = None,
+) -> ToolAuditRecord:
+    """对工具调用审计记录的参数摘要、结果摘要、拒绝原因及扩展元数据执行通用脱敏。"""
+    san = sanitizer or _DEFAULT_SANITIZER
+    cleaned_args: Any = san.sanitize_payload(dict(record.args_summary))
+    cleaned_result: Any = san.sanitize_payload(dict(record.result_summary))
+    cleaned_meta: Any = san.sanitize_payload(dict(record.metadata))
+    return record.model_copy(
+        update={
+            "reject_reason": san.sanitize_text(record.reject_reason, max_len=2000)
+            if record.reject_reason is not None
+            else None,
+            "args_summary": dict(cleaned_args) if isinstance(cleaned_args, dict) else {},
+            "result_summary": dict(cleaned_result) if isinstance(cleaned_result, dict) else {},
+            "metadata": dict(cleaned_meta) if isinstance(cleaned_meta, dict) else {},
+            "created_at": record.created_at or _utc_now(),
+        },
+        deep=True,
+    )
+
+
+class AuditStore(Protocol):
+    """Agent Loop 单轮决策遥测与工具调用/越权拦截持久化审计端口。"""
+
+    async def record_turn_audit(self, record: TurnAuditRecord) -> TurnAuditRecord: ...
+
+    async def record_tool_audit(self, record: ToolAuditRecord) -> ToolAuditRecord: ...
+
+    async def list_turn_audits(
+        self,
+        *,
+        user_id: str | int | None = None,
+        conversation_uid: str | None = None,
+        mode: str | None = None,
+        status: TurnAuditStatus | str | None = None,
+        limit: int = 50,
+        offset: int = 0,
+    ) -> list[TurnAuditRecord]: ...
+
+    async def list_tool_audits(
+        self,
+        *,
+        user_id: str | int | None = None,
+        conversation_uid: str | None = None,
+        run_id: str | None = None,
+        mode: str | None = None,
+        status: ToolAuditStatus | str | None = None,
+        limit: int = 50,
+        offset: int = 0,
+    ) -> list[ToolAuditRecord]: ...
+
+
+class InMemoryAuditStore:
+    """内存版可观测审计存储实现（自动执行敏感字段脱敏与按时间倒序过滤分页）。"""
+
+    def __init__(self, *, sanitizer: TextSanitizer | None = None) -> None:
+        self._lock = asyncio.Lock()
+        self._sanitizer = sanitizer or _DEFAULT_SANITIZER
+        self._turn_audits: dict[str, TurnAuditRecord] = {}
+        self._tool_audits: dict[str, ToolAuditRecord] = {}
+
+    async def record_turn_audit(self, record: TurnAuditRecord) -> TurnAuditRecord:
+        """脱敏并幂等写入（或覆盖）单轮执行遥测审计记录。"""
+        cleaned = sanitize_turn_audit(record, self._sanitizer)
+        async with self._lock:
+            self._turn_audits[cleaned.run_id] = cleaned
+        return cleaned.model_copy(deep=True)
+
+    async def record_tool_audit(self, record: ToolAuditRecord) -> ToolAuditRecord:
+        """脱敏并幂等写入单次工具调用/拦截审计记录。"""
+        cleaned = sanitize_tool_audit(record, self._sanitizer)
+        async with self._lock:
+            self._tool_audits[cleaned.audit_uid] = cleaned
+        return cleaned.model_copy(deep=True)
+
+    async def list_turn_audits(
+        self,
+        *,
+        user_id: str | int | None = None,
+        conversation_uid: str | None = None,
+        mode: str | None = None,
+        status: TurnAuditStatus | str | None = None,
+        limit: int = 50,
+        offset: int = 0,
+    ) -> list[TurnAuditRecord]:
+        """按条件过滤并按创建时间倒序分页返回轮次审计记录。"""
+        async with self._lock:
+            items = list(self._turn_audits.values())
+        if user_id is not None:
+            items = [it for it in items if str(it.user_id) == str(user_id)]
+        if conversation_uid is not None:
+            items = [it for it in items if it.conversation_uid == conversation_uid]
+        if mode is not None:
+            items = [it for it in items if it.mode == mode]
+        if status is not None:
+            items = [it for it in items if it.status == status]
+        items.sort(key=lambda it: it.created_at or _utc_now(), reverse=True)
+        sliced = items[offset : offset + limit]
+        return [it.model_copy(deep=True) for it in sliced]
+
+    async def list_tool_audits(
+        self,
+        *,
+        user_id: str | int | None = None,
+        conversation_uid: str | None = None,
+        run_id: str | None = None,
+        mode: str | None = None,
+        status: ToolAuditStatus | str | None = None,
+        limit: int = 50,
+        offset: int = 0,
+    ) -> list[ToolAuditRecord]:
+        """按条件过滤并按创建时间倒序分页返回工具调用审计记录。"""
+        async with self._lock:
+            items = list(self._tool_audits.values())
+        if user_id is not None:
+            items = [it for it in items if str(it.user_id) == str(user_id)]
+        if conversation_uid is not None:
+            items = [it for it in items if it.conversation_uid == conversation_uid]
+        if run_id is not None:
+            items = [it for it in items if it.run_id == run_id]
+        if mode is not None:
+            items = [it for it in items if it.mode == mode]
+        if status is not None:
+            items = [it for it in items if it.status == status]
+        items.sort(key=lambda it: it.created_at or _utc_now(), reverse=True)
+        sliced = items[offset : offset + limit]
+        return [it.model_copy(deep=True) for it in sliced]
+
+
+__all__ = [
+    "AuditStore",
+    "InMemoryAuditStore",
+    "sanitize_tool_audit",
+    "sanitize_turn_audit",
+]

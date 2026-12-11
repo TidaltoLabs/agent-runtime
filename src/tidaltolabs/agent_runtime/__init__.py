@@ -9,6 +9,12 @@ from tidaltolabs.agent_runtime.artifacts import (
     validate_object_key,
 )
 from tidaltolabs.agent_runtime.async_runner import AsyncJobManager, BackgroundTaskPool
+from tidaltolabs.agent_runtime.audit import (
+    AuditStore,
+    InMemoryAuditStore,
+    sanitize_tool_audit,
+    sanitize_turn_audit,
+)
 from tidaltolabs.agent_runtime.broker import (
     InMemoryRunBroker,
     RedisStreamBroker,
@@ -47,7 +53,7 @@ from tidaltolabs.agent_runtime.stores import (
     TaskLedgerStore,
 )
 
-__version__ = "0.3.0"
+__version__ = "0.4.0"
 
 __all__ = [
     "__version__",
@@ -55,10 +61,12 @@ __all__ = [
     "ArtifactSecurityError",
     "ArtifactStore",
     "AsyncJobManager",
+    "AuditStore",
     "BackgroundTaskPool",
     "ConversationRecord",
     "ConversationStore",
     "InMemoryArtifactStore",
+    "InMemoryAuditStore",
     "InMemoryConversationStore",
     "InMemoryRunBroker",
     "InMemoryScheduleStore",
@@ -85,5 +93,7 @@ __all__ = [
     "compute_next_cron_run",
     "format_raw_sse_frame",
     "parse_raw_sse_frame",
+    "sanitize_tool_audit",
+    "sanitize_turn_audit",
     "validate_object_key",
 ]
