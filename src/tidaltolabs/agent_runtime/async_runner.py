@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import uuid
+from collections.abc import Coroutine
 from typing import Any
 
 from tidaltolabs.agent_core import AgentContext, ArtifactResult, AsyncExecutionHandler
@@ -26,8 +27,91 @@ from tidaltolabs.agent_runtime.broker import RunStreamBroker
 from tidaltolabs.agent_runtime.stores import ConversationStore, TaskLedgerStore
 
 
+class BackgroundTaskPool:
+    """通用异步后台任务托管池，支持并发信号量、按 ID 中止及区分停机状态。"""
+
+    def __init__(self, *, max_concurrency: int | None = None, name_prefix: str = "bg-task") -> None:
+        self._max_concurrency = max(1, int(max_concurrency)) if max_concurrency is not None else None
+        self._sem: asyncio.Semaphore | None = (
+            asyncio.Semaphore(self._max_concurrency) if self._max_concurrency is not None else None
+        )
+        self._name_prefix = name_prefix
+        self._tasks: dict[str, asyncio.Task[Any]] = {}
+        self._shutting_down = False
+
+    @property
+    def semaphore(self) -> asyncio.Semaphore:
+        """获取并发限制信号量（未显式设置上限时默认创建无限制/单步兼容锁）。"""
+        if self._sem is None:
+            self._sem = asyncio.Semaphore(self._max_concurrency or 64)
+        return self._sem
+
+    @property
+    def tasks(self) -> dict[str, asyncio.Task[Any]]:
+        """返回当前活跃任务映射表。"""
+        return self._tasks
+
+    @property
+    def is_shutting_down(self) -> bool:
+        """当前是否正在执行优雅停机取消。"""
+        return self._shutting_down
+
+    @property
+    def active_count(self) -> int:
+        """返回当前仍在运行中的任务数。"""
+        return sum(1 for t in self._tasks.values() if not t.done())
+
+    def has_task(self, task_uid: str) -> bool:
+        """判断指定任务当前是否仍由本池托管运行中。"""
+        bg = self._tasks.get(task_uid)
+        return bg is not None and not bg.done()
+
+    def spawn(
+        self,
+        task_uid: str,
+        coro: Coroutine[Any, Any, Any],
+        *,
+        name: str | None = None,
+    ) -> asyncio.Task[Any]:
+        """登记并调度一个后台协程任务，结束后自动从注册表清理。"""
+        task = asyncio.create_task(coro, name=name or f"{self._name_prefix}-{task_uid[:8]}")
+        self._tasks[task_uid] = task
+
+        def _cleanup(_t: asyncio.Task[Any]) -> None:
+            self._tasks.pop(task_uid, None)
+
+        task.add_done_callback(_cleanup)
+        return task
+
+    def abort(self, task_uid: str) -> bool:
+        """向本池内仍在运行的指定任务发送取消信号。"""
+        bg = self._tasks.get(task_uid)
+        if bg is not None and not bg.done():
+            bg.cancel()
+            return True
+        return False
+
+    async def shutdown(self, *, grace_seconds: float = 0.0) -> None:
+        """取消全部托管任务并等待收敛（保留停机中标记以区分主动取消）。"""
+        self._shutting_down = True
+        try:
+            running = [t for t in self._tasks.values() if not t.done()]
+            if running and grace_seconds > 0:
+                _, pending = await asyncio.wait(running, timeout=grace_seconds)
+            else:
+                pending = set(running)
+            for t in pending:
+                if not t.done():
+                    t.cancel()
+            if pending:
+                await asyncio.gather(*pending, return_exceptions=True)
+            self._tasks.clear()
+        finally:
+            self._shutting_down = False
+
+
 class AsyncJobManager:
-    """异步后台任务执行协调器，支持进度推送、产物归档、卡片幂等回写及优雅停机自愈。"""
+    """异步后台任务执行协调器，支持并发限流、进度推送、产物归档、卡片幂等回写及优雅停机自愈。"""
 
     def __init__(
         self,
@@ -37,6 +121,7 @@ class AsyncJobManager:
         conversations: ConversationStore,
         broker: RunStreamBroker | None = None,
         artifact_ttl_seconds: int | None = None,
+        max_concurrency: int | None = None,
     ) -> None:
         self._ledger = task_ledger
         self._artifacts = artifacts
@@ -44,6 +129,9 @@ class AsyncJobManager:
         self._broker = broker
         self._artifact_ttl = artifact_ttl_seconds
         self._tasks: dict[str, asyncio.Task[None]] = {}
+        self._sem: asyncio.Semaphore | None = (
+            asyncio.Semaphore(max(1, int(max_concurrency))) if max_concurrency is not None else None
+        )
 
     async def submit(
         self,
@@ -146,7 +234,11 @@ class AsyncJobManager:
                         ),
                     )
 
-            result: ArtifactResult = await handler.run(task_uid, payload, ctx, progress_cb)
+            if self._sem is not None:
+                async with self._sem:
+                    result: ArtifactResult = await handler.run(task_uid, payload, ctx, progress_cb)
+            else:
+                result = await handler.run(task_uid, payload, ctx, progress_cb)
             artifact_uid = f"art_{uuid.uuid4().hex[:12]}"
             art_ref: ArtifactRef = await self._artifacts.save(
                 artifact_uid=artifact_uid,

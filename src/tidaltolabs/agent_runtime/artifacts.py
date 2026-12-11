@@ -15,10 +15,44 @@ from tidaltolabs.agent_protocol import ArtifactRef
 from tidaltolabs.agent_runtime.errors import ArtifactSecurityError
 
 _SAFE_SEGMENT_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+_SAFE_UID_RE = re.compile(r"[^A-Za-z0-9_-]")
+_SAFE_EXT_RE = re.compile(r"^[a-z0-9]{1,10}$")
 
 
 def _utc_now() -> datetime:
     return datetime.now(timezone.utc)
+
+
+def validate_object_key(key: str | None) -> str:
+    """校验对象存储键名合法性并阻止路径穿越（`..`）。"""
+    clean = (key or "").strip().lstrip("/")
+    if not clean or ".." in clean.split("/"):
+        raise ArtifactSecurityError("非法或包含路径穿越成分的对象路径")
+    return clean
+
+
+def build_scoped_object_key(
+    *,
+    owner_id: str | int,
+    artifact_uid: str,
+    ext: str = "bin",
+    prefix: str = "artifacts",
+    now: datetime | None = None,
+) -> str:
+    """生成隔离至用户目录的对象存储路径：`{prefix}/{yyyy}/{mm}/{owner_id}/{artifact_uid}.{ext}`。"""
+    raw_prefix = (prefix or "artifacts").strip().strip("/")
+    clean_prefix = "/".join(seg for seg in raw_prefix.split("/") if seg and seg != "..") or "artifacts"
+    clean_uid = _SAFE_UID_RE.sub("", artifact_uid or "")[:64]
+    if not clean_uid:
+        raise ArtifactSecurityError("非法的任务或产物标识，无法构建对象路径")
+    clean_ext = (ext or "bin").strip().lstrip(".").lower()
+    if not _SAFE_EXT_RE.match(clean_ext):
+        raise ArtifactSecurityError(f"不支持的文件扩展名: {ext!r}")
+    owner_seg = str(owner_id).strip()
+    if not owner_seg or owner_seg in {".", ".."} or "/" in owner_seg or "\\" in owner_seg:
+        raise ArtifactSecurityError(f"非法 owner_id: {owner_id!r}")
+    ts = now or _utc_now()
+    return f"{clean_prefix}/{ts:%Y/%m}/{owner_seg}/{clean_uid}.{clean_ext}"
 
 
 def _validate_segment(val: str, *, field_name: str) -> str:

@@ -2,6 +2,16 @@
 
 所有重要变更都将记录在本文件中。格式遵循 Keep a Changelog。
 
+## [0.2.0] - 2026-12-11
+
+### Added
+- 新增协议无关的生产级跨 Worker SSE 断点续流引擎 `RedisRawStreamBroker`（及 `parse_raw_sse_frame` / `format_raw_sse_frame`），支持 `XREAD BLOCK`、独立订阅池、`: ping` 心跳保活、TTL 过期尾帧排空、`conversation_uid` 首帧绑定与终态前置 Lua 原子锁释放，并保留本地内存自动降级与并发 `Condition` 防死锁唤醒。
+- 新增通用后台异步任务托管池 `BackgroundTaskPool`（内置 `max_concurrency` 并发信号量、任务映射自动回收、单任务中止及区分主动取消的 `is_shutting_down` 优雅停机语义），并为 `AsyncJobManager` 增加可选 `max_concurrency` 限流参数。
+- 新增并导出安全对象存储路径工具 `build_scoped_object_key` 与 `validate_object_key`，统一阻止路径穿越与非法扩展名。
+
+### Changed
+- 将 `tidaltolabs-agent-core` 最低版本约束对齐至 `>=0.2.0`。
+
 ## [0.1.0] - 2026-12-10
 
 ### Added

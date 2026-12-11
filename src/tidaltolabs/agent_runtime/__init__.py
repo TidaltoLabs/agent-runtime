@@ -5,8 +5,10 @@ from tidaltolabs.agent_runtime.artifacts import (
     InMemoryArtifactStore,
     LocalFsArtifactStore,
     StoredArtifactRecord,
+    build_scoped_object_key,
+    validate_object_key,
 )
-from tidaltolabs.agent_runtime.async_runner import AsyncJobManager
+from tidaltolabs.agent_runtime.async_runner import AsyncJobManager, BackgroundTaskPool
 from tidaltolabs.agent_runtime.broker import (
     InMemoryRunBroker,
     RedisStreamBroker,
@@ -21,6 +23,12 @@ from tidaltolabs.agent_runtime.errors import (
     RunNotFoundError,
     RuntimeErrorBase,
     TaskConflictError,
+)
+from tidaltolabs.agent_runtime.raw_broker import (
+    RawRunnerFactory,
+    RedisRawStreamBroker,
+    format_raw_sse_frame,
+    parse_raw_sse_frame,
 )
 from tidaltolabs.agent_runtime.scheduler import (
     InMemoryScheduleStore,
@@ -38,7 +46,7 @@ from tidaltolabs.agent_runtime.stores import (
     TaskLedgerStore,
 )
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 
 __all__ = [
     "__version__",
@@ -46,6 +54,7 @@ __all__ = [
     "ArtifactSecurityError",
     "ArtifactStore",
     "AsyncJobManager",
+    "BackgroundTaskPool",
     "ConversationRecord",
     "ConversationStore",
     "InMemoryArtifactStore",
@@ -55,6 +64,8 @@ __all__ = [
     "InMemoryTaskLedgerStore",
     "JobTriggerFn",
     "LocalFsArtifactStore",
+    "RawRunnerFactory",
+    "RedisRawStreamBroker",
     "RedisStreamBroker",
     "RunBusyError",
     "RunMeta",
@@ -69,4 +80,8 @@ __all__ = [
     "StoredArtifactRecord",
     "TaskConflictError",
     "TaskLedgerStore",
+    "build_scoped_object_key",
+    "format_raw_sse_frame",
+    "parse_raw_sse_frame",
+    "validate_object_key",
 ]
