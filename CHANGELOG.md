@@ -2,6 +2,22 @@
 
 所有重要变更都将记录在本文件中。格式遵循 Keep a Changelog。
 
+## [1.0.0-beta.2] - 2026-12-13
+
+### Added & Changed
+- 核心依赖升级对齐 `tidaltolabs-agent-protocol>=1.0.0b2` 与 `tidaltolabs-agent-core>=1.0.0b2`；
+- **SQLAlchemy Schema v2 与并发事务修复（`sqlalchemy/` / `stores.py`）**：
+  - `AGENT_SCHEMA_LATEST_VERSION` 升级至 `2`（提供 `v1 -> v2` 幂等迁移，迁移前自动去重历史 `(conversation_uid, task_uid)` 重复记录）；新增 `uq_{prefix}msg_conv_task` 部分唯一索引、`{prefix}async_task.{owner_id, worker_id}`、`{prefix}scheduled_job` `ix_{prefix}sched_owner_next` 与 `{prefix}turn_audit.{phase, transition_count}`；
+  - `ConversationStore` 新增 `get_recent_messages(limit, before_seq)` 修复长对话历史截断失忆；`SqlAlchemyConversationStore` 按方言启用 PG `with_for_update()` 行锁及 SQLite 并发事务锁 + 重试退避，消灭 `MAX(seq)` 并发撞库；`create_conversation` 发现属主不匹配抛出 `ConversationAccessError(403)`；
+- **会话引擎与审计修复（`service.py` / `async_runner.py`）**：
+  - 移除硬编码 `valid_phases` 补丁，直接消费 12 态 `TurnFrameAccumulator`；`_canonical_to_history_dicts` 完整保留 `thinking`/`tool_call`/`tool_result`/`image` 结构块并默认启用步级落库；
+  - `start_turn()` 改为先抢占 `broker` 活跃锁再落库用户消息，409 冲突零污染历史；`ensure_conversation()` 禁止覆盖属主；`finally` 中通过 `asyncio.shield` 保护 `_flush_assistant()` 并记录告警日志；`_build_turn_audit()` 精确区分 `refused` / `streaming` / 未捕获异常，完整落库 `phase` 与 `transition_count`；`shutdown()` 注销工具审计监听；
+  - `AsyncJobManager` 补齐 `owner_id`/`worker_id` 多节点隔离，获取信号量后再置为 `running`，停机取消正确落为 `interrupted`；
+- **多租户安全、Broker 与 I/O 加固（`fastapi.py` / `broker.py` / `raw_broker.py` / `artifacts.py` / `scheduler.py`）**：
+  - `fastapi.py` 新增 `allow_anonymous` 开关与未配置 `user_resolver` 启动告警、`GET /tasks` 下推 `owner_id` 过滤、`POST /tasks/{uid}/cancel` 强制检验无会话任务属主、`DELETE /conversations/{uid}` 同步取消活跃运行、`GET /capabilities` 改调 `app.list_modes()` / `list_capabilities()`、`Last-Event-ID` 续流支持与产物 `StreamingResponse` 流式下载；
+  - `InMemoryRunBroker` 增加 TTL 淘汰清理；`RedisStreamBroker` 补齐 `xadd maxlen`、Pipeline 批写、防 `_save_meta` 覆写并发 `last_seq`、`is_cancelled` 200ms 本地节流、协作式优雅取消、`shutdown()` 下发 `RUN_INTERRUPTED(retryable=True)` 与尾态即时退出；`RedisRawStreamBroker` 改用 `_LUA_ACQUIRE_ACTIVE_RUN` 原子 Lua 锁；
+  - `LocalFsArtifactStore` 全量磁盘读写通过 `asyncio.to_thread` 执行并对无主产物 `fail_closed`；`ScheduledJobRecord` 移除反序列化全量暴力 Cron 扫描并修复 `5-7` 周日截断 Bug，`ScheduleRunner` 增加运行期 lease 续租防重入，导出 `validate_cron_expr`。
+
 ## [1.0.0-beta.1] - 2026-12-13
 
 ### Added & Changed

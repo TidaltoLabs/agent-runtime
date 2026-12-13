@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import inspect
 import uuid
 from collections.abc import Coroutine
 from typing import Any
@@ -122,16 +123,24 @@ class AsyncJobManager:
         broker: RunStreamBroker | None = None,
         artifact_ttl_seconds: int | None = None,
         max_concurrency: int | None = None,
+        worker_id: str | None = None,
     ) -> None:
         self._ledger = task_ledger
         self._artifacts = artifacts
         self._conversations = conversations
         self._broker = broker
         self._artifact_ttl = artifact_ttl_seconds
+        self._worker_id = worker_id or f"worker_{uuid.uuid4().hex[:8]}"
+        self._shutting_down = False
         self._tasks: dict[str, asyncio.Task[None]] = {}
         self._sem: asyncio.Semaphore | None = (
             asyncio.Semaphore(max(1, int(max_concurrency))) if max_concurrency is not None else None
         )
+
+    @property
+    def worker_id(self) -> str:
+        """当前异步任务工作台所在的 Worker 节点标识。"""
+        return self._worker_id
 
     async def submit(
         self,
@@ -155,6 +164,8 @@ class AsyncJobManager:
             stage="queued",
             progress_pct=0,
             conversation_uid=ctx.conversation_uid,
+            owner_id=str(ctx.user_id),
+            worker_id=self._worker_id,
             summary_payload=dict(payload),
         )
         created = await self._ledger.create_task(record)
@@ -198,20 +209,6 @@ class AsyncJobManager:
         run_id: str | None,
     ) -> None:
         try:
-            await self._ledger.update_task_progress(task_uid, status="running", stage="starting", progress_pct=5)
-            if run_id:
-                await self._try_publish(
-                    run_id,
-                    "async_task_updated",
-                    AsyncTaskUpdatedPayload(
-                        seq=1,
-                        task_uid=task_uid,
-                        status="running",
-                        stage="starting",
-                        progress_pct=5,
-                    ),
-                )
-
             async def progress_cb(stage: str, pct: int, message: str) -> None:
                 clamped = max(0, min(99, int(pct)))
                 await self._ledger.update_task_progress(
@@ -234,11 +231,29 @@ class AsyncJobManager:
                         ),
                     )
 
+            async def _mark_running_and_execute() -> ArtifactResult:
+                await self._ledger.update_task_progress(
+                    task_uid, status="running", stage="starting", progress_pct=5
+                )
+                if run_id:
+                    await self._try_publish(
+                        run_id,
+                        "async_task_updated",
+                        AsyncTaskUpdatedPayload(
+                            seq=1,
+                            task_uid=task_uid,
+                            status="running",
+                            stage="starting",
+                            progress_pct=5,
+                        ),
+                    )
+                return await handler.run(task_uid, payload, ctx, progress_cb)
+
             if self._sem is not None:
                 async with self._sem:
-                    result: ArtifactResult = await handler.run(task_uid, payload, ctx, progress_cb)
+                    result: ArtifactResult = await _mark_running_and_execute()
             else:
-                result = await handler.run(task_uid, payload, ctx, progress_cb)
+                result = await _mark_running_and_execute()
             artifact_uid = f"art_{uuid.uuid4().hex[:12]}"
             art_ref: ArtifactRef = await self._artifacts.save(
                 artifact_uid=artifact_uid,
@@ -291,18 +306,34 @@ class AsyncJobManager:
                     ),
                 )
         except asyncio.CancelledError:
-            await self._ledger.fail_task(task_uid, error_message="任务已取消", status="cancelled")
-            if run_id:
-                await self._try_publish(
-                    run_id,
-                    "async_task_updated",
-                    AsyncTaskUpdatedPayload(
-                        seq=1,
-                        task_uid=task_uid,
-                        status="cancelled",
-                        error_message="任务已取消",
-                    ),
+            if self._shutting_down:
+                await self._ledger.fail_task(
+                    task_uid, error_message="服务停机导致任务中断", status="interrupted"
                 )
+                if run_id:
+                    await self._try_publish(
+                        run_id,
+                        "async_task_updated",
+                        AsyncTaskUpdatedPayload(
+                            seq=1,
+                            task_uid=task_uid,
+                            status="interrupted",
+                            error_message="服务停机导致任务中断",
+                        ),
+                    )
+            else:
+                await self._ledger.fail_task(task_uid, error_message="任务已取消", status="cancelled")
+                if run_id:
+                    await self._try_publish(
+                        run_id,
+                        "async_task_updated",
+                        AsyncTaskUpdatedPayload(
+                            seq=1,
+                            task_uid=task_uid,
+                            status="cancelled",
+                            error_message="任务已取消",
+                        ),
+                    )
         except Exception as exc:
             await self._ledger.fail_task(task_uid, error_message=str(exc), status="failed")
             if run_id:
@@ -339,17 +370,29 @@ class AsyncJobManager:
             return True
         return False
 
-    async def recover_interrupted_on_startup(self) -> int:
-        """启动自愈：将残留的运行态/排队态任务标记为 interrupted，防止死卡界面。"""
-        return await self._ledger.mark_interrupted_running_tasks()
+    async def _mark_interrupted(self, worker_id: str | None) -> int:
+        mark_fn = self._ledger.mark_interrupted_running_tasks
+        sig = inspect.signature(mark_fn)
+        if "worker_id" in sig.parameters:
+            return await mark_fn(worker_id=worker_id)
+        return await mark_fn()
+
+    async def recover_interrupted_on_startup(self, *, worker_id: str | None = None) -> int:
+        """启动自愈：将残留的运行态/排队态任务标记为 interrupted，默认支持按 worker_id 隔离。"""
+        target_worker = self._worker_id if worker_id is None else worker_id
+        return await self._mark_interrupted(target_worker)
 
     async def shutdown(self, *, grace_seconds: float = 5.0) -> None:
         """优雅停机：等待宽限期后取消未完成任务并将其标为 interrupted。"""
-        tasks = [t for t in self._tasks.values() if not t.done()]
-        if tasks:
-            _, pending = await asyncio.wait(tasks, timeout=max(0.1, grace_seconds))
-            for t in pending:
-                t.cancel()
-            if pending:
-                await asyncio.gather(*pending, return_exceptions=True)
-        await self._ledger.mark_interrupted_running_tasks()
+        self._shutting_down = True
+        try:
+            tasks = [t for t in self._tasks.values() if not t.done()]
+            if tasks:
+                _, pending = await asyncio.wait(tasks, timeout=max(0.1, grace_seconds))
+                for t in pending:
+                    t.cancel()
+                if pending:
+                    await asyncio.gather(*pending, return_exceptions=True)
+            await self._mark_interrupted(self._worker_id)
+        finally:
+            self._shutting_down = False

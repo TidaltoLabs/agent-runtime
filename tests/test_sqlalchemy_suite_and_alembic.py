@@ -103,12 +103,12 @@ async def test_sqlalchemy_suite_schema_stores_and_sanitized_audit() -> None:
     suite = SqlAlchemyStoreSuite.from_engine(engine, table_prefix="agent_")
 
     assert await suite.get_schema_version() == 0
-    v1 = await upgrade_agent_schema(engine, table_prefix="agent_")
-    assert v1 == AGENT_SCHEMA_LATEST_VERSION == 1
+    v2 = await upgrade_agent_schema(engine, table_prefix="agent_")
+    assert v2 == AGENT_SCHEMA_LATEST_VERSION == 2
     # 重复升级必须 100% 幂等
-    v1_again = await suite.upgrade_schema()
-    assert v1_again == 1
-    assert await suite.get_schema_version() == 1
+    v2_again = await suite.upgrade_schema()
+    assert v2_again == 2
+    assert await suite.get_schema_version() == 2
 
     # 检查全部 7 张表已创建且带前缀
     async with engine.connect() as conn:
@@ -250,7 +250,7 @@ def test_alembic_zero_conflict_with_business_metadata(tmp_path: Path) -> None:
 
     # 2. 同库初始化 Agent Runtime 7 张独立套表（各自维护版本，不碰 alembic_version）
     applied = upgrade_agent_schema_sync(sync_engine, table_prefix="agent_")
-    assert applied == 1
+    assert applied == 2
 
     # 3. 挂载 make_alembic_include_object 后，业务 autogenerate 对比应为 []（零误删、零冲突）
     with sync_engine.connect() as conn:

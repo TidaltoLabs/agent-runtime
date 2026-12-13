@@ -25,6 +25,7 @@ from tidaltolabs.agent_runtime.broker import (
 )
 from tidaltolabs.agent_runtime.errors import (
     ArtifactSecurityError,
+    ConversationAccessError,
     RunBusyError,
     RunNotFoundError,
     RuntimeErrorBase,
@@ -43,6 +44,7 @@ from tidaltolabs.agent_runtime.scheduler import (
     ScheduleRunner,
     ScheduleStore,
     compute_next_cron_run,
+    validate_cron_expr,
 )
 from tidaltolabs.agent_runtime.service import AgentSessionService
 from tidaltolabs.agent_runtime.stores import (
@@ -53,7 +55,7 @@ from tidaltolabs.agent_runtime.stores import (
     TaskLedgerStore,
 )
 
-__version__ = "1.0.0b1"
+__version__ = "1.0.0b2"
 
 __all__ = [
     "__version__",
@@ -63,6 +65,7 @@ __all__ = [
     "AsyncJobManager",
     "AuditStore",
     "BackgroundTaskPool",
+    "ConversationAccessError",
     "ConversationRecord",
     "ConversationStore",
     "InMemoryArtifactStore",
@@ -95,5 +98,6 @@ __all__ = [
     "parse_raw_sse_frame",
     "sanitize_tool_audit",
     "sanitize_turn_audit",
+    "validate_cron_expr",
     "validate_object_key",
 ]

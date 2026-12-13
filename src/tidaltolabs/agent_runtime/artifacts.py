@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import re
 import shutil
@@ -183,8 +184,8 @@ class InMemoryArtifactStore:
         if item is None:
             raise FileNotFoundError(f"产物不存在: {storage_key}")
         rec, data = item
-        if expected_owner_id is not None and rec.owner_id is not None and rec.owner_id != expected_owner_id:
-            raise ArtifactSecurityError("无权读取其他用户的产物。")
+        if expected_owner_id is not None and (rec.owner_id is None or rec.owner_id != expected_owner_id):
+            raise ArtifactSecurityError("无权读取其他用户或无归属者的产物。")
         if rec.ref.expires_at is not None and rec.ref.expires_at <= _utc_now():
             raise FileNotFoundError(f"产物已过期: {storage_key}")
         return rec.ref, data
@@ -317,12 +318,33 @@ class LocalFsArtifactStore:
         )
         rec = StoredArtifactRecord(ref=ref, owner_id=owner_id, created_at=now)
         meta_path = self._meta_path(target)
+        meta_json = rec.model_dump_json(by_alias=True)
 
-        async with self._lock:
+        def _write_sync() -> None:
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_bytes(content)
-            meta_path.write_text(rec.model_dump_json(by_alias=True), encoding="utf-8")
+            meta_path.write_text(meta_json, encoding="utf-8")
+
+        async with self._lock:
+            await asyncio.to_thread(_write_sync)
         return ref
+
+    def _check_access_and_load_meta(
+        self,
+        storage_key: str,
+        target: Path,
+        meta_path: Path,
+        *,
+        expected_owner_id: str | None,
+    ) -> StoredArtifactRecord:
+        if not target.is_file() or not meta_path.is_file():
+            raise FileNotFoundError(f"产物不存在: {storage_key}")
+        rec = StoredArtifactRecord.model_validate_json(meta_path.read_text(encoding="utf-8"))
+        if expected_owner_id is not None and (rec.owner_id is None or rec.owner_id != expected_owner_id):
+            raise ArtifactSecurityError("无权读取其他用户或无归属者的产物。")
+        if rec.ref.expires_at is not None and rec.ref.expires_at <= _utc_now():
+            raise FileNotFoundError(f"产物已过期: {storage_key}")
+        return rec
 
     async def read_bytes(
         self,
@@ -332,15 +354,15 @@ class LocalFsArtifactStore:
     ) -> tuple[ArtifactRef, bytes]:
         target = self._resolve_safe_path(storage_key)
         meta_path = self._meta_path(target)
-        async with self._lock:
-            if not target.is_file() or not meta_path.is_file():
-                raise FileNotFoundError(f"产物不存在: {storage_key}")
-            rec = StoredArtifactRecord.model_validate_json(meta_path.read_text(encoding="utf-8"))
-            if expected_owner_id is not None and rec.owner_id is not None and rec.owner_id != expected_owner_id:
-                raise ArtifactSecurityError("无权读取其他用户的产物。")
-            if rec.ref.expires_at is not None and rec.ref.expires_at <= _utc_now():
-                raise FileNotFoundError(f"产物已过期: {storage_key}")
+
+        def _read_sync() -> tuple[ArtifactRef, bytes]:
+            rec = self._check_access_and_load_meta(
+                storage_key, target, meta_path, expected_owner_id=expected_owner_id
+            )
             return rec.ref, target.read_bytes()
+
+        async with self._lock:
+            return await asyncio.to_thread(_read_sync)
 
     async def save_file(
         self,
@@ -356,8 +378,13 @@ class LocalFsArtifactStore:
     ) -> ArtifactRef:
         """从磁盘源文件流式拷贝或原子移动归档大体积产物，避免整文件读入内存。"""
         src = Path(source_path)
-        if not src.is_file():
-            raise FileNotFoundError(f"源产物文件不存在: {source_path}")
+
+        def _stat_src_sync() -> int:
+            if not src.is_file():
+                raise FileNotFoundError(f"源产物文件不存在: {source_path}")
+            return src.stat().st_size
+
+        size_bytes = await asyncio.to_thread(_stat_src_sync)
         safe_scope = _validate_segment(scope, field_name="scope")
         safe_uid = _validate_segment(artifact_uid, field_name="artifact_uid")
         safe_name = _sanitize_filename(filename)
@@ -366,7 +393,6 @@ class LocalFsArtifactStore:
 
         now = _utc_now()
         expires_at = now + timedelta(seconds=ttl_seconds) if ttl_seconds and ttl_seconds > 0 else None
-        size_bytes = src.stat().st_size
         ref = ArtifactRef(
             artifact_uid=safe_uid,
             filename=safe_name,
@@ -377,14 +403,18 @@ class LocalFsArtifactStore:
         )
         rec = StoredArtifactRecord(ref=ref, owner_id=owner_id, created_at=now)
         meta_path = self._meta_path(target)
+        meta_json = rec.model_dump_json(by_alias=True)
 
-        async with self._lock:
+        def _transfer_sync() -> None:
             target.parent.mkdir(parents=True, exist_ok=True)
             if move:
                 shutil.move(str(src), str(target))
             else:
                 shutil.copyfile(str(src), str(target))
-            meta_path.write_text(rec.model_dump_json(by_alias=True), encoding="utf-8")
+            meta_path.write_text(meta_json, encoding="utf-8")
+
+        async with self._lock:
+            await asyncio.to_thread(_transfer_sync)
         return ref
 
     async def open_stream(
@@ -394,42 +424,54 @@ class LocalFsArtifactStore:
         expected_owner_id: str | None = None,
         chunk_size: int = 65536,
     ) -> tuple[ArtifactRef, AsyncIterator[bytes]]:
-        """先校权与有效期，再返回异步分块流式读取器。"""
+        """先校权与有效期，再返回异步非阻塞分块流式读取器。"""
         target = self._resolve_safe_path(storage_key)
         meta_path = self._meta_path(target)
         async with self._lock:
-            if not target.is_file() or not meta_path.is_file():
-                raise FileNotFoundError(f"产物不存在: {storage_key}")
-            rec = StoredArtifactRecord.model_validate_json(meta_path.read_text(encoding="utf-8"))
-            if expected_owner_id is not None and rec.owner_id is not None and rec.owner_id != expected_owner_id:
-                raise ArtifactSecurityError("无权读取其他用户的产物。")
-            if rec.ref.expires_at is not None and rec.ref.expires_at <= _utc_now():
-                raise FileNotFoundError(f"产物已过期: {storage_key}")
+            rec = await asyncio.to_thread(
+                self._check_access_and_load_meta,
+                storage_key,
+                target,
+                meta_path,
+                expected_owner_id=expected_owner_id,
+            )
 
         step = max(1, int(chunk_size))
 
         async def _file_chunks() -> AsyncIterator[bytes]:
-            with target.open("rb") as fh:
+            fh = await asyncio.to_thread(target.open, "rb")
+            try:
                 while True:
-                    chunk = fh.read(step)
+                    chunk = await asyncio.to_thread(fh.read, step)
                     if not chunk:
                         break
                     yield chunk
+            finally:
+                try:
+                    await asyncio.shield(asyncio.to_thread(fh.close))
+                except BaseException:
+                    with contextlib.suppress(Exception):
+                        fh.close()
 
         return rec.ref, _file_chunks()
 
     async def get_ref(self, artifact_uid: str) -> ArtifactRef | None:
         safe_uid = _validate_segment(artifact_uid, field_name="artifact_uid")
-        async with self._lock:
+
+        def _scan_ref_sync() -> ArtifactRef | None:
             for meta in self._root.glob(f"*/{safe_uid}/*.meta.json"):
                 rec = StoredArtifactRecord.model_validate_json(meta.read_text(encoding="utf-8"))
                 return rec.ref
-        return None
+            return None
+
+        async with self._lock:
+            return await asyncio.to_thread(_scan_ref_sync)
 
     async def delete(self, storage_key: str) -> bool:
         target = self._resolve_safe_path(storage_key)
         meta_path = self._meta_path(target)
-        async with self._lock:
+
+        def _delete_sync() -> bool:
             existed = target.exists() or meta_path.exists()
             if target.exists():
                 target.unlink()
@@ -437,10 +479,14 @@ class LocalFsArtifactStore:
                 meta_path.unlink()
             return existed
 
+        async with self._lock:
+            return await asyncio.to_thread(_delete_sync)
+
     async def purge_expired(self, now: datetime | None = None) -> int:
         cutoff = now or _utc_now()
-        removed = 0
-        async with self._lock:
+
+        def _purge_sync() -> int:
+            removed = 0
             for meta_path in list(self._root.rglob("*.meta.json")):
                 try:
                     raw = json.loads(meta_path.read_text(encoding="utf-8"))
@@ -454,4 +500,7 @@ class LocalFsArtifactStore:
                     if meta_path.exists():
                         meta_path.unlink()
                     removed += 1
-        return removed
+            return removed
+
+        async with self._lock:
+            return await asyncio.to_thread(_purge_sync)

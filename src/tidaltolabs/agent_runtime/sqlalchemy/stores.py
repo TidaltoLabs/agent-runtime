@@ -2,26 +2,36 @@
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
+import hashlib
+import random
 import uuid
+import weakref
 from collections.abc import Mapping
 from datetime import datetime, timedelta, timezone
 from typing import Any, cast
 
-from sqlalchemy import RowMapping, and_, delete, func, or_, select, update
-from sqlalchemy.ext.asyncio import AsyncEngine
+from sqlalchemy import ColumnElement, RowMapping, and_, delete, func, or_, select, text, update
+from sqlalchemy.exc import IntegrityError, OperationalError
+from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
 from tidaltolabs.agent_core import TextSanitizer
 from tidaltolabs.agent_protocol import (
     ArtifactRef,
     AsyncTaskRecord,
     CanonicalMessage,
+    GuardSource,
     TaskStatus,
     ToolAuditRecord,
     ToolAuditStatus,
     TurnAuditRecord,
     TurnAuditStatus,
+    TurnPhase,
+    is_turn_phase,
 )
 
 from tidaltolabs.agent_runtime.audit import sanitize_tool_audit, sanitize_turn_audit
+from tidaltolabs.agent_runtime.errors import ConversationAccessError
 from tidaltolabs.agent_runtime.scheduler import ScheduledJobRecord
 from tidaltolabs.agent_runtime.sqlalchemy.migrations import (
     get_agent_schema_version,
@@ -50,12 +60,41 @@ def _as_utc_req(value: Any) -> datetime:
     return _as_utc(value) or _utc_now()
 
 
+_SQLITE_WRITE_LOCKS: weakref.WeakKeyDictionary[AsyncEngine, asyncio.Lock] = weakref.WeakKeyDictionary()
+
+
+def _get_sqlite_write_lock(engine: AsyncEngine) -> asyncio.Lock:
+    lock = _SQLITE_WRITE_LOCKS.get(engine)
+    if lock is None:
+        lock = asyncio.Lock()
+        _SQLITE_WRITE_LOCKS[engine] = lock
+    return lock
+
+
 class SqlAlchemyConversationStore:
     """基于 SQLAlchemy AsyncEngine 的会话 CRUD、游标消息读取与幂等交付回写实现。"""
 
     def __init__(self, engine: AsyncEngine, tables: AgentTableBundle) -> None:
         self._engine = engine
         self._tables = tables
+        self._conv_locks: weakref.WeakValueDictionary[str, asyncio.Lock] = weakref.WeakValueDictionary()
+
+    def _conv_lock(self, conversation_uid: str) -> asyncio.Lock:
+        lock = self._conv_locks.get(conversation_uid)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._conv_locks[conversation_uid] = lock
+        return lock
+
+    @contextlib.asynccontextmanager
+    async def _acquire_write_guard(self, conversation_uid: str) -> Any:
+        """SQLite 串行化库级写事务防 SHARED->RESERVED 锁死；非 SQLite 按会话加进程内互斥锁。"""
+        if self._engine.dialect.name == "sqlite":
+            async with _get_sqlite_write_lock(self._engine), self._conv_lock(conversation_uid):
+                yield
+        else:
+            async with self._conv_lock(conversation_uid):
+                yield
 
     def _row_to_conversation(self, row: RowMapping) -> ConversationRecord:
         return ConversationRecord(
@@ -97,44 +136,84 @@ class SqlAlchemyConversationStore:
         now = _utc_now()
         tbl = self._tables.conversation
         meta_dict = dict(metadata or {})
-        async with self._engine.begin() as conn:
-            existing = (
-                await conn.execute(select(tbl).where(tbl.c.conversation_uid == conversation_uid))
-            ).mappings().first()
-            if existing is not None:
-                await conn.execute(
-                    update(tbl)
-                    .where(tbl.c.conversation_uid == conversation_uid)
-                    .values(
-                        user_id=str(user_id),
-                        principal=principal,
-                        mode=mode,
-                        title=title,
-                        group_name=group_name,
-                        metadata=meta_dict,
-                        updated_at=now,
-                    )
-                )
-            else:
-                await conn.execute(
-                    tbl.insert().values(
-                        conversation_uid=conversation_uid,
-                        user_id=str(user_id),
-                        principal=principal,
-                        mode=mode,
-                        title=title,
-                        group_name=group_name,
-                        rolling_summary=None,
-                        message_count=0,
-                        metadata=meta_dict,
-                        created_at=now,
-                        updated_at=now,
-                    )
-                )
-            fresh = (
-                await conn.execute(select(tbl).where(tbl.c.conversation_uid == conversation_uid))
-            ).mappings().one()
-        return self._row_to_conversation(fresh)
+        async with self._acquire_write_guard(conversation_uid):
+            for attempt in range(4):
+                try:
+                    async with self._engine.begin() as conn:
+                        existing = (
+                            await conn.execute(select(tbl).where(tbl.c.conversation_uid == conversation_uid))
+                        ).mappings().first()
+                        if existing is not None:
+                            if str(existing["user_id"]) != str(user_id):
+                                raise ConversationAccessError("会话已被其他用户占用，禁止覆盖属主。")
+                            await conn.execute(
+                                update(tbl)
+                                .where(tbl.c.conversation_uid == conversation_uid)
+                                .values(
+                                    principal=principal if principal is not None else existing["principal"],
+                                    mode=mode,
+                                    title=title,
+                                    group_name=group_name if group_name is not None else existing["group_name"],
+                                    metadata=meta_dict if metadata is not None else dict(existing["metadata"] or {}),
+                                    updated_at=now,
+                                )
+                            )
+                        else:
+                            try:
+                                await conn.execute(
+                                    tbl.insert().values(
+                                        conversation_uid=conversation_uid,
+                                        user_id=str(user_id),
+                                        principal=principal,
+                                        mode=mode,
+                                        title=title,
+                                        group_name=group_name,
+                                        rolling_summary=None,
+                                        message_count=0,
+                                        metadata=meta_dict,
+                                        created_at=now,
+                                        updated_at=now,
+                                    )
+                                )
+                            except IntegrityError as exc:
+                                # 并发插入冲突时先外层重试读取校验属主
+                                raise exc
+                        fresh = (
+                            await conn.execute(select(tbl).where(tbl.c.conversation_uid == conversation_uid))
+                        ).mappings().one()
+                    return self._row_to_conversation(fresh)
+                except IntegrityError as exc:
+                    # 重读现有会话校验属主；同用户覆盖更新，异用户抛 ConversationAccessError
+                    async with self._engine.begin() as conn2:
+                        existing2 = (
+                            await conn2.execute(select(tbl).where(tbl.c.conversation_uid == conversation_uid))
+                        ).mappings().first()
+                        if existing2 is not None:
+                            if str(existing2["user_id"]) != str(user_id):
+                                raise ConversationAccessError("会话已被其他用户占用，禁止覆盖属主。") from exc
+                            await conn2.execute(
+                                update(tbl)
+                                .where(tbl.c.conversation_uid == conversation_uid)
+                                .values(
+                                    principal=principal if principal is not None else existing2["principal"],
+                                    mode=mode,
+                                    title=title,
+                                    group_name=group_name if group_name is not None else existing2["group_name"],
+                                    metadata=meta_dict if metadata is not None else dict(existing2["metadata"] or {}),
+                                    updated_at=now,
+                                )
+                            )
+                            fresh2 = (
+                                await conn2.execute(select(tbl).where(tbl.c.conversation_uid == conversation_uid))
+                            ).mappings().one()
+                            return self._row_to_conversation(fresh2)
+                    if attempt >= 3:
+                        raise
+                except OperationalError:
+                    if attempt >= 3:
+                        raise
+                    await asyncio.sleep(0.005 * (2**attempt) + random.uniform(0.0, 0.01))
+        raise RuntimeError("create_conversation 重试耗尽")
 
     async def get_conversation(
         self,
@@ -180,28 +259,54 @@ class SqlAlchemyConversationStore:
         metadata: dict[str, Any] | None = None,
     ) -> ConversationRecord | None:
         tbl = self._tables.conversation
-        async with self._engine.begin() as conn:
-            existing = (
-                await conn.execute(select(tbl).where(tbl.c.conversation_uid == conversation_uid))
-            ).mappings().first()
-            if existing is None:
-                return None
-            values: dict[str, Any] = {"updated_at": _utc_now()}
-            if title is not None:
-                values["title"] = title
-            if group_name is not None:
-                values["group_name"] = group_name
-            if rolling_summary is not None:
-                values["rolling_summary"] = rolling_summary
-            if metadata is not None:
-                merged = dict(existing["metadata"] or {})
-                merged.update(metadata)
-                values["metadata"] = merged
-            await conn.execute(update(tbl).where(tbl.c.conversation_uid == conversation_uid).values(**values))
-            fresh = (
-                await conn.execute(select(tbl).where(tbl.c.conversation_uid == conversation_uid))
-            ).mappings().one()
-        return self._row_to_conversation(fresh)
+        async with self._acquire_write_guard(conversation_uid):
+            for attempt in range(4):
+                try:
+                    async with self._engine.begin() as conn:
+                        existing = (
+                            await conn.execute(select(tbl).where(tbl.c.conversation_uid == conversation_uid))
+                        ).mappings().first()
+                        if existing is None:
+                            return None
+                        values: dict[str, Any] = {"updated_at": _utc_now()}
+                        if title is not None:
+                            values["title"] = title
+                        if group_name is not None:
+                            values["group_name"] = group_name
+                        if rolling_summary is not None:
+                            values["rolling_summary"] = rolling_summary
+                        if metadata is not None:
+                            merged = dict(existing["metadata"] or {})
+                            merged.update(metadata)
+                            values["metadata"] = merged
+                        await conn.execute(
+                            update(tbl).where(tbl.c.conversation_uid == conversation_uid).values(**values)
+                        )
+                        fresh = (
+                            await conn.execute(select(tbl).where(tbl.c.conversation_uid == conversation_uid))
+                        ).mappings().one()
+                    return self._row_to_conversation(fresh)
+                except OperationalError:
+                    if attempt >= 3:
+                        raise
+                    await asyncio.sleep(0.005 * (2**attempt) + random.uniform(0.0, 0.01))
+        raise RuntimeError("update_conversation 重试耗尽")
+
+    async def _lock_conversation_row(self, conn: AsyncConnection, conversation_uid: str) -> None:
+        """PostgreSQL 下对会话行加 SELECT FOR UPDATE 排他锁；会话行缺失时降级事务级咨询锁。"""
+        if conn.dialect.name == "postgresql":
+            conv_tbl = self._tables.conversation
+            row = (
+                await conn.execute(
+                    select(conv_tbl.c.conversation_uid)
+                    .where(conv_tbl.c.conversation_uid == conversation_uid)
+                    .with_for_update()
+                )
+            ).first()
+            if row is None:
+                digest = hashlib.blake2b(f"conv:{conversation_uid}".encode(), digest_size=8).digest()
+                lock_id = int.from_bytes(digest, byteorder="big", signed=False) & 0x7FFF_FFFF_FFFF_FFFF
+                await conn.execute(text("SELECT pg_advisory_xact_lock(:lock_id)"), {"lock_id": lock_id})
 
     async def append_messages(
         self,
@@ -212,48 +317,58 @@ class SqlAlchemyConversationStore:
             return 0
         msg_tbl = self._tables.message
         conv_tbl = self._tables.conversation
-        now = _utc_now()
-        async with self._engine.begin() as conn:
-            max_seq_val = (
-                await conn.execute(
-                    select(func.coalesce(func.max(msg_tbl.c.seq), 0)).where(
-                        msg_tbl.c.conversation_uid == conversation_uid
-                    )
-                )
-            ).scalar_one()
-            seq = int(max_seq_val or 0)
-            rows_to_insert: list[dict[str, Any]] = []
-            for msg in messages:
-                seq += 1
-                dumped = msg.model_dump(by_alias=True, mode="json")
-                rows_to_insert.append(
-                    {
-                        "message_uid": msg.id or f"msg_{uuid.uuid4().hex[:12]}",
-                        "conversation_uid": conversation_uid,
-                        "seq": seq,
-                        "role": msg.role,
-                        "blocks": dumped.get("blocks", []),
-                        "task_uid": None,
-                        "metadata": dumped.get("metadata", {}),
-                        "created_at": _as_utc(msg.created_at) or now,
-                    }
-                )
-            await conn.execute(msg_tbl.insert(), rows_to_insert)
-            total_count = int(
-                (
-                    await conn.execute(
-                        select(func.count()).select_from(msg_tbl).where(
-                            msg_tbl.c.conversation_uid == conversation_uid
+        max_attempts = 5
+        async with self._acquire_write_guard(conversation_uid):
+            for attempt in range(max_attempts):
+                now = _utc_now()
+                try:
+                    async with self._engine.begin() as conn:
+                        await self._lock_conversation_row(conn, conversation_uid)
+                        max_seq_val = (
+                            await conn.execute(
+                                select(func.coalesce(func.max(msg_tbl.c.seq), 0)).where(
+                                    msg_tbl.c.conversation_uid == conversation_uid
+                                )
+                            )
+                        ).scalar_one()
+                        seq = int(max_seq_val or 0)
+                        rows_to_insert: list[dict[str, Any]] = []
+                        for msg in messages:
+                            seq += 1
+                            dumped = msg.model_dump(by_alias=True, mode="json")
+                            rows_to_insert.append(
+                                {
+                                    "message_uid": msg.id or f"msg_{uuid.uuid4().hex[:12]}",
+                                    "conversation_uid": conversation_uid,
+                                    "seq": seq,
+                                    "role": msg.role,
+                                    "blocks": dumped.get("blocks", []),
+                                    "task_uid": None,
+                                    "metadata": dumped.get("metadata", {}),
+                                    "created_at": _as_utc(msg.created_at) or now,
+                                }
+                            )
+                        await conn.execute(msg_tbl.insert(), rows_to_insert)
+                        total_count = int(
+                            (
+                                await conn.execute(
+                                    select(func.count()).select_from(msg_tbl).where(
+                                        msg_tbl.c.conversation_uid == conversation_uid
+                                    )
+                                )
+                            ).scalar_one()
                         )
-                    )
-                ).scalar_one()
-            )
-            await conn.execute(
-                update(conv_tbl)
-                .where(conv_tbl.c.conversation_uid == conversation_uid)
-                .values(message_count=total_count, updated_at=now)
-            )
-        return total_count
+                        await conn.execute(
+                            update(conv_tbl)
+                            .where(conv_tbl.c.conversation_uid == conversation_uid)
+                            .values(message_count=total_count, updated_at=now)
+                        )
+                    return total_count
+                except (IntegrityError, OperationalError):
+                    if attempt >= max_attempts - 1:
+                        raise
+                    await asyncio.sleep(0.005 * (2**attempt) + random.uniform(0.0, 0.01))
+        return 0
 
     async def get_messages(
         self,
@@ -278,14 +393,46 @@ class SqlAlchemyConversationStore:
             rows = (await conn.execute(stmt)).mappings().all()
         return [self._row_to_message(row) for row in rows]
 
+    async def get_recent_messages(
+        self,
+        conversation_uid: str,
+        *,
+        limit: int = 40,
+        before_seq: int | None = None,
+    ) -> list[CanonicalMessage]:
+        """按 seq 倒序读取最近 `limit` 条消息（支持 `before_seq` 向前翻页），再反转为正序。"""
+        eff_limit = max(0, int(limit))
+        if eff_limit == 0:
+            return []
+        msg_tbl = self._tables.message
+        conditions = [msg_tbl.c.conversation_uid == conversation_uid]
+        if before_seq is not None:
+            conditions.append(msg_tbl.c.seq < int(before_seq))
+        stmt = select(msg_tbl).where(and_(*conditions)).order_by(msg_tbl.c.seq.desc()).limit(eff_limit)
+        async with self._engine.connect() as conn:
+            rows = (await conn.execute(stmt)).mappings().all()
+        return [self._row_to_message(row) for row in reversed(rows)]
+
     async def delete_conversation(self, conversation_uid: str) -> bool:
         conv_tbl = self._tables.conversation
         msg_tbl = self._tables.message
-        async with self._engine.begin() as conn:
-            msg_res = await conn.execute(delete(msg_tbl).where(msg_tbl.c.conversation_uid == conversation_uid))
-            conv_res = await conn.execute(delete(conv_tbl).where(conv_tbl.c.conversation_uid == conversation_uid))
-            deleted_rows = int(conv_res.rowcount or 0) + int(msg_res.rowcount or 0)
-        return deleted_rows > 0
+        async with self._acquire_write_guard(conversation_uid):
+            for attempt in range(4):
+                try:
+                    async with self._engine.begin() as conn:
+                        msg_res = await conn.execute(
+                            delete(msg_tbl).where(msg_tbl.c.conversation_uid == conversation_uid)
+                        )
+                        conv_res = await conn.execute(
+                            delete(conv_tbl).where(conv_tbl.c.conversation_uid == conversation_uid)
+                        )
+                        deleted_rows = int(conv_res.rowcount or 0) + int(msg_res.rowcount or 0)
+                    return deleted_rows > 0
+                except OperationalError:
+                    if attempt >= 3:
+                        raise
+                    await asyncio.sleep(0.005 * (2**attempt) + random.uniform(0.0, 0.01))
+        raise RuntimeError("delete_conversation 重试耗尽")
 
     async def append_delivery_message_atomic(
         self,
@@ -296,59 +443,89 @@ class SqlAlchemyConversationStore:
         """在单数据库事务内按 (conversation_uid, task_uid) 幂等写入异步交付卡片。"""
         msg_tbl = self._tables.message
         conv_tbl = self._tables.conversation
-        now = _utc_now()
-        async with self._engine.begin() as conn:
-            existing = (
-                await conn.execute(
-                    select(msg_tbl.c.message_uid)
-                    .where(
-                        and_(
-                            msg_tbl.c.conversation_uid == conversation_uid,
-                            msg_tbl.c.task_uid == task_uid,
-                        )
-                    )
-                    .limit(1)
-                )
-            ).first()
-            if existing is not None:
-                return False
+        max_attempts = 5
+        async with self._acquire_write_guard(conversation_uid):
+            for attempt in range(max_attempts):
+                now = _utc_now()
+                try:
+                    async with self._engine.begin() as conn:
+                        await self._lock_conversation_row(conn, conversation_uid)
+                        existing = (
+                            await conn.execute(
+                                select(msg_tbl.c.message_uid)
+                                .where(
+                                    and_(
+                                        msg_tbl.c.conversation_uid == conversation_uid,
+                                        msg_tbl.c.task_uid == task_uid,
+                                    )
+                                )
+                                .limit(1)
+                            )
+                        ).first()
+                        if existing is not None:
+                            return False
 
-            max_seq_val = (
-                await conn.execute(
-                    select(func.coalesce(func.max(msg_tbl.c.seq), 0)).where(
-                        msg_tbl.c.conversation_uid == conversation_uid
-                    )
-                )
-            ).scalar_one()
-            next_seq = int(max_seq_val or 0) + 1
-            dumped = message.model_dump(by_alias=True, mode="json")
-            await conn.execute(
-                msg_tbl.insert().values(
-                    message_uid=message.id or f"msg_{uuid.uuid4().hex[:12]}",
-                    conversation_uid=conversation_uid,
-                    seq=next_seq,
-                    role=message.role,
-                    blocks=dumped.get("blocks", []),
-                    task_uid=task_uid,
-                    metadata=dumped.get("metadata", {}),
-                    created_at=_as_utc(message.created_at) or now,
-                )
-            )
-            total_count = int(
-                (
-                    await conn.execute(
-                        select(func.count()).select_from(msg_tbl).where(
-                            msg_tbl.c.conversation_uid == conversation_uid
+                        max_seq_val = (
+                            await conn.execute(
+                                select(func.coalesce(func.max(msg_tbl.c.seq), 0)).where(
+                                    msg_tbl.c.conversation_uid == conversation_uid
+                                )
+                            )
+                        ).scalar_one()
+                        next_seq = int(max_seq_val or 0) + 1
+                        dumped = message.model_dump(by_alias=True, mode="json")
+                        await conn.execute(
+                            msg_tbl.insert().values(
+                                message_uid=message.id or f"msg_{uuid.uuid4().hex[:12]}",
+                                conversation_uid=conversation_uid,
+                                seq=next_seq,
+                                role=message.role,
+                                blocks=dumped.get("blocks", []),
+                                task_uid=task_uid,
+                                metadata=dumped.get("metadata", {}),
+                                created_at=_as_utc(message.created_at) or now,
+                            )
                         )
-                    )
-                ).scalar_one()
-            )
-            await conn.execute(
-                update(conv_tbl)
-                .where(conv_tbl.c.conversation_uid == conversation_uid)
-                .values(message_count=total_count, updated_at=now)
-            )
-        return True
+                        total_count = int(
+                            (
+                                await conn.execute(
+                                    select(func.count()).select_from(msg_tbl).where(
+                                        msg_tbl.c.conversation_uid == conversation_uid
+                                    )
+                                )
+                            ).scalar_one()
+                        )
+                        await conn.execute(
+                            update(conv_tbl)
+                            .where(conv_tbl.c.conversation_uid == conversation_uid)
+                            .values(message_count=total_count, updated_at=now)
+                        )
+                    return True
+                except IntegrityError:
+                    # 若是唯一索引 uq_msg_conv_task 命中的并发重复交付，则安全返回 False
+                    async with self._engine.connect() as conn:
+                        dup = (
+                            await conn.execute(
+                                select(msg_tbl.c.message_uid)
+                                .where(
+                                    and_(
+                                        msg_tbl.c.conversation_uid == conversation_uid,
+                                        msg_tbl.c.task_uid == task_uid,
+                                    )
+                                )
+                                .limit(1)
+                            )
+                        ).first()
+                        if dup is not None:
+                            return False
+                    if attempt >= max_attempts - 1:
+                        raise
+                    await asyncio.sleep(0.005 * (2**attempt))
+                except OperationalError:
+                    if attempt >= max_attempts - 1:
+                        raise
+                    await asyncio.sleep(0.005 * (2**attempt) + random.uniform(0.0, 0.01))
+        return False
 
 
 class SqlAlchemyTaskLedgerStore:
@@ -367,6 +544,8 @@ class SqlAlchemyTaskLedgerStore:
             title=str(row["title"]),
             status=cast(TaskStatus, str(row["status"])),
             conversation_uid=str(row["conversation_uid"]) if row["conversation_uid"] is not None else None,
+            owner_id=str(row["owner_id"]) if row.get("owner_id") is not None else None,
+            worker_id=str(row["worker_id"]) if row.get("worker_id") is not None else None,
             stage=str(row["stage"]) if row["stage"] is not None else None,
             progress_pct=int(row["progress_pct"] or 0),
             artifact=artifact,
@@ -390,6 +569,8 @@ class SqlAlchemyTaskLedgerStore:
                     title=record.title,
                     status=record.status,
                     conversation_uid=record.conversation_uid,
+                    owner_id=str(record.owner_id) if record.owner_id is not None else None,
+                    worker_id=record.worker_id,
                     stage=record.stage,
                     progress_pct=record.progress_pct,
                     artifact=dumped_art,
@@ -412,6 +593,7 @@ class SqlAlchemyTaskLedgerStore:
         self,
         *,
         conversation_uid: str | None = None,
+        owner_id: str | int | None = None,
         status: TaskStatus | None = None,
         limit: int = 50,
     ) -> list[AsyncTaskRecord]:
@@ -419,6 +601,8 @@ class SqlAlchemyTaskLedgerStore:
         stmt = select(tbl)
         if conversation_uid is not None:
             stmt = stmt.where(tbl.c.conversation_uid == conversation_uid)
+        if owner_id is not None:
+            stmt = stmt.where(tbl.c.owner_id == str(owner_id))
         if status is not None:
             stmt = stmt.where(tbl.c.status == status)
         stmt = stmt.order_by(tbl.c.created_at.desc()).limit(limit)
@@ -443,11 +627,18 @@ class SqlAlchemyTaskLedgerStore:
             merged_summary = dict(existing["summary_payload"] or {})
             if summary_payload:
                 merged_summary.update(summary_payload)
+            eff_status = existing["status"]
+            if status is not None:
+                cur_status = str(existing["status"])
+                if cur_status not in {"succeeded", "failed", "cancelled", "interrupted"}:
+                    eff_status = status
+                elif status not in {"queued", "running"}:
+                    eff_status = status
             await conn.execute(
                 update(tbl)
                 .where(tbl.c.task_uid == task_uid)
                 .values(
-                    status=status if status is not None else existing["status"],
+                    status=eff_status,
                     stage=stage if stage is not None else existing["stage"],
                     progress_pct=progress_pct if progress_pct is not None else existing["progress_pct"],
                     summary_payload=merged_summary,
@@ -511,13 +702,16 @@ class SqlAlchemyTaskLedgerStore:
             fresh = (await conn.execute(select(tbl).where(tbl.c.task_uid == task_uid))).mappings().one()
         return self._row_to_task(fresh)
 
-    async def mark_interrupted_running_tasks(self) -> int:
+    async def mark_interrupted_running_tasks(self, *, worker_id: str | None = None) -> int:
         tbl = self._tables.async_task
         now = _utc_now()
+        cond: ColumnElement[bool] = tbl.c.status.in_(["queued", "running"])
+        if worker_id is not None:
+            cond = and_(cond, tbl.c.worker_id == worker_id)
         async with self._engine.begin() as conn:
             res = await conn.execute(
                 update(tbl)
-                .where(tbl.c.status.in_(["queued", "running"]))
+                .where(cond)
                 .values(
                     status="interrupted",
                     error_message=func.coalesce(tbl.c.error_message, "服务重启或主动停止导致任务中断"),
@@ -593,6 +787,43 @@ class SqlAlchemyScheduleStore:
             row = (await conn.execute(select(tbl).where(tbl.c.job_uid == job_uid))).mappings().first()
         return self._row_to_job(row) if row is not None else None
 
+    async def list_jobs(
+        self,
+        *,
+        owner_id: str | None = None,
+        enabled: bool | None = None,
+    ) -> list[ScheduledJobRecord]:
+        """按属主与启用状态查询定时任务列表。"""
+        tbl = self._tables.scheduled_job
+        stmt = select(tbl)
+        if owner_id is not None:
+            stmt = stmt.where(tbl.c.owner_id == str(owner_id))
+        if enabled is not None:
+            stmt = stmt.where(tbl.c.enabled.is_(bool(enabled)))
+        stmt = stmt.order_by(tbl.c.next_run_at.asc())
+        async with self._engine.connect() as conn:
+            rows = (await conn.execute(stmt)).mappings().all()
+        return [self._row_to_job(row) for row in rows]
+
+    async def toggle_job(
+        self,
+        job_uid: str,
+        *,
+        enabled: bool,
+        owner_id: str | None = None,
+    ) -> ScheduledJobRecord | None:
+        """切换定时任务启用状态；传入 owner_id 时强制校验任务属主。"""
+        tbl = self._tables.scheduled_job
+        async with self._engine.begin() as conn:
+            existing = (await conn.execute(select(tbl).where(tbl.c.job_uid == job_uid))).mappings().first()
+            if existing is None:
+                return None
+            if owner_id is not None and str(existing["owner_id"]) != str(owner_id):
+                raise PermissionError(f"无权操作其他用户的定时任务: {job_uid}")
+            await conn.execute(update(tbl).where(tbl.c.job_uid == job_uid).values(enabled=bool(enabled)))
+            fresh = (await conn.execute(select(tbl).where(tbl.c.job_uid == job_uid))).mappings().one()
+        return self._row_to_job(fresh)
+
     async def list_due_jobs(self, now: datetime | None = None) -> list[ScheduledJobRecord]:
         cutoff = _as_utc_req(now) if now is not None else _utc_now()
         tbl = self._tables.scheduled_job
@@ -643,6 +874,26 @@ class SqlAlchemyScheduleStore:
                 .values(lease_owner=None, lease_expires_at=None)
             )
 
+    async def renew_due_lock(
+        self,
+        job_uid: str,
+        worker_id: str,
+        *,
+        ttl_seconds: int = 60,
+        now: datetime | None = None,
+    ) -> bool:
+        """由当前持锁 Worker 原子续期定时任务租约，避免长耗时任务超时重入。"""
+        cur = _as_utc_req(now) if now is not None else _utc_now()
+        expires_at = cur + timedelta(seconds=max(1, ttl_seconds))
+        tbl = self._tables.scheduled_job
+        async with self._engine.begin() as conn:
+            res = await conn.execute(
+                update(tbl)
+                .where(and_(tbl.c.job_uid == job_uid, tbl.c.lease_owner == worker_id))
+                .values(lease_expires_at=expires_at)
+            )
+            return int(res.rowcount or 0) > 0
+
     async def record_execution(
         self,
         job_uid: str,
@@ -682,6 +933,13 @@ class SqlAlchemyAuditStore:
         self._sanitizer = sanitizer or TextSanitizer()
 
     def _row_to_turn_audit(self, row: RowMapping) -> TurnAuditRecord:
+        raw_phase = row.get("phase")
+        phase_val: TurnPhase | None = (
+            cast(TurnPhase, str(raw_phase))
+            if isinstance(raw_phase, str) and is_turn_phase(raw_phase)
+            else None
+        )
+        raw_tc = row.get("transition_count")
         return TurnAuditRecord(
             run_id=str(row["run_id"]),
             conversation_uid=str(row["conversation_uid"]),
@@ -691,6 +949,8 @@ class SqlAlchemyAuditStore:
             status=cast(TurnAuditStatus, str(row["status"])),
             finish_reason=str(row["finish_reason"]) if row["finish_reason"] is not None else None,
             reason_detail=str(row["reason_detail"]) if row["reason_detail"] is not None else None,
+            phase=phase_val,
+            transition_count=int(raw_tc or 0),
             total_steps=int(row["total_steps"] or 0),
             tool_call_count=int(row["tool_call_count"] or 0),
             subagent_count=int(row["subagent_count"] or 0),
@@ -704,7 +964,7 @@ class SqlAlchemyAuditStore:
             provider_id=str(row["provider_id"]) if row["provider_id"] is not None else None,
             system1_ready=bool(row["system1_ready"]),
             guard_verdict=str(row["guard_verdict"]) if row["guard_verdict"] is not None else None,
-            guard_source=str(row["guard_source"]) if row["guard_source"] is not None else None,
+            guard_source=cast(GuardSource, str(row["guard_source"])) if row["guard_source"] is not None else None,
             guard_latency_ms=int(row["guard_latency_ms"] or 0),
             fast_lane_route=str(row["fast_lane_route"]) if row["fast_lane_route"] is not None else None,
             compacted_layers=list(row["compacted_layers"] or []),
@@ -756,6 +1016,8 @@ class SqlAlchemyAuditStore:
             "status": cleaned.status,
             "finish_reason": cleaned.finish_reason,
             "reason_detail": cleaned.reason_detail,
+            "phase": cleaned.phase,
+            "transition_count": cleaned.transition_count,
             "total_steps": cleaned.total_steps,
             "tool_call_count": cleaned.tool_call_count,
             "subagent_count": cleaned.subagent_count,

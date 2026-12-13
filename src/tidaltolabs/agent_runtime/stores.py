@@ -10,6 +10,8 @@ from pydantic import BaseModel, ConfigDict, Field
 from pydantic.alias_generators import to_camel
 from tidaltolabs.agent_protocol import ArtifactRef, AsyncTaskRecord, CanonicalMessage, TaskStatus
 
+from tidaltolabs.agent_runtime.errors import ConversationAccessError
+
 
 def _utc_now() -> datetime:
     return datetime.now(timezone.utc)
@@ -89,6 +91,14 @@ class ConversationStore(Protocol):
         limit: int = 100,
     ) -> list[CanonicalMessage]: ...
 
+    async def get_recent_messages(
+        self,
+        conversation_uid: str,
+        *,
+        limit: int = 40,
+        before_seq: int | None = None,
+    ) -> list[CanonicalMessage]: ...
+
     async def delete_conversation(self, conversation_uid: str) -> bool: ...
 
     async def append_delivery_message_atomic(
@@ -120,21 +130,40 @@ class InMemoryConversationStore:
         metadata: dict[str, Any] | None = None,
     ) -> ConversationRecord:
         now = _utc_now()
-        rec = ConversationRecord(
-            conversation_uid=conversation_uid,
-            user_id=user_id,
-            principal=principal,
-            mode=mode,
-            title=title,
-            group_name=group_name,
-            metadata=dict(metadata or {}),
-            created_at=now,
-            updated_at=now,
-        )
         async with self._lock:
+            existing = self._conversations.get(conversation_uid)
+            if existing is not None:
+                if str(existing.user_id) != str(user_id):
+                    raise ConversationAccessError("会话已被其他用户占用，禁止覆盖属主。")
+                updated = existing.model_copy(
+                    update={
+                        "principal": principal if principal is not None else existing.principal,
+                        "mode": mode,
+                        "title": title,
+                        "group_name": group_name if group_name is not None else existing.group_name,
+                        "metadata": dict(metadata) if metadata is not None else dict(existing.metadata),
+                        "updated_at": now,
+                    },
+                    deep=True,
+                )
+                self._conversations[conversation_uid] = updated
+                self._messages.setdefault(conversation_uid, [])
+                return updated.model_copy(deep=True)
+
+            rec = ConversationRecord(
+                conversation_uid=conversation_uid,
+                user_id=user_id,
+                principal=principal,
+                mode=mode,
+                title=title,
+                group_name=group_name,
+                metadata=dict(metadata or {}),
+                created_at=now,
+                updated_at=now,
+            )
             self._conversations[conversation_uid] = rec
             self._messages.setdefault(conversation_uid, [])
-        return rec.model_copy(deep=True)
+            return rec.model_copy(deep=True)
 
     async def get_conversation(
         self,
@@ -221,6 +250,28 @@ class InMemoryConversationStore:
             start = max(0, after_seq)
             return [m.model_copy(deep=True) for m in buf[start : start + limit]]
 
+    async def get_recent_messages(
+        self,
+        conversation_uid: str,
+        *,
+        limit: int = 40,
+        before_seq: int | None = None,
+    ) -> list[CanonicalMessage]:
+        """按倒序取最近 `limit` 条（支持 `before_seq` 游标），再反转为正序返回。"""
+        eff_limit = max(0, int(limit))
+        if eff_limit == 0:
+            return []
+        async with self._lock:
+            buf = self._messages.get(conversation_uid, [])
+            if before_seq is not None:
+                # 内存消息序号以 1 为起始：seq < before_seq 对应切片 [:before_seq - 1]
+                end = max(0, int(before_seq) - 1)
+                pool = buf[:end]
+            else:
+                pool = buf
+            sliced = pool[-eff_limit:]
+            return [m.model_copy(deep=True) for m in sliced]
+
     async def delete_conversation(self, conversation_uid: str) -> bool:
         async with self._lock:
             existed = conversation_uid in self._conversations or conversation_uid in self._messages
@@ -261,6 +312,7 @@ class TaskLedgerStore(Protocol):
         self,
         *,
         conversation_uid: str | None = None,
+        owner_id: str | int | None = None,
         status: TaskStatus | None = None,
         limit: int = 50,
     ) -> list[AsyncTaskRecord]: ...
@@ -291,7 +343,7 @@ class TaskLedgerStore(Protocol):
         status: TaskStatus = "failed",
     ) -> AsyncTaskRecord: ...
 
-    async def mark_interrupted_running_tasks(self) -> int: ...
+    async def mark_interrupted_running_tasks(self, *, worker_id: str | None = None) -> int: ...
 
 
 class InMemoryTaskLedgerStore:
@@ -323,6 +375,7 @@ class InMemoryTaskLedgerStore:
         self,
         *,
         conversation_uid: str | None = None,
+        owner_id: str | int | None = None,
         status: TaskStatus | None = None,
         limit: int = 50,
     ) -> list[AsyncTaskRecord]:
@@ -330,6 +383,8 @@ class InMemoryTaskLedgerStore:
             items = list(self._tasks.values())
             if conversation_uid is not None:
                 items = [t for t in items if t.conversation_uid == conversation_uid]
+            if owner_id is not None:
+                items = [t for t in items if t.owner_id is not None and str(t.owner_id) == str(owner_id)]
             if status is not None:
                 items = [t for t in items if t.status == status]
             items.sort(key=lambda t: t.created_at or _utc_now(), reverse=True)
@@ -351,9 +406,15 @@ class InMemoryTaskLedgerStore:
             merged_summary = dict(rec.summary_payload)
             if summary_payload:
                 merged_summary.update(summary_payload)
+            eff_status = rec.status
+            if status is not None:
+                if rec.status not in {"succeeded", "failed", "cancelled", "interrupted"}:
+                    eff_status = status
+                elif status not in {"queued", "running"}:
+                    eff_status = status
             updated = rec.model_copy(
                 update={
-                    "status": status if status is not None else rec.status,
+                    "status": eff_status,
                     "stage": stage if stage is not None else rec.stage,
                     "progress_pct": progress_pct if progress_pct is not None else rec.progress_pct,
                     "summary_payload": merged_summary,
@@ -410,12 +471,14 @@ class InMemoryTaskLedgerStore:
             self._tasks[task_uid] = updated
             return updated.model_copy(deep=True)
 
-    async def mark_interrupted_running_tasks(self) -> int:
+    async def mark_interrupted_running_tasks(self, *, worker_id: str | None = None) -> int:
         count = 0
         now = _utc_now()
         async with self._lock:
             for uid, rec in list(self._tasks.items()):
-                if rec.status in {"queued", "running"}:
+                if rec.status in {"queued", "running"} and (
+                    worker_id is None or rec.worker_id == worker_id
+                ):
                     self._tasks[uid] = rec.model_copy(
                         update={
                             "status": "interrupted",

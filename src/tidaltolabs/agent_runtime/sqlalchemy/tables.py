@@ -17,9 +17,10 @@ from sqlalchemy import (
     Table,
     Text,
     UniqueConstraint,
+    text,
 )
 
-AGENT_SCHEMA_LATEST_VERSION = 1
+AGENT_SCHEMA_LATEST_VERSION = 2
 
 AGENT_TABLE_SUFFIXES: tuple[str, ...] = (
     "schema_version",
@@ -122,6 +123,14 @@ def build_agent_tables(
         Column("created_at", DateTime(timezone=True), nullable=False),
         UniqueConstraint("conversation_uid", "seq", name=f"uq_{prefix}msg_conv_seq"),
         Index(f"ix_{prefix}msg_conv_task", "conversation_uid", "task_uid"),
+        Index(
+            f"uq_{prefix}msg_conv_task",
+            "conversation_uid",
+            "task_uid",
+            unique=True,
+            postgresql_where=text("task_uid IS NOT NULL"),
+            sqlite_where=text("task_uid IS NOT NULL"),
+        ),
     )
 
     async_task = Table(
@@ -132,6 +141,8 @@ def build_agent_tables(
         Column("title", String(255), nullable=False),
         Column("status", String(32), nullable=False),
         Column("conversation_uid", String(128), nullable=True),
+        Column("owner_id", String(128), nullable=True),
+        Column("worker_id", String(128), nullable=True),
         Column("stage", String(128), nullable=True),
         Column("progress_pct", Integer, nullable=False, default=0),
         Column("artifact", JSON, nullable=True),
@@ -141,6 +152,8 @@ def build_agent_tables(
         Column("updated_at", DateTime(timezone=True), nullable=False),
         Index(f"ix_{prefix}task_conv_created", "conversation_uid", "created_at"),
         Index(f"ix_{prefix}task_status", "status"),
+        Index(f"ix_{prefix}task_owner_created", "owner_id", "created_at"),
+        Index(f"ix_{prefix}task_worker_status", "worker_id", "status"),
     )
 
     scheduled_job = Table(
@@ -164,6 +177,7 @@ def build_agent_tables(
         Column("lease_owner", String(128), nullable=True),
         Column("lease_expires_at", DateTime(timezone=True), nullable=True),
         Index(f"ix_{prefix}sched_enabled_next", "enabled", "next_run_at"),
+        Index(f"ix_{prefix}sched_owner_next", "owner_id", "next_run_at"),
     )
 
     turn_audit = Table(
@@ -177,6 +191,8 @@ def build_agent_tables(
         Column("status", String(32), nullable=False),
         Column("finish_reason", String(64), nullable=True),
         Column("reason_detail", Text, nullable=True),
+        Column("phase", String(32), nullable=True),
+        Column("transition_count", Integer, nullable=False, default=0, server_default="0"),
         Column("total_steps", Integer, nullable=False, default=0),
         Column("tool_call_count", Integer, nullable=False, default=0),
         Column("subagent_count", Integer, nullable=False, default=0),

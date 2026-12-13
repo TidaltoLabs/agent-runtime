@@ -26,6 +26,18 @@ end
 return 0
 """
 
+_LUA_ACQUIRE_ACTIVE_RUN = """
+local cur = redis.call('GET', KEYS[1])
+if cur then
+  local ok, parsed = pcall(cjson.decode, cur)
+  if ok and parsed and parsed['runId'] ~= ARGV[2] and (parsed['status'] == nil or parsed['status'] == 'running') then
+    return cur
+  end
+end
+redis.call('SET', KEYS[1], ARGV[1], 'EX', tonumber(ARGV[3]))
+return 'OK'
+"""
+
 _TERMINAL_EVENTS = frozenset({"done", "error"})
 
 
@@ -70,6 +82,22 @@ def format_raw_sse_frame(event_name: str, data: dict[str, Any]) -> str:
     return f"{prefix}event: {event_name}\ndata: {json.dumps(data, ensure_ascii=False, default=str)}\n\n"
 
 
+def _decode_str(val: Any) -> str:
+    """将 Redis 返回的 bytes 或标量统一解码为 UTF-8 字符串。"""
+    if val is None:
+        return ""
+    if isinstance(val, bytes):
+        return val.decode("utf-8", errors="replace")
+    return str(val)
+
+
+def _decode_mapping(raw: Any) -> dict[str, str]:
+    """将 Redis 返回的 dict[bytes|str, bytes|str] 统一解码为 str 键值映射。"""
+    if not isinstance(raw, dict):
+        return {}
+    return {_decode_str(k): _decode_str(v) for k, v in raw.items()}
+
+
 @dataclass
 class _MemRawRunState:
     meta: dict[str, Any]
@@ -109,6 +137,7 @@ class RedisRawStreamBroker:
         self._tasks: dict[str, asyncio.Task[None]] = {}
         self._mem_runs: dict[str, _MemRawRunState] = {}
         self._mem_conv_active: dict[str, dict[str, Any]] = {}
+        self._conv_lock = asyncio.Lock()
 
     def _ttl(self) -> int:
         if self._ttl_provider is not None:
@@ -209,22 +238,78 @@ class RedisRawStreamBroker:
         if conversation_uid:
             await self.set_conversation_active_run(conversation_uid, meta)
 
-    async def set_conversation_active_run(self, conversation_uid: str, meta: dict[str, Any]) -> None:
-        """写入或刷新会话当前活跃 Run 元信息。"""
-        if not conversation_uid:
-            return
-        raw_uid = meta["user_id"]
+    def _build_active_payload(self, conversation_uid: str, meta: dict[str, Any]) -> dict[str, Any] | None:
+        raw_rid = meta.get("run_id")
+        raw_uid = meta.get("user_id")
+        if not raw_rid or raw_uid is None or raw_uid == "":
+            return None
         user_val: int | str = int(raw_uid) if str(raw_uid).lstrip("-").isdigit() else str(raw_uid)
-        payload: dict[str, Any] = {
-            "runId": meta["run_id"],
+        return {
+            "runId": str(raw_rid),
             "userId": user_val,
-            "mode": meta["mode"],
+            "mode": str(meta.get("mode") or "default"),
             "conversationUid": conversation_uid,
             "userMessage": meta.get("user_message", ""),
             "status": meta.get("status", "running"),
             "latestSeq": int(meta.get("latest_seq", 0)),
             "startedAt": int(meta.get("started_at", 0)),
         }
+
+    async def _acquire_conversation_active_run(
+        self,
+        conversation_uid: str,
+        meta: dict[str, Any],
+    ) -> None:
+        """原子抢占会话活跃 Run 锁（Redis 优先使用原子 Lua 脚本，冲突立即抛 RunBusyError）。"""
+        if not conversation_uid:
+            return
+        payload = self._build_active_payload(conversation_uid, meta)
+        if payload is None:
+            return
+        run_id = str(payload["runId"])
+        serialized = json.dumps(payload, ensure_ascii=False)
+        ttl = self._ttl()
+        redis = self._get_redis()
+
+        if redis is not None:
+            key = self._k_active(conversation_uid)
+            try:
+                if hasattr(redis, "eval"):
+                    lua_res = await redis.eval(_LUA_ACQUIRE_ACTIVE_RUN, 1, key, serialized, run_id, str(ttl))
+                    res_str = _decode_str(lua_res)
+                    if res_str != "OK":
+                        try:
+                            cur_obj = json.loads(res_str) if res_str else {}
+                        except json.JSONDecodeError:
+                            cur_obj = {}
+                        raise RunBusyError(conversation_uid, str(cur_obj.get("runId") or "unknown"))
+                    return
+                async with self._conv_lock:
+                    raw = await redis.get(key)
+                    if raw:
+                        cur = json.loads(_decode_str(raw))
+                        if cur and cur.get("runId") != run_id and cur.get("status", "running") == "running":
+                            raise RunBusyError(conversation_uid, str(cur.get("runId") or "unknown"))
+                    await redis.set(key, serialized, ex=ttl)
+                    return
+            except RunBusyError:
+                raise
+            except Exception as exc:
+                logger.warning("Redis 抢占会话活跃锁失败，降级本地内存锁: %s", type(exc).__name__)
+
+        async with self._conv_lock:
+            existing = self._mem_conv_active.get(conversation_uid)
+            if existing and existing.get("runId") != run_id and existing.get("status") == "running":
+                raise RunBusyError(conversation_uid, str(existing["runId"]))
+            self._mem_conv_active[conversation_uid] = payload
+
+    async def set_conversation_active_run(self, conversation_uid: str, meta: dict[str, Any]) -> None:
+        """写入或刷新会话当前活跃 Run 元信息。"""
+        if not conversation_uid:
+            return
+        payload = self._build_active_payload(conversation_uid, meta)
+        if payload is None:
+            return
         redis = self._get_redis()
         if redis is not None:
             try:
@@ -233,7 +318,8 @@ class RedisRawStreamBroker:
                 return
             except Exception:
                 pass
-        self._mem_conv_active[conversation_uid] = payload
+        async with self._conv_lock:
+            self._mem_conv_active[conversation_uid] = payload
 
     async def clear_conversation_active_run(self, conversation_uid: str, run_id: str) -> None:
         """仅当会话锁仍属于 `run_id` 时原子删除活跃锁（带 3 次重试）。"""
@@ -249,16 +335,17 @@ class RedisRawStreamBroker:
                     else:
                         raw = await redis.get(key)
                         if raw:
-                            cur = json.loads(raw)
+                            cur = json.loads(_decode_str(raw))
                             if cur.get("runId") == run_id:
                                 await redis.delete(key)
                     return
                 except Exception:
                     if attempt < 2:
                         await asyncio.sleep(0.05 * (attempt + 1))
-        cur_mem = self._mem_conv_active.get(conversation_uid)
-        if cur_mem and cur_mem.get("runId") == run_id:
-            self._mem_conv_active.pop(conversation_uid, None)
+        async with self._conv_lock:
+            cur_mem = self._mem_conv_active.get(conversation_uid)
+            if cur_mem and cur_mem.get("runId") == run_id:
+                self._mem_conv_active.pop(conversation_uid, None)
 
     async def get_conversation_active_run(self, conversation_uid: str, user_id: str | int) -> dict[str, Any] | None:
         """按用户归属查询指定会话当前运行中的活跃 Run。"""
@@ -270,7 +357,7 @@ class RedisRawStreamBroker:
             try:
                 raw = await redis.get(self._k_active(conversation_uid))
                 if raw:
-                    info = json.loads(raw)
+                    info = json.loads(_decode_str(raw))
             except Exception:
                 info = None
         if info is None:
@@ -317,8 +404,8 @@ class RedisRawStreamBroker:
                     await redis.hset(mkey, mapping=updates)
                     await redis.expire(mkey, ttl)
                     if conv_uid:
-                        raw_meta = await redis.hgetall(mkey)
-                        if raw_meta:
+                        raw_meta = _decode_mapping(await redis.hgetall(mkey))
+                        if raw_meta and raw_meta.get("run_id") and raw_meta.get("user_id"):
                             await self.set_conversation_active_run(conv_uid, raw_meta)
                     return
                 except Exception as exc:
@@ -349,7 +436,7 @@ class RedisRawStreamBroker:
             for attempt in range(3):
                 try:
                     mkey = self._k_meta(run_id)
-                    raw_meta = await redis.hgetall(mkey)
+                    raw_meta = _decode_mapping(await redis.hgetall(mkey))
                     conv_uid = str(raw_meta.get("conversation_uid") or "") if raw_meta else ""
                     await redis.hset(mkey, mapping={"status": status})
                     await redis.expire(mkey, self._ttl())
@@ -375,9 +462,9 @@ class RedisRawStreamBroker:
         redis = self._get_redis()
         if redis is not None:
             try:
-                raw = await redis.hgetall(self._k_meta(run_id))
+                raw = _decode_mapping(await redis.hgetall(self._k_meta(run_id)))
                 if raw:
-                    return dict(raw)
+                    return raw
             except Exception:
                 pass
         st = self._mem_runs.get(run_id)
@@ -425,9 +512,19 @@ class RedisRawStreamBroker:
     ) -> str:
         """拉起后台托管协程消费 SSE 事件帧并持久化缓冲，与客户端连接完全解耦。"""
         if conversation_uid:
-            existing = await self.get_conversation_active_run(conversation_uid, user_id)
-            if existing and existing.get("runId") != run_id:
-                raise RunBusyError(conversation_uid, str(existing["runId"]))
+            await self._acquire_conversation_active_run(
+                conversation_uid,
+                {
+                    "run_id": run_id,
+                    "user_id": str(user_id),
+                    "mode": str(mode),
+                    "conversation_uid": conversation_uid,
+                    "user_message": str(user_message or "")[:2000],
+                    "status": "running",
+                    "latest_seq": 0,
+                    "started_at": int(time.time()),
+                },
+            )
 
         await self.register_run(
             run_id=run_id,
@@ -534,8 +631,9 @@ class RedisRawStreamBroker:
             deadline = time.monotonic() + float(self._ttl())
 
             history_entries = await sub_redis.xrange(skey, "-", "+")
-            for entry_id, fields in history_entries:
-                last_stream_id = entry_id
+            for entry_id, raw_fields in history_entries:
+                last_stream_id = _decode_str(entry_id)
+                fields = _decode_mapping(raw_fields)
                 seq = int(fields.get("seq") or 0)
                 ev_name = str(fields.get("event") or "message")
                 try:
@@ -563,8 +661,9 @@ class RedisRawStreamBroker:
                         break
                 if resp:
                     for _, items in resp:
-                        for entry_id, fields in items:
-                            last_stream_id = entry_id
+                        for entry_id, raw_fields in items:
+                            last_stream_id = _decode_str(entry_id)
+                            fields = _decode_mapping(raw_fields)
                             seq = int(fields.get("seq") or 0)
                             ev_name = str(fields.get("event") or "message")
                             try:
@@ -590,8 +689,9 @@ class RedisRawStreamBroker:
                         tail_entries = await sub_redis.xrange(skey, f"({last_stream_id}", "+")
                     except Exception:
                         tail_entries = []
-                    for entry_id, fields in tail_entries:
-                        last_stream_id = entry_id
+                    for entry_id, raw_fields in tail_entries:
+                        last_stream_id = _decode_str(entry_id)
+                        fields = _decode_mapping(raw_fields)
                         seq = int(fields.get("seq") or 0)
                         ev_name = str(fields.get("event") or "message")
                         try:

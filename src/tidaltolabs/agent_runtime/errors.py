@@ -46,3 +46,10 @@ class TaskConflictError(RuntimeErrorBase):
 
     def __init__(self, message: str) -> None:
         super().__init__("TASK_CONFLICT", message, status_code=409)
+
+
+class ConversationAccessError(RuntimeErrorBase):
+    """会话归属校验失败或试图越权覆写他人会话。"""
+
+    def __init__(self, message: str = "无权访问或修改其他用户的会话资源。") -> None:
+        super().__init__("CONVERSATION_ACCESS_DENIED", message, status_code=403)
