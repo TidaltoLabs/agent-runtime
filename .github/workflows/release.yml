@@ -38,7 +38,7 @@ jobs:
       - name: Smoke test wheel
         run: |
           WHEEL_PATH=$(ls dist/*.whl | head -n 1)
-          uv run --isolated --no-project --with "$WHEEL_PATH" python -c "import tidaltolabs.agent_runtime as pkg; print(pkg.AgentSessionService, pkg.__version__)"
+          uv run --isolated --no-project --refresh --with "$WHEEL_PATH" python -c "import tidaltolabs.agent_runtime as pkg; print(pkg.AgentSessionService, pkg.__version__)"
       - uses: actions/upload-artifact@v4
         with:
           name: dist
@@ -68,7 +68,7 @@ jobs:
           path: dist/
       - uses: pypa/gh-action-pypi-publish@release/v1
         with:
-          attestations: false
+          attestations: true
           skip-existing: true
 
   publish-testpypi:
@@ -88,7 +88,7 @@ jobs:
           path: dist/
       - uses: pypa/gh-action-pypi-publish@release/v1
         with:
-          attestations: false
+          attestations: true
           skip-existing: true
           repository-url: https://test.pypi.org/legacy/
 
