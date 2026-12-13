@@ -133,7 +133,7 @@ def _header_user_resolver(request: Request) -> RequestUser:
 
 
 async def test_fastapi_router_end_to_end_and_ownership_guards() -> None:
-    assert __version__ == "0.5.0"
+    assert __version__ == "1.0.0b1"
     llm = _build_llm()
     app = AgentRuntimeApp(llm=llm)
     app.register_mode(ModeSpec(name="default", system_prompt="你是测试助手"))
@@ -421,7 +421,7 @@ async def test_session_service_passthrough_callbacks_and_cancel() -> None:
     """验证 start_turn 透传 before_step / on_step_persisted 与 broker.cancel_run 组合取消探针。"""
     from tidaltolabs.agent_llm import LlmMessage
 
-    assert __version__ == "0.5.0"
+    assert __version__ == "1.0.0b1"
     llm = _build_llm()
     app = AgentRuntimeApp(llm=llm)
     app.register_mode(ModeSpec(name="default", system_prompt="sys"))
@@ -456,6 +456,12 @@ async def test_session_service_passthrough_callbacks_and_cancel() -> None:
     assert seen_before == [1]
     assert "final_answer" in seen_persisted
     assert frames[-1].event == "done"
+
+    persisted_msgs = await svc.conversations.get_messages(conv_uid, limit=10)
+    asst_msg = [m for m in persisted_msgs if m.role == "assistant"][-1]
+    turn_snap = asst_msg.metadata["turnSnapshot"]
+    assert turn_snap["phase"] == "done"
+    assert isinstance(turn_snap["transitions"], list) and len(turn_snap["transitions"]) >= 2
 
     # 外部 is_cancelled 回调立即生效
     _, run_cancel = await svc.start_turn(

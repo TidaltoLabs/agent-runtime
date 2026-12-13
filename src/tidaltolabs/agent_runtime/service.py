@@ -26,9 +26,11 @@ from tidaltolabs.agent_protocol import (
     SseEventFrame,
     TextBlock,
     ToolAuditRecord,
+    TransitionRecord,
     TurnAuditRecord,
     TurnAuditStatus,
     TurnFrameAccumulator,
+    TurnPhase,
     TurnSnapshot,
     format_sse_frame,
 )
@@ -268,6 +270,35 @@ class AgentSessionService:
                 saved_assistant = True
                 elapsed_ms = max(0, int((time.perf_counter() - started_at) * 1000))
                 snap = acc.to_snapshot()
+                telem_raw = snap.telemetry or {}
+                snap_updates: dict[str, Any] = {}
+                raw_phase = telem_raw.get("phase")
+                valid_phases = {
+                    "ingress",
+                    "route",
+                    "reconcile",
+                    "call_llm",
+                    "act_tools",
+                    "exit_gate",
+                    "parked_hitl",
+                    "finalize",
+                    "done",
+                    "failed",
+                    "cancelled",
+                }
+                if isinstance(raw_phase, str) and raw_phase in valid_phases:
+                    phase_val: TurnPhase = raw_phase  # type: ignore[assignment]
+                    snap_updates["phase"] = phase_val
+                raw_transitions = telem_raw.get("transitions")
+                if isinstance(raw_transitions, list) and raw_transitions:
+                    parsed_transitions: list[TransitionRecord] = []
+                    for item in raw_transitions:
+                        with contextlib.suppress(Exception):
+                            parsed_transitions.append(TransitionRecord.model_validate(item))
+                    if parsed_transitions:
+                        snap_updates["transitions"] = parsed_transitions
+                if snap_updates:
+                    snap = snap.model_copy(update=snap_updates)
                 final_text = (snap.clean_content or "".join(assistant_chunks)).strip()
                 has_deliverable = bool(
                     final_text

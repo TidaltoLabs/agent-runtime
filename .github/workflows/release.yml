@@ -2,7 +2,7 @@ name: Release
 
 on:
   push:
-    tags: ['v[0-9]+.[0-9]+.[0-9]+']
+    tags: ['v[0-9]+.[0-9]+.[0-9]+', 'v[0-9]+.[0-9]+.[0-9]+-*']
   workflow_dispatch:
     inputs:
       publish_target:
@@ -112,3 +112,4 @@ jobs:
         with:
           body_path: ${{ runner.temp }}/release-notes.md
           files: dist/*
+          prerelease: ${{ contains(github.ref_name, '-') }}

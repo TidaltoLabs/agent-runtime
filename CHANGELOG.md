@@ -2,6 +2,12 @@
 
 所有重要变更都将记录在本文件中。格式遵循 Keep a Changelog。
 
+## [1.0.0-beta.1] - 2026-12-13
+
+### Added & Changed
+- 核心依赖升级对齐 `tidaltolabs-agent-protocol>=1.0.0b1` 与 `tidaltolabs-agent-core>=1.0.0b1`；
+- `AgentSessionService` 在轮次落库时同步将 `done.telemetry` 中的状态机终态 `phase` 与全链路 `transitions` 跃迁轨迹写入持久化 `TurnSnapshot`（支持预发布标签 `v1.0.0-beta.1` 自动发布流水线）。
+
 ## [0.5.0] - 2026-12-13
 
 ### Added & Changed
