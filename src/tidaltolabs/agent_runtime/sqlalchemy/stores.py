@@ -8,7 +8,7 @@ import hashlib
 import random
 import uuid
 import weakref
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from datetime import datetime, timedelta, timezone
 from typing import Any, cast
 
@@ -112,12 +112,15 @@ class SqlAlchemyConversationStore:
         )
 
     def _row_to_message(self, row: RowMapping) -> CanonicalMessage:
+        meta = dict(row["metadata"] or {})
+        if row.get("seq") is not None:
+            meta["seq"] = int(row["seq"])
         return CanonicalMessage.model_validate(
             {
                 "id": str(row["message_uid"]),
                 "role": str(row["role"]),
                 "blocks": list(row["blocks"] or []),
-                "metadata": dict(row["metadata"] or {}),
+                "metadata": meta,
                 "createdAt": _as_utc(row["created_at"]),
             }
         )
@@ -627,16 +630,17 @@ class SqlAlchemyTaskLedgerStore:
             merged_summary = dict(existing["summary_payload"] or {})
             if summary_payload:
                 merged_summary.update(summary_payload)
-            eff_status = existing["status"]
+            eff_status = str(existing["status"])
+            terminal_set = {"succeeded", "failed", "cancelled", "interrupted", "expired"}
+            # 终态单调保护：任务一旦终态则冻结全部字段（含 status=None 的在途心跳），不可回退
+            if eff_status in terminal_set:
+                return self._row_to_task(existing)
             if status is not None:
-                cur_status = str(existing["status"])
-                if cur_status not in {"succeeded", "failed", "cancelled", "interrupted"}:
-                    eff_status = status
-                elif status not in {"queued", "running"}:
-                    eff_status = status
+                eff_status = str(status)
+            # CAS 条件更新：仅允许 queued/running 非终态行更新，防止并发覆盖刚到达的终态
             await conn.execute(
                 update(tbl)
-                .where(tbl.c.task_uid == task_uid)
+                .where(and_(tbl.c.task_uid == task_uid, tbl.c.status.in_(["queued", "running"])))
                 .values(
                     status=eff_status,
                     stage=stage if stage is not None else existing["stage"],
@@ -660,13 +664,16 @@ class SqlAlchemyTaskLedgerStore:
             existing = (await conn.execute(select(tbl).where(tbl.c.task_uid == task_uid))).mappings().first()
             if existing is None:
                 raise KeyError(f"任务不存在: {task_uid}")
+            if str(existing["status"]) in {"succeeded", "failed", "cancelled", "interrupted", "expired"}:
+                return self._row_to_task(existing)
             merged_summary = dict(existing["summary_payload"] or {})
             if summary_payload:
                 merged_summary.update(summary_payload)
             dumped_art = artifact.model_dump(by_alias=True, mode="json") if artifact else None
+            # CAS 条件更新：仅允许非终态（queued/running）迁移至 succeeded
             await conn.execute(
                 update(tbl)
-                .where(tbl.c.task_uid == task_uid)
+                .where(and_(tbl.c.task_uid == task_uid, tbl.c.status.in_(["queued", "running"])))
                 .values(
                     status="succeeded",
                     progress_pct=100,
@@ -690,9 +697,11 @@ class SqlAlchemyTaskLedgerStore:
             existing = (await conn.execute(select(tbl).where(tbl.c.task_uid == task_uid))).mappings().first()
             if existing is None:
                 raise KeyError(f"任务不存在: {task_uid}")
+            if str(existing["status"]) in {"succeeded", "failed", "cancelled", "interrupted", "expired"}:
+                return self._row_to_task(existing)
             await conn.execute(
                 update(tbl)
-                .where(tbl.c.task_uid == task_uid)
+                .where(and_(tbl.c.task_uid == task_uid, tbl.c.status.in_(["queued", "running"])))
                 .values(
                     status=status,
                     error_message=error_message,
@@ -927,10 +936,12 @@ class SqlAlchemyAuditStore:
         tables: AgentTableBundle,
         *,
         sanitizer: TextSanitizer | None = None,
+        post_sanitizer: Callable[[TurnAuditRecord], TurnAuditRecord] | None = None,
     ) -> None:
         self._engine = engine
         self._tables = tables
         self._sanitizer = sanitizer or TextSanitizer()
+        self._post_sanitizer = post_sanitizer
 
     def _row_to_turn_audit(self, row: RowMapping) -> TurnAuditRecord:
         raw_phase = row.get("phase")
@@ -1006,7 +1017,7 @@ class SqlAlchemyAuditStore:
 
     async def record_turn_audit(self, record: TurnAuditRecord) -> TurnAuditRecord:
         """在独立事务中脱敏写入单轮决策与性能审计记录，避免业务回滚冲掉可观测日志。"""
-        cleaned = sanitize_turn_audit(record, self._sanitizer)
+        cleaned = sanitize_turn_audit(record, self._sanitizer, post_sanitizer=self._post_sanitizer)
         tbl = self._tables.turn_audit
         values = {
             "conversation_uid": cleaned.conversation_uid,
@@ -1041,13 +1052,20 @@ class SqlAlchemyAuditStore:
             "telemetry": dict(cleaned.telemetry),
             "created_at": _as_utc_req(cleaned.created_at),
         }
-        async with self._engine.begin() as conn:
-            existing = (await conn.execute(select(tbl.c.run_id).where(tbl.c.run_id == cleaned.run_id))).first()
-            if existing is not None:
-                await conn.execute(update(tbl).where(tbl.c.run_id == cleaned.run_id).values(**values))
-            else:
-                await conn.execute(tbl.insert().values(run_id=cleaned.run_id, **values))
-            fresh = (await conn.execute(select(tbl).where(tbl.c.run_id == cleaned.run_id))).mappings().one()
+        try:
+            async with self._engine.begin() as conn:
+                existing = (await conn.execute(select(tbl.c.run_id).where(tbl.c.run_id == cleaned.run_id))).first()
+                if existing is not None:
+                    await conn.execute(update(tbl).where(tbl.c.run_id == cleaned.run_id).values(**values))
+                else:
+                    await conn.execute(tbl.insert().values(run_id=cleaned.run_id, **values))
+                fresh = (await conn.execute(select(tbl).where(tbl.c.run_id == cleaned.run_id))).mappings().one()
+        except IntegrityError as exc:
+            async with self._engine.begin() as conn:
+                res = await conn.execute(update(tbl).where(tbl.c.run_id == cleaned.run_id).values(**values))
+                if int(res.rowcount or 0) == 0:
+                    raise exc
+                fresh = (await conn.execute(select(tbl).where(tbl.c.run_id == cleaned.run_id))).mappings().one()
         return self._row_to_turn_audit(fresh)
 
     async def record_tool_audit(self, record: ToolAuditRecord) -> ToolAuditRecord:
@@ -1080,15 +1098,22 @@ class SqlAlchemyAuditStore:
             "metadata": dict(cleaned.metadata),
             "created_at": _as_utc_req(cleaned.created_at),
         }
-        async with self._engine.begin() as conn:
-            existing = (
-                await conn.execute(select(tbl.c.audit_uid).where(tbl.c.audit_uid == cleaned.audit_uid))
-            ).first()
-            if existing is not None:
-                await conn.execute(update(tbl).where(tbl.c.audit_uid == cleaned.audit_uid).values(**values))
-            else:
-                await conn.execute(tbl.insert().values(audit_uid=cleaned.audit_uid, **values))
-            fresh = (await conn.execute(select(tbl).where(tbl.c.audit_uid == cleaned.audit_uid))).mappings().one()
+        try:
+            async with self._engine.begin() as conn:
+                existing = (
+                    await conn.execute(select(tbl.c.audit_uid).where(tbl.c.audit_uid == cleaned.audit_uid))
+                ).first()
+                if existing is not None:
+                    await conn.execute(update(tbl).where(tbl.c.audit_uid == cleaned.audit_uid).values(**values))
+                else:
+                    await conn.execute(tbl.insert().values(audit_uid=cleaned.audit_uid, **values))
+                fresh = (await conn.execute(select(tbl).where(tbl.c.audit_uid == cleaned.audit_uid))).mappings().one()
+        except IntegrityError as exc:
+            async with self._engine.begin() as conn:
+                res = await conn.execute(update(tbl).where(tbl.c.audit_uid == cleaned.audit_uid).values(**values))
+                if int(res.rowcount or 0) == 0:
+                    raise exc
+                fresh = (await conn.execute(select(tbl).where(tbl.c.audit_uid == cleaned.audit_uid))).mappings().one()
         return self._row_to_tool_audit(fresh)
 
     async def list_turn_audits(
@@ -1154,13 +1179,19 @@ class SqlAlchemyStoreSuite:
         engine: AsyncEngine,
         tables: AgentTableBundle,
         sanitizer: TextSanitizer | None = None,
+        post_sanitizer: Callable[[TurnAuditRecord], TurnAuditRecord] | None = None,
     ) -> None:
         self.engine = engine
         self.tables = tables
         self.conversations = SqlAlchemyConversationStore(engine, tables)
         self.task_ledger = SqlAlchemyTaskLedgerStore(engine, tables)
         self.schedules = SqlAlchemyScheduleStore(engine, tables)
-        self.audits = SqlAlchemyAuditStore(engine, tables, sanitizer=sanitizer)
+        self.audits = SqlAlchemyAuditStore(
+            engine,
+            tables,
+            sanitizer=sanitizer,
+            post_sanitizer=post_sanitizer,
+        )
 
     @classmethod
     def from_engine(
@@ -1170,10 +1201,11 @@ class SqlAlchemyStoreSuite:
         table_prefix: str = "agent_",
         schema: str | None = None,
         sanitizer: TextSanitizer | None = None,
+        post_sanitizer: Callable[[TurnAuditRecord], TurnAuditRecord] | None = None,
     ) -> SqlAlchemyStoreSuite:
         """基于宿主共享 AsyncEngine 构建隔离前缀套表与全部 Store。"""
         tables = build_agent_tables(table_prefix=table_prefix, schema=schema)
-        return cls(engine=engine, tables=tables, sanitizer=sanitizer)
+        return cls(engine=engine, tables=tables, sanitizer=sanitizer, post_sanitizer=post_sanitizer)
 
     async def upgrade_schema(self, *, target_version: int | None = None) -> int:
         """幂等建表/升级独立 Agent 套表版本，并返回最新已应用版本号。"""

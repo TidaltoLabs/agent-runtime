@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Callable
 from datetime import datetime, timezone
 from typing import Any, Protocol
 
@@ -19,11 +20,13 @@ def _utc_now() -> datetime:
 def sanitize_turn_audit(
     record: TurnAuditRecord,
     sanitizer: TextSanitizer | None = None,
+    post_sanitizer: Callable[[TurnAuditRecord], TurnAuditRecord] | None = None,
 ) -> TurnAuditRecord:
-    """对轮次审计记录的错误信息、原因明细及遥测扩展字典执行通用敏感凭据脱敏。"""
+    """对轮次审计记录的错误信息、原因明细、路由/熔断字段及遥测扩展字典执行通用敏感凭据脱敏。"""
     san = sanitizer or _DEFAULT_SANITIZER
     cleaned_telemetry: Any = san.sanitize_payload(dict(record.telemetry))
-    return record.model_copy(
+    cleaned_tripped = [san.sanitize_text(str(s), max_len=256) for s in record.tripped_scopes]
+    cleaned = record.model_copy(
         update={
             "reason_detail": san.sanitize_text(record.reason_detail, max_len=2000)
             if record.reason_detail is not None
@@ -31,11 +34,22 @@ def sanitize_turn_audit(
             "error_message": san.sanitize_text(record.error_message, max_len=2000)
             if record.error_message is not None
             else None,
+            "error_code": san.sanitize_text(record.error_code, max_len=128)
+            if record.error_code is not None
+            else None,
+            "guard_verdict": san.sanitize_text(record.guard_verdict, max_len=128)
+            if record.guard_verdict is not None
+            else None,
+            "fast_lane_route": san.sanitize_text(record.fast_lane_route, max_len=256)
+            if record.fast_lane_route is not None
+            else None,
+            "tripped_scopes": cleaned_tripped,
             "telemetry": dict(cleaned_telemetry) if isinstance(cleaned_telemetry, dict) else {},
             "created_at": record.created_at or _utc_now(),
         },
         deep=True,
     )
+    return post_sanitizer(cleaned) if post_sanitizer is not None else cleaned
 
 
 def sanitize_tool_audit(
@@ -95,15 +109,21 @@ class AuditStore(Protocol):
 class InMemoryAuditStore:
     """内存版可观测审计存储实现（自动执行敏感字段脱敏与按时间倒序过滤分页）。"""
 
-    def __init__(self, *, sanitizer: TextSanitizer | None = None) -> None:
+    def __init__(
+        self,
+        *,
+        sanitizer: TextSanitizer | None = None,
+        post_sanitizer: Callable[[TurnAuditRecord], TurnAuditRecord] | None = None,
+    ) -> None:
         self._lock = asyncio.Lock()
         self._sanitizer = sanitizer or _DEFAULT_SANITIZER
+        self._post_sanitizer = post_sanitizer
         self._turn_audits: dict[str, TurnAuditRecord] = {}
         self._tool_audits: dict[str, ToolAuditRecord] = {}
 
     async def record_turn_audit(self, record: TurnAuditRecord) -> TurnAuditRecord:
         """脱敏并幂等写入（或覆盖）单轮执行遥测审计记录。"""
-        cleaned = sanitize_turn_audit(record, self._sanitizer)
+        cleaned = sanitize_turn_audit(record, self._sanitizer, post_sanitizer=self._post_sanitizer)
         async with self._lock:
             self._turn_audits[cleaned.run_id] = cleaned
         return cleaned.model_copy(deep=True)

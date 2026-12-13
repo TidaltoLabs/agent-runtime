@@ -248,7 +248,12 @@ class InMemoryConversationStore:
         async with self._lock:
             buf = self._messages.get(conversation_uid, [])
             start = max(0, after_seq)
-            return [m.model_copy(deep=True) for m in buf[start : start + limit]]
+            out: list[CanonicalMessage] = []
+            for offset, msg in enumerate(buf[start : start + limit]):
+                copied = msg.model_copy(deep=True)
+                copied.metadata["seq"] = start + offset + 1
+                out.append(copied)
+            return out
 
     async def get_recent_messages(
         self,
@@ -269,8 +274,14 @@ class InMemoryConversationStore:
                 pool = buf[:end]
             else:
                 pool = buf
-            sliced = pool[-eff_limit:]
-            return [m.model_copy(deep=True) for m in sliced]
+            start_idx = max(0, len(pool) - eff_limit)
+            sliced = pool[start_idx:]
+            out: list[CanonicalMessage] = []
+            for offset, msg in enumerate(sliced):
+                copied = msg.model_copy(deep=True)
+                copied.metadata["seq"] = start_idx + offset + 1
+                out.append(copied)
+            return out
 
     async def delete_conversation(self, conversation_uid: str) -> bool:
         async with self._lock:
@@ -406,12 +417,11 @@ class InMemoryTaskLedgerStore:
             merged_summary = dict(rec.summary_payload)
             if summary_payload:
                 merged_summary.update(summary_payload)
-            eff_status = rec.status
-            if status is not None:
-                if rec.status not in {"succeeded", "failed", "cancelled", "interrupted"}:
-                    eff_status = status
-                elif status not in {"queued", "running"}:
-                    eff_status = status
+            terminal_set = {"succeeded", "failed", "cancelled", "interrupted", "expired"}
+            # 终态单调保护：已进入终态后禁止任何字段回退或覆写（含 status=None 的迟到进度心跳）
+            if rec.status in terminal_set:
+                return rec.model_copy(deep=True)
+            eff_status = status if status is not None else rec.status
             updated = rec.model_copy(
                 update={
                     "status": eff_status,
@@ -435,6 +445,9 @@ class InMemoryTaskLedgerStore:
             rec = self._tasks.get(task_uid)
             if rec is None:
                 raise KeyError(f"任务不存在: {task_uid}")
+            # 终态 CAS 守卫：已取消/失败/中断/过期的任务不可被后台晚到完成覆写为 succeeded
+            if rec.status in {"succeeded", "failed", "cancelled", "interrupted", "expired"}:
+                return rec.model_copy(deep=True)
             merged_summary = dict(rec.summary_payload)
             if summary_payload:
                 merged_summary.update(summary_payload)
@@ -461,6 +474,9 @@ class InMemoryTaskLedgerStore:
             rec = self._tasks.get(task_uid)
             if rec is None:
                 raise KeyError(f"任务不存在: {task_uid}")
+            # 终态 CAS 守卫：已进入终态的任务不再被后续失败/取消覆写
+            if rec.status in {"succeeded", "failed", "cancelled", "interrupted", "expired"}:
+                return rec.model_copy(deep=True)
             updated = rec.model_copy(
                 update={
                     "status": status,

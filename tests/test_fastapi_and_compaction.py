@@ -309,6 +309,7 @@ async def test_session_service_auto_compacts_history_into_rolling_summary() -> N
         frames = [frame async for frame in svc.stream_run(rid)]
         assert frames[-1].event == "done"
 
+    await svc.wait_background_tasks()
     conv = await svc.conversations.get_conversation("conv_cmp")
     assert conv is not None
     assert conv.rolling_summary == "总结：用户连续追问星环集群与网关指标。"

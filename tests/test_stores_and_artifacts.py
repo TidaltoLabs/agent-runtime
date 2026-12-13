@@ -81,14 +81,21 @@ async def test_task_ledger_state_machine_and_interrupted_recovery() -> None:
     done = await ledger.complete_task("t1", summary_payload={"rows": 120})
     assert done.status == "succeeded" and done.progress_pct == 100
 
-    # 运行中的 t2 在启动恢复/停机清理时变为 interrupted
+    # 运行中的 t2 在启动恢复/停机清理时变为 interrupted（终态受 CAS 保护，不可再被覆写）
     recovered = await ledger.mark_interrupted_running_tasks()
     assert recovered == 1
     t2_after = await ledger.get_task("t2")
     assert t2_after is not None and t2_after.status == "interrupted"
 
-    failed_t = await ledger.fail_task("t2", error_message="手动失败", status="failed")
-    assert failed_t.status == "failed" and failed_t.error_message == "手动失败"
+    still_interrupted = await ledger.fail_task("t2", error_message="迟到失败", status="failed")
+    assert still_interrupted is not None and still_interrupted.status == "interrupted"
+
+    # 非终态任务可正常流转为 failed
+    await ledger.create_task(
+        AsyncTaskRecord(task_uid="t3", task_type="export", title="导出3", status="running", conversation_uid="c1")
+    )
+    failed_t = await ledger.fail_task("t3", error_message="手动失败", status="failed")
+    assert failed_t is not None and failed_t.status == "failed" and failed_t.error_message == "手动失败"
 
 
 async def test_memory_and_local_fs_artifact_stores_security_and_ttl(tmp_path: Path) -> None:

@@ -7,6 +7,7 @@ import contextlib
 import logging
 import time
 import uuid
+import weakref
 from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from typing import Any, cast
 
@@ -26,7 +27,6 @@ from tidaltolabs.agent_protocol import (
     CanonicalMessage,
     ContentBlock,
     ContentDeltaPayload,
-    GuardSource,
     ImageBlock,
     SseEventFrame,
     TextBlock,
@@ -39,6 +39,7 @@ from tidaltolabs.agent_protocol import (
     TurnFrameAccumulator,
     TurnSnapshot,
     format_sse_frame,
+    normalize_guard_source,
 )
 
 from tidaltolabs.agent_runtime.artifacts import ArtifactStore
@@ -175,6 +176,8 @@ class AgentSessionService:
         self._compactor_slot = compactor_slot
         self._persist_intermediate_steps = persist_intermediate_steps
         self._audit_listener_registered = False
+        self._bg_tasks: set[asyncio.Task[Any]] = set()
+        self._compact_locks: weakref.WeakValueDictionary[str, asyncio.Lock] = weakref.WeakValueDictionary()
         self.jobs = AsyncJobManager(
             task_ledger=task_ledger,
             artifacts=artifacts,
@@ -184,8 +187,16 @@ class AgentSessionService:
             worker_id=worker_id,
         )
         if self.audits is not None:
-            self.app.registry.add_audit_listener(self._on_tool_audit_event)
-            self._audit_listener_registered = True
+            # 幂等去重：共享同一 AgentRuntimeApp 与同一 AuditStore 构造多实例时避免重复挂载工具审计监听
+            existing_listeners = getattr(self.app.registry, "_audit_listeners", None)
+            already_bound_same_store = isinstance(existing_listeners, list) and any(
+                getattr(getattr(fn, "__self__", None), "audits", None) is self.audits
+                and getattr(fn, "__name__", None) == "_on_tool_audit_event"
+                for fn in existing_listeners
+            )
+            if not already_bound_same_store:
+                self.app.registry.add_audit_listener(self._on_tool_audit_event)
+                self._audit_listener_registered = True
 
     async def _on_tool_audit_event(self, event: ToolAuditEvent, ctx: AgentContext) -> None:
         """将控制平面发出的标准化工具审计事件异步持久化至 AuditStore。"""
@@ -361,10 +372,19 @@ class AgentSessionService:
                     if not err_msg:
                         err_msg = str(unhandled_exc)
 
-                subagent_count = sum(len(s.subagent_steps) for s in snap.steps)
+                subagent_ids = {
+                    sub.subagent_id
+                    for s in snap.steps
+                    for sub in s.subagent_steps
+                    if getattr(sub, "subagent_id", None)
+                }
+                subagent_count = len(subagent_ids)
+                tool_call_count = sum(1 for s in snap.steps if not getattr(s, "is_meta", False))
                 compacted = telem.get("compactedLayers") or telem.get("compacted_layers") or []
                 tripped = telem.get("trippedScopes") or telem.get("tripped_scopes") or []
                 guard_lat = telem.get("guardLatencyMs") or telem.get("guard_latency_ms") or 0
+                raw_gs = telem.get("guardSource") or telem.get("guard_source")
+                norm_gs = normalize_guard_source(raw_gs) if raw_gs is not None else None
                 return TurnAuditRecord(
                     run_id=assigned_run_id,
                     conversation_uid=conv.conversation_uid,
@@ -377,7 +397,7 @@ class AgentSessionService:
                     phase=snap.phase,
                     transition_count=len(snap.transitions),
                     total_steps=snap.total_steps if snap.total_steps is not None else len(snap.steps),
-                    tool_call_count=len(snap.steps),
+                    tool_call_count=tool_call_count,
                     subagent_count=subagent_count,
                     latency_ms=snap.total_ms if snap.total_ms is not None else elapsed_ms,
                     ttft_ms=ttft_ms,
@@ -393,12 +413,7 @@ class AgentSessionService:
                     else None,
                     system1_ready=bool(telem.get("system1Ready") or telem.get("system1_ready") or False),
                     guard_verdict=str(guard_verdict) if guard_verdict is not None else None,
-                    guard_source=cast(
-                        GuardSource,
-                        str(telem.get("guardSource") or telem.get("guard_source")),
-                    )
-                    if (telem.get("guardSource") or telem.get("guard_source")) is not None
-                    else None,
+                    guard_source=norm_gs,
                     guard_latency_ms=int(guard_lat),
                     fast_lane_route=str(telem.get("fastLaneRoute") or telem.get("fast_lane_route"))
                     if (telem.get("fastLaneRoute") or telem.get("fast_lane_route")) is not None
@@ -410,10 +425,10 @@ class AgentSessionService:
                     telemetry=dict(telem),
                 )
 
-            async def _flush_assistant() -> None:
+            async def _flush_assistant() -> str:
                 nonlocal saved_assistant
                 if saved_assistant:
-                    return
+                    return ""
                 saved_assistant = True
                 elapsed_ms = max(0, int((time.perf_counter() - started_at) * 1000))
                 snap = acc.to_snapshot()
@@ -497,7 +512,15 @@ class AgentSessionService:
                             assigned_run_id,
                             exc_info=True,
                         )
-                if self._auto_compact_history and final_text:
+                return final_text
+
+            async def _compact_history_bg() -> None:
+                """终态帧发出后按会话串行执行历史滚动摘要，避免阻塞 done 推送与旧摘要覆盖新摘要。"""
+                lock = self._compact_locks.get(conv.conversation_uid)
+                if lock is None:
+                    lock = asyncio.Lock()
+                    self._compact_locks[conv.conversation_uid] = lock
+                async with lock:
                     try:
                         all_msgs = await self._load_recent_messages(
                             conv.conversation_uid,
@@ -599,9 +622,15 @@ class AgentSessionService:
                                 run_id=assigned_run_id,
                                 emit_created_event=False,
                             )
+                    flushed_text = ""
                     if frame.event in {"done", "error"}:
                         saw_terminal_frame = True
-                        await _flush_assistant()
+                        flushed_text = await _flush_assistant() or ""
+                    if frame.event == "done" and self._auto_compact_history and flushed_text:
+                        # 在 yield done 前非阻塞调度后台摘要，避免调用方于终态即 break 漏调度
+                        bg_task = asyncio.create_task(_compact_history_bg())
+                        self._bg_tasks.add(bg_task)
+                        bg_task.add_done_callback(self._bg_tasks.discard)
                     yield frame
             except asyncio.CancelledError:
                 was_cancelled = True
@@ -659,12 +688,32 @@ class AgentSessionService:
         """查询会话当前活跃中的 run_id（用于前端刷新重连探测）。"""
         return await self.broker.get_active_run_id(conversation_uid)
 
+    async def wait_background_tasks(self, *, timeout: float = 5.0) -> None:
+        """等待当前所有已调度的非阻塞后台任务（如异步历史摘要）完成。"""
+        pending_bg = [t for t in list(self._bg_tasks) if not t.done()]
+        if not pending_bg:
+            return
+        done_bg, _ = await asyncio.wait(pending_bg, timeout=max(0.1, timeout))
+        for task in done_bg:
+            with contextlib.suppress(BaseException):
+                task.result()
+
     async def shutdown(self, *, grace_seconds: float = 5.0) -> None:
-        """优雅停机：注销审计监听器并先收口异步后台任务，再关闭流式运行经纪人。"""
+        """优雅停机：先停止新流与异步任务，再收口后台摘要协程，最后注销审计监听器。"""
+        await self.broker.shutdown(grace_seconds=grace_seconds)
+        await self.jobs.shutdown(grace_seconds=grace_seconds)
+        pending_bg = [t for t in list(self._bg_tasks) if not t.done()]
+        if pending_bg:
+            done_bg, still_pending = await asyncio.wait(pending_bg, timeout=max(0.1, grace_seconds))
+            for task in still_pending:
+                task.cancel()
+            if still_pending:
+                await asyncio.gather(*still_pending, return_exceptions=True)
+            for task in done_bg:
+                with contextlib.suppress(BaseException):
+                    task.result()
         if self._audit_listener_registered:
             remove_fn = getattr(self.app.registry, "remove_audit_listener", None)
             if callable(remove_fn):
                 remove_fn(self._on_tool_audit_event)
             self._audit_listener_registered = False
-        await self.jobs.shutdown(grace_seconds=grace_seconds)
-        await self.broker.shutdown(grace_seconds=grace_seconds)

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import logging
 import time
@@ -338,10 +339,11 @@ class RedisRawStreamBroker:
                             cur = json.loads(_decode_str(raw))
                             if cur.get("runId") == run_id:
                                 await redis.delete(key)
-                    return
+                    break
                 except Exception:
                     if attempt < 2:
                         await asyncio.sleep(0.05 * (attempt + 1))
+        # 无论 Redis 清理是否命中，总是按 runId 清理本地降级锁，防止 Redis 闪断恢复后残留僵尸锁
         async with self._conv_lock:
             cur_mem = self._mem_conv_active.get(conversation_uid)
             if cur_mem and cur_mem.get("runId") == run_id:
@@ -419,14 +421,17 @@ class RedisRawStreamBroker:
         if st is None:
             return
         if seq <= 0:
-            seq = len(st.events) + 1
+            prev_seq = int(st.meta.get("latest_seq") or 0)
+            seq = prev_seq + 1
             data["seq"] = seq
-        st.meta["latest_seq"] = seq
+        st.meta["latest_seq"] = max(int(st.meta.get("latest_seq") or 0), seq)
         if conv_uid:
             st.meta["conversation_uid"] = conv_uid
             await self.set_conversation_active_run(conv_uid, st.meta)
         async with st.notify:
             st.events.append((seq, event_name, data))
+            if self._stream_maxlen > 0 and len(st.events) > self._stream_maxlen:
+                del st.events[: len(st.events) - self._stream_maxlen]
             st.notify.notify_all()
 
     async def finish_run(self, run_id: str, *, status: str = "done") -> None:
@@ -526,13 +531,19 @@ class RedisRawStreamBroker:
                 },
             )
 
-        await self.register_run(
-            run_id=run_id,
-            user_id=user_id,
-            mode=mode,
-            user_message=user_message,
-            conversation_uid=conversation_uid,
-        )
+        try:
+            await self.register_run(
+                run_id=run_id,
+                user_id=user_id,
+                mode=mode,
+                user_message=user_message,
+                conversation_uid=conversation_uid,
+            )
+        except BaseException:
+            if conversation_uid:
+                with contextlib.suppress(Exception):
+                    await asyncio.shield(self.clear_conversation_active_run(conversation_uid, run_id))
+            raise
 
         async def _runner() -> None:
             final_status = "done"
@@ -543,6 +554,12 @@ class RedisRawStreamBroker:
 
             async def _cancel_check() -> bool:
                 return await self.is_cancelled(run_id)
+
+            async def _clear_all_active_locks() -> None:
+                cids = {cid for cid in (resolved_conv_uid, conversation_uid or "") if cid}
+                for cid in cids:
+                    with contextlib.suppress(Exception):
+                        await self.clear_conversation_active_run(cid, run_id)
 
             try:
                 async for raw_frame in runner_factory(_cancel_check):
@@ -563,14 +580,12 @@ class RedisRawStreamBroker:
                         finish_val = data.get("finishReason") or data.get("finish_reason")
                         if finish_val == "cancelled":
                             final_status = "cancelled"
-                        if resolved_conv_uid:
-                            # 发布终态帧前抢先释放活跃锁，消除收到 done 后紧邻追问的毫秒级 409 竞态
-                            await self.clear_conversation_active_run(resolved_conv_uid, run_id)
+                        # 发布终态帧前抢先释放全部关联会话活跃锁，消除紧邻追问的毫秒级 409 竞态
+                        await _clear_all_active_locks()
                     elif ev_name == "error":
                         saw_error = True
                         final_status = "error"
-                        if resolved_conv_uid:
-                            await self.clear_conversation_active_run(resolved_conv_uid, run_id)
+                        await _clear_all_active_locks()
                     await self.publish_frame(run_id, ev_name, data)
             except asyncio.CancelledError:
                 final_status = "cancelled"
@@ -579,6 +594,8 @@ class RedisRawStreamBroker:
                 logger.exception("后台运行任务异常 run_id=%s", run_id)
                 final_status = "error"
                 saw_error = True
+                # 异常路径发终态帧前先释放活跃锁，消除紧邻追问的 409 竞态
+                await _clear_all_active_locks()
                 seq_fallback += 1
                 await self.publish_frame(
                     run_id,
@@ -592,24 +609,32 @@ class RedisRawStreamBroker:
                     },
                 )
             finally:
-                if not saw_done and not saw_error:
-                    seq_fallback += 1
-                    fallback_reason = "cancelled" if final_status == "cancelled" else "stop"
-                    await self.publish_frame(
-                        run_id,
-                        "done",
-                        {
-                            "seq": seq_fallback,
-                            "runId": run_id,
-                            "finishReason": fallback_reason,
-                            "conversationUid": resolved_conv_uid,
-                            "usage": {},
-                        },
-                    )
-                await self.finish_run(run_id, status=final_status)
-                if conversation_uid and conversation_uid != resolved_conv_uid:
-                    await self.clear_conversation_active_run(conversation_uid, run_id)
-                self._tasks.pop(run_id, None)
+                try:
+                    async def _cleanup() -> None:
+                        nonlocal seq_fallback
+                        if not saw_done and not saw_error:
+                            await _clear_all_active_locks()
+                            seq_fallback += 1
+                            fallback_reason = "cancelled" if final_status == "cancelled" else "stop"
+                            await self.publish_frame(
+                                run_id,
+                                "done",
+                                {
+                                    "seq": seq_fallback,
+                                    "runId": run_id,
+                                    "finishReason": fallback_reason,
+                                    "conversationUid": resolved_conv_uid,
+                                    "usage": {},
+                                },
+                            )
+                        await self.finish_run(run_id, status=final_status)
+                        if conversation_uid and conversation_uid != resolved_conv_uid:
+                            await self.clear_conversation_active_run(conversation_uid, run_id)
+
+                    with contextlib.suppress(Exception):
+                        await asyncio.shield(_cleanup())
+                finally:
+                    self._tasks.pop(run_id, None)
 
         task = asyncio.create_task(_runner(), name=f"ai-run-{run_id[:8]}")
         self._tasks[run_id] = task
@@ -630,7 +655,22 @@ class RedisRawStreamBroker:
             terminal_seen = False
             deadline = time.monotonic() + float(self._ttl())
 
-            history_entries = await sub_redis.xrange(skey, "-", "+")
+            try:
+                history_entries = await sub_redis.xrange(skey, "-", "+")
+            except Exception as exc:
+                logger.warning("Redis 读取初始历史帧失败 run_id=%s: %s", run_id, type(exc).__name__)
+                # Redis 通信异常不可误判为 404 RunNotFoundError，安全结束以便上层触发可重试续流
+                return
+
+            if not history_entries:
+                # 仅在 Redis 明确返回空元数据（而非网络异常）时才判定为 RunNotFoundError
+                try:
+                    raw_meta = _decode_mapping(await sub_redis.hgetall(self._k_meta(run_id)))
+                except Exception as exc:
+                    logger.warning("Redis 查询运行元信息失败 run_id=%s: %s", run_id, type(exc).__name__)
+                    return
+                if not raw_meta:
+                    raise RunNotFoundError(run_id)
             for entry_id, raw_fields in history_entries:
                 last_stream_id = _decode_str(entry_id)
                 fields = _decode_mapping(raw_fields)
@@ -710,28 +750,23 @@ class RedisRawStreamBroker:
         if st is None:
             raise RunNotFoundError(run_id)
 
-        cursor_idx = 0
         last_seq = int(after_seq)
         eff_wait = self._wait_for_fn or asyncio.wait_for
-        while True:
+        deadline = time.monotonic() + float(self._ttl())
+        while time.monotonic() < deadline:
             batch: list[tuple[int, str, dict[str, Any]]] = []
             is_running = True
             timed_out = False
             async with st.notify:
-                if cursor_idx < len(st.events):
-                    batch = st.events[cursor_idx:]
-                    cursor_idx = len(st.events)
-                    is_running = st.meta.get("status") == "running"
-                elif st.meta.get("status") != "running":
-                    is_running = False
-                else:
+                batch = [item for item in st.events if item[0] > last_seq]
+                is_running = st.meta.get("status") == "running"
+                if not batch and is_running:
                     try:
                         await eff_wait(st.notify.wait(), timeout=self._memory_ping_interval)
                     except TimeoutError:
                         timed_out = True
                     if not timed_out:
-                        batch = st.events[cursor_idx:]
-                        cursor_idx = len(st.events)
+                        batch = [item for item in st.events if item[0] > last_seq]
                         is_running = st.meta.get("status") == "running"
 
             if timed_out:
@@ -745,5 +780,5 @@ class RedisRawStreamBroker:
                     yield format_raw_sse_frame(ev_name, data)
                 if ev_name in _TERMINAL_EVENTS:
                     terminal_seen = True
-            if terminal_seen or (not is_running and cursor_idx >= len(st.events)):
+            if terminal_seen or (not is_running and not any(item[0] > last_seq for item in st.events)):
                 break
