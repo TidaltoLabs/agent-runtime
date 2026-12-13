@@ -133,7 +133,7 @@ def _header_user_resolver(request: Request) -> RequestUser:
 
 
 async def test_fastapi_router_end_to_end_and_ownership_guards() -> None:
-    assert __version__ == "0.4.0"
+    assert __version__ == "0.5.0"
     llm = _build_llm()
     app = AgentRuntimeApp(llm=llm)
     app.register_mode(ModeSpec(name="default", system_prompt="你是测试助手"))
@@ -412,6 +412,61 @@ async def test_fastapi_new_endpoints_conversations_snapshots_and_audits() -> Non
         # 5. 删除会话
         del_resp = await client.delete("/conversations/conv_crud_1", headers=headers_alice)
         assert del_resp.status_code == 200 and del_resp.json()["deleted"] is True
+
+    await svc.shutdown()
+    await llm.aclose()
+
+
+async def test_session_service_passthrough_callbacks_and_cancel() -> None:
+    """验证 start_turn 透传 before_step / on_step_persisted 与 broker.cancel_run 组合取消探针。"""
+    from tidaltolabs.agent_llm import LlmMessage
+
+    assert __version__ == "0.5.0"
+    llm = _build_llm()
+    app = AgentRuntimeApp(llm=llm)
+    app.register_mode(ModeSpec(name="default", system_prompt="sys"))
+
+    svc = AgentSessionService(
+        app=app,
+        broker=InMemoryRunBroker(),
+        conversations=InMemoryConversationStore(),
+        task_ledger=InMemoryTaskLedgerStore(),
+        artifacts=InMemoryArtifactStore(),
+        auto_compact_history=False,
+    )
+
+    seen_before: list[int] = []
+    seen_persisted: list[str] = []
+
+    async def _before_step(step: int, _ctx: AgentContext) -> list[LlmMessage]:
+        seen_before.append(step)
+        return []
+
+    async def _on_persisted(_msgs: Any, kind: str) -> None:
+        seen_persisted.append(kind)
+
+    conv_uid, run_id = await svc.start_turn(
+        message="你好",
+        user_id="u1",
+        before_step=_before_step,
+        on_step_persisted=_on_persisted,
+    )
+    frames = [f async for f in svc.stream_run(run_id)]
+    assert conv_uid
+    assert seen_before == [1]
+    assert "final_answer" in seen_persisted
+    assert frames[-1].event == "done"
+
+    # 外部 is_cancelled 回调立即生效
+    _, run_cancel = await svc.start_turn(
+        message="中断",
+        user_id="u1",
+        conversation_uid=conv_uid,
+        is_cancelled=lambda: asyncio.sleep(0, result=True),
+    )
+    c_frames = [f async for f in svc.stream_run(run_cancel)]
+    assert c_frames[-1].event == "done"
+    assert c_frames[-1].payload.finish_reason == "cancelled"  # type: ignore[union-attr]
 
     await svc.shutdown()
     await llm.aclose()

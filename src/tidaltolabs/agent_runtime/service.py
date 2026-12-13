@@ -5,10 +5,18 @@ from __future__ import annotations
 import contextlib
 import time
 import uuid
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Awaitable, Callable
 from typing import Any
 
-from tidaltolabs.agent_core import AgentContext, AgentRuntimeApp, HitlResolution, ToolAuditEvent, TurnInput
+from tidaltolabs.agent_core import (
+    AgentContext,
+    AgentRuntimeApp,
+    BeforeStepCallback,
+    HitlResolution,
+    OnStepPersistedCallback,
+    ToolAuditEvent,
+    TurnInput,
+)
 from tidaltolabs.agent_protocol import (
     ArtifactRefBlock,
     AsyncTaskCreatedPayload,
@@ -152,6 +160,9 @@ class AgentSessionService:
         hitl_resolution: HitlResolution | None = None,
         metadata: dict[str, Any] | None = None,
         run_id: str | None = None,
+        is_cancelled: Callable[[], Awaitable[bool]] | None = None,
+        before_step: BeforeStepCallback | None = None,
+        on_step_persisted: OnStepPersistedCallback | None = None,
     ) -> tuple[str, str]:
         """落库本轮 user 消息并在 Broker 启动异步流式运行，返回 (conversation_uid, run_id)。"""
         conv = await self.ensure_conversation(
@@ -310,6 +321,13 @@ class AgentSessionService:
                                 rolling_summary=outcome.summary,
                             )
 
+            async def _combined_is_cancelled() -> bool:
+                if await self.broker.is_cancelled(assigned_run_id):
+                    return True
+                if is_cancelled is not None:
+                    return bool(await is_cancelled())
+                return False
+
             try:
                 async for frame in self.app.run_turn(
                     turn,
@@ -318,6 +336,9 @@ class AgentSessionService:
                     principal=principal,
                     conversation_uid=conv.conversation_uid,
                     run_id=assigned_run_id,
+                    is_cancelled=_combined_is_cancelled,
+                    before_step=before_step,
+                    on_step_persisted=on_step_persisted,
                 ):
                     acc.apply(frame)
                     if isinstance(frame.payload, ContentDeltaPayload):

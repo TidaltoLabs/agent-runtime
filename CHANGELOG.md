@@ -2,6 +2,12 @@
 
 所有重要变更都将记录在本文件中。格式遵循 Keep a Changelog。
 
+## [0.5.0] - 2026-12-13
+
+### Added & Changed
+- 核心依赖升级对齐 `tidaltolabs-agent-protocol>=0.5.1` 与 `tidaltolabs-agent-core>=0.8.0`；
+- `AgentSessionService.start_turn()` 新增可选 `is_cancelled`、`before_step` 与 `on_step_persisted` 参数，并自动将 `broker.is_cancelled(run_id)` 与外部 `is_cancelled` 组合透传至 `app.run_turn()`，打通后台运行的取消信号与步级落库/注入钩子。
+
 ## [0.4.0] - 2026-12-11
 
 ### Added & Changed
