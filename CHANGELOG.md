@@ -2,6 +2,13 @@
 
 所有重要变更都将记录在本文件中。格式遵循 Keep a Changelog。
 
+## [1.0.0-beta.4] - 2026-12-13
+
+### Added & Changed
+- **FastAPI 多轮 HITL 透传与敏感载荷隔离（C17/C18）**：`HitlResolutionBody` 新增可选 `selected_option_id=""`、`action`、`custom_input` 并完整透传至内核；`AsyncJobManager.submit()` 新增 `summary_payload` 分离公开摘要与服务端完整执行载荷，`AgentSessionService` 消费 `app.pop_dispatch_payload()` 避免受保护字段写入任务账本；
+- **Broker 锁原子性与服务可靠性（C24）**：修复 `RedisRawStreamBroker` 启动失败锁回滚、终态先清锁再发帧、`asyncio.shield` 收尾与内存分支 `deadline`/`stream_maxlen`；`AgentSessionService` 将 `maybe_compact_history` 异步非阻塞化并按会话串行，修复监听器去重与 `tool_call_count`/`subagent_count` 统计；
+- **账本 CAS 冻结与审计脱敏**：内存与 SQLAlchemy `TaskLedgerStore` 全面实现 5 终态（含 `interrupted`/`expired`）CAS 单调冻结；`sanitize_turn_audit` 补齐脱敏字段与 `post_sanitizer` 钩子；消息读取在 `metadata["seq"]` 暴露序号。
+
 ## [1.0.0-beta.3] - 2026-12-13
 
 ### Added & Changed

@@ -602,6 +602,14 @@ class AgentSessionService:
                     elif isinstance(frame.payload, AsyncTaskCreatedPayload):
                         task_type = frame.payload.task_type
                         handler = self.app.get_executor(task_type)
+                        # 优先消费服务端进程内暂存的完整执行载荷（含受保护字段），账本仅保存脱敏 summaryPayload
+                        stashed_payload = (
+                            self.app.pop_dispatch_payload(frame.payload.task_uid)
+                            if hasattr(self.app, "pop_dispatch_payload")
+                            else None
+                        )
+                        public_summary = dict(frame.payload.summary_payload)
+                        exec_payload = dict(stashed_payload) if stashed_payload is not None else dict(public_summary)
                         if handler is not None:
                             ctx = self.app.create_context(
                                 user_id=user_id,
@@ -616,7 +624,8 @@ class AgentSessionService:
                                 handler=handler,
                                 task_type=task_type,
                                 title=frame.payload.title,
-                                payload=dict(frame.payload.summary_payload),
+                                payload=exec_payload,
+                                summary_payload=public_summary,
                                 ctx=ctx,
                                 task_uid=frame.payload.task_uid,
                                 run_id=assigned_run_id,

@@ -7,7 +7,7 @@ import logging
 import uuid
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Literal
 from urllib.parse import quote
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request
@@ -41,13 +41,15 @@ UserResolver = Callable[[Request], RequestUser | Awaitable[RequestUser]]
 
 
 class HitlResolutionBody(BaseModel):
-    """前端提交 HITL 确认回执的 CamelCase 请求载荷。"""
+    """前端提交 HITL 确认回执的 CamelCase 请求载荷（支持多轮修订与自定义自由输入）。"""
 
     model_config = ConfigDict(alias_generator=to_camel, populate_by_name=True)
 
     request_id: str
-    selected_option_id: str
+    selected_option_id: str = ""
     approved: bool = True
+    action: Literal["confirm", "revise", "cancel"] = "confirm"
+    custom_input: str | None = None
     payload: dict[str, Any] = Field(default_factory=dict)
 
 
@@ -146,6 +148,8 @@ def create_fastapi_router(
             request_id=body.request_id,
             selected_option_id=body.selected_option_id,
             approved=body.approved,
+            action=body.action,
+            custom_input=body.custom_input,
             payload=dict(body.payload),
         )
 

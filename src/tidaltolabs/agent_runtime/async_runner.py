@@ -153,9 +153,15 @@ class AsyncJobManager:
         task_uid: str | None = None,
         run_id: str | None = None,
         emit_created_event: bool = True,
+        summary_payload: dict[str, Any] | None = None,
     ) -> AsyncTaskRecord:
-        """注册并后台拉起一个异步长任务，立即返回 queued 状态账本记录。"""
+        """注册并后台拉起一个异步长任务，立即返回 queued 状态账本记录。
+
+        若提供 `summary_payload`，仅将公开摘要写入账本与 SSE 事件，
+        完整 `payload`（可含受保护内部字段）仅透传给服务端 `handler.run()`。
+        """
         uid = task_uid or f"tsk_{uuid.uuid4().hex[:12]}"
+        public_summary = dict(summary_payload) if summary_payload is not None else dict(payload)
         record = AsyncTaskRecord(
             task_uid=uid,
             task_type=task_type,
@@ -166,7 +172,7 @@ class AsyncJobManager:
             conversation_uid=ctx.conversation_uid,
             owner_id=str(ctx.user_id),
             worker_id=self._worker_id,
-            summary_payload=dict(payload),
+            summary_payload=public_summary,
         )
         created = await self._ledger.create_task(record)
         if emit_created_event and run_id and self._broker is not None:
