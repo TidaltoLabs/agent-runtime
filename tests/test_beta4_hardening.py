@@ -5,18 +5,17 @@ from __future__ import annotations
 import asyncio
 import json
 import time
-from collections.abc import AsyncIterator, Awaitable, Callable
 from pathlib import Path
 from typing import Any
 
 import httpx
-import pytest
 from sqlalchemy.ext.asyncio import create_async_engine
 from tidaltolabs.agent_core import (
     AgentContext,
     AgentRuntimeApp,
     CompactionConfig,
     ModeSpec,
+    ToolAuditEvent,
     ToolResult,
     local_tool,
 )
@@ -41,8 +40,6 @@ from tidaltolabs.agent_runtime import (
     InMemoryConversationStore,
     InMemoryRunBroker,
     InMemoryTaskLedgerStore,
-    RedisRawStreamBroker,
-    RunNotFoundError,
     sanitize_turn_audit,
 )
 from tidaltolabs.agent_runtime.sqlalchemy import SqlAlchemyStoreSuite
@@ -51,106 +48,6 @@ from tidaltolabs.agent_runtime.sqlalchemy import SqlAlchemyStoreSuite
 def _sse_response(chunks: list[dict[str, Any]]) -> httpx.Response:
     lines = [f"data: {json.dumps(c, ensure_ascii=False)}\n\n" for c in chunks] + ["data: [DONE]\n\n"]
     return httpx.Response(200, text="".join(lines), headers={"content-type": "text/event-stream"})
-
-
-async def test_raw_broker_rollback_crash_lock_release_not_found_and_maxlen() -> None:
-    """验证 register_run 失败回滚锁、崩溃先清锁再发 error、Redis 缺失抛 RunNotFoundError 与内存上限裁剪。"""
-    # 1. Redis 模式：register_run hset 失败回滚活跃锁；subscribe_raw 不存在抛 RunNotFoundError
-    class _FailingMetaRedis:
-        def __init__(self) -> None:
-            self.kv: dict[str, str] = {}
-
-        async def set(self, key: str, value: str, **_kwargs: Any) -> bool:
-            if key in self.kv:
-                return False
-            self.kv[key] = value
-            return True
-
-        async def get(self, key: str) -> str | None:
-            return self.kv.get(key)
-
-        async def delete(self, key: str) -> int:
-            return 1 if self.kv.pop(key, None) is not None else 0
-
-        async def hset(self, *_args: Any, **_kwargs: Any) -> int:
-            raise RuntimeError("redis hset failure")
-
-        async def hgetall(self, _key: str) -> dict[str, str]:
-            return {}
-
-        async def xrange(self, _key: str, _start: str, _end: str) -> list[Any]:
-            return []
-
-    bad_redis = _FailingMetaRedis()
-    r_broker = RedisRawStreamBroker(redis_provider=lambda: bad_redis, sub_redis_provider=lambda: bad_redis)
-
-    async def _broken_register(**_kwargs: Any) -> None:
-        raise RuntimeError("register_run failure")
-
-    r_broker.register_run = _broken_register  # type: ignore[method-assign]
-
-    async def _noop_stream(_cancel: Callable[[], Awaitable[bool]]) -> AsyncIterator[str]:
-        yield 'event: done\ndata: {"seq":1,"finishReason":"stop"}\n\n'
-
-    with pytest.raises(RuntimeError, match="register_run failure"):
-        await r_broker.start_background_run(
-            run_id="r_fail_reg",
-            user_id=1,
-            mode="data",
-            user_message="hi",
-            conversation_uid="c_rollback",
-            runner_factory=_noop_stream,
-        )
-    # 活跃锁必须已回滚清理
-    assert await r_broker.get_conversation_active_run("c_rollback", 1) is None
-
-    with pytest.raises(RunNotFoundError):
-        async for _ in r_broker.subscribe_raw("r_not_exists"):
-            pass
-
-    # P1-4: Redis 通信异常不可误判为 404 RunNotFoundError
-    class _NetworkErrorRedis(_FailingMetaRedis):
-        async def xrange(self, _key: str, _start: str, _end: str) -> list[Any]:
-            raise ConnectionError("redis connection reset")
-
-    net_err_broker = RedisRawStreamBroker(
-        redis_provider=lambda: _NetworkErrorRedis(),
-        sub_redis_provider=lambda: _NetworkErrorRedis(),
-    )
-    err_frames = [raw async for raw in net_err_broker.subscribe_raw("r_net_err")]
-    assert err_frames == []
-
-    # P0-4: 降级写入本地锁后即使 Redis 恢复，clear_conversation_active_run 仍须同步清除本地僵尸锁
-    r_broker._mem_conv_active["c_fallback"] = {"runId": "r_fb_1", "userId": 1, "mode": "data", "status": "running"}
-    await r_broker.clear_conversation_active_run("c_fallback", "r_fb_1")
-    assert await r_broker.get_conversation_active_run("c_fallback", 1) is None
-
-    # 2. 内存模式：stream_maxlen 裁剪（下限钳制为 100）+ 崩溃发 error 前已先释放活跃锁（消除 409 竞态）
-    mem_broker = RedisRawStreamBroker(redis_provider=lambda: None, stream_maxlen=100)
-    seen_lock_on_error: list[Any] = []
-
-    async def _crash_stream(_cancel: Callable[[], Awaitable[bool]]) -> AsyncIterator[str]:
-        yield 'event: run_started\ndata: {"seq":1,"runId":"r_crash","conversationUid":"c_crash","mode":"data"}\n\n'
-        for idx in range(2, 108):
-            yield f'event: content_delta\ndata: {{"seq":{idx},"delta":"x"}}\n\n'
-        raise ValueError("boom")
-
-    await mem_broker.start_background_run(
-        run_id="r_crash",
-        user_id=7,
-        mode="data",
-        user_message="crash",
-        conversation_uid="c_crash",
-        runner_factory=_crash_stream,
-    )
-    frames: list[str] = []
-    async for raw in mem_broker.subscribe_raw("r_crash", after_seq=0):
-        frames.append(raw)
-        if "event: error\n" in raw:
-            seen_lock_on_error.append(await mem_broker.get_conversation_active_run("c_crash", 7))
-    assert seen_lock_on_error == [None]
-    # 内存事件列表严格不超过 stream_maxlen=100
-    assert len(mem_broker._mem_runs["r_crash"].events) <= 100
 
 
 async def test_session_service_audit_dedup_meta_exclusion_and_async_compaction() -> None:
@@ -249,7 +146,6 @@ async def test_session_service_audit_dedup_meta_exclusion_and_async_compaction()
         persist_intermediate_steps=False,
     )
     # P1-3: 共享同一 app 与同一 audits 构造第二个 AgentSessionService 实例时不再重复挂载监听器
-    before_count = len(getattr(app.registry, "_audit_listeners", []))
     AgentSessionService(
         app=app,
         broker=InMemoryRunBroker(),
@@ -258,7 +154,11 @@ async def test_session_service_audit_dedup_meta_exclusion_and_async_compaction()
         artifacts=InMemoryArtifactStore(),
         audits=audits,
     )
-    assert len(getattr(app.registry, "_audit_listeners", [])) == before_count
+    await app.registry.emit_audit_event(
+        ToolAuditEvent(tool_name="dedup_probe", status="ok", latency_ms=1),
+        app.create_context(user_id="u1", username="alice"),
+    )
+    assert len(await audits.list_tool_audits()) == 1
 
     # 先预置两条历史消息确保触发摘要
     await convs.create_conversation("c_async_cmp", user_id="u1")
@@ -298,6 +198,12 @@ async def test_session_service_audit_dedup_meta_exclusion_and_async_compaction()
     assert [m.metadata.get("seq") for m in recent] == [3, 4]
     await svc.shutdown()
     await router.aclose()
+
+    # 校验 agent_runtime.__all__ 中声明的全部公开导出符号均真实存在
+    import tidaltolabs.agent_runtime as agent_runtime
+
+    for export_name in agent_runtime.__all__:
+        assert hasattr(agent_runtime, export_name), f"缺少 __all__ 导出符号: {export_name}"
 
 
 async def test_sqlalchemy_cas_audit_sanitize_and_seq_exposure(tmp_path: Path) -> None:
@@ -535,4 +441,10 @@ async def test_fastapi_hitl_resolution_passthrough_and_dispatch_summary_isolatio
     assert "export_ticket" not in task_rec.summary_payload
     await svc.shutdown()
     await router.aclose()
+
+    # 校验 agent_runtime.__all__ 中声明的全部公开导出符号均真实存在
+    import tidaltolabs.agent_runtime as agent_runtime
+
+    for export_name in agent_runtime.__all__:
+        assert hasattr(agent_runtime, export_name), f"缺少 __all__ 导出符号: {export_name}"
 

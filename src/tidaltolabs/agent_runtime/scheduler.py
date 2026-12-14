@@ -394,33 +394,29 @@ class ScheduleRunner:
                     assert _job.interval_seconds is not None
                     return base_after + timedelta(seconds=_job.interval_seconds)
 
-                renew_fn = getattr(self._store, "renew_due_lock", None)
                 renew_stop = asyncio.Event()
-                renew_task: asyncio.Task[None] | None = None
-                if callable(renew_fn):
-                    interval = max(0.05, min(float(self._lock_ttl) / 2.0, 30.0))
+                interval = max(0.05, min(float(self._lock_ttl) / 2.0, 30.0))
 
-                    async def _keep_lease_alive(
-                        _fn: Any = renew_fn,
-                        _job_uid: str = latest.job_uid,
-                        _stop: asyncio.Event = renew_stop,
-                        _interval: float = interval,
-                    ) -> None:
-                        while not _stop.is_set():
-                            try:
-                                await asyncio.wait_for(_stop.wait(), timeout=_interval)
-                                break
-                            except asyncio.TimeoutError:
-                                with contextlib.suppress(Exception):
-                                    await _fn(
-                                        _job_uid,
-                                        self._worker_id,
-                                        ttl_seconds=self._lock_ttl,
-                                    )
+                async def _keep_lease_alive(
+                    _job_uid: str = latest.job_uid,
+                    _stop: asyncio.Event = renew_stop,
+                    _interval: float = interval,
+                ) -> None:
+                    while not _stop.is_set():
+                        try:
+                            await asyncio.wait_for(_stop.wait(), timeout=_interval)
+                            break
+                        except asyncio.TimeoutError:
+                            with contextlib.suppress(Exception):
+                                await self._store.renew_due_lock(
+                                    _job_uid,
+                                    self._worker_id,
+                                    ttl_seconds=self._lock_ttl,
+                                )
 
-                    renew_task = asyncio.create_task(
-                        _keep_lease_alive(), name=f"sched-renew-{latest.job_uid[:8]}"
-                    )
+                renew_task = asyncio.create_task(
+                    _keep_lease_alive(), name=f"sched-renew-{latest.job_uid[:8]}"
+                )
 
                 try:
                     await self._trigger_fn(latest)

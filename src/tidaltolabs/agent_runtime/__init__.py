@@ -17,11 +17,13 @@ from tidaltolabs.agent_runtime.audit import (
 )
 from tidaltolabs.agent_runtime.broker import (
     InMemoryRunBroker,
+    RedisDispatchPayloadStore,
     RedisStreamBroker,
     RunMeta,
     RunnerFactory,
     RunStatus,
     RunStreamBroker,
+    frames_to_sse_with_heartbeat,
 )
 from tidaltolabs.agent_runtime.errors import (
     ArtifactSecurityError,
@@ -30,12 +32,6 @@ from tidaltolabs.agent_runtime.errors import (
     RunNotFoundError,
     RuntimeErrorBase,
     TaskConflictError,
-)
-from tidaltolabs.agent_runtime.raw_broker import (
-    RawRunnerFactory,
-    RedisRawStreamBroker,
-    format_raw_sse_frame,
-    parse_raw_sse_frame,
 )
 from tidaltolabs.agent_runtime.scheduler import (
     InMemoryScheduleStore,
@@ -55,7 +51,7 @@ from tidaltolabs.agent_runtime.stores import (
     TaskLedgerStore,
 )
 
-__version__ = "1.0.0b4"
+__version__ = "1.0.0b6"
 
 __all__ = [
     "__version__",
@@ -76,8 +72,7 @@ __all__ = [
     "InMemoryTaskLedgerStore",
     "JobTriggerFn",
     "LocalFsArtifactStore",
-    "RawRunnerFactory",
-    "RedisRawStreamBroker",
+    "RedisDispatchPayloadStore",
     "RedisStreamBroker",
     "RunBusyError",
     "RunMeta",
@@ -94,8 +89,7 @@ __all__ = [
     "TaskLedgerStore",
     "build_scoped_object_key",
     "compute_next_cron_run",
-    "format_raw_sse_frame",
-    "parse_raw_sse_frame",
+    "frames_to_sse_with_heartbeat",
     "sanitize_tool_audit",
     "sanitize_turn_audit",
     "validate_cron_expr",

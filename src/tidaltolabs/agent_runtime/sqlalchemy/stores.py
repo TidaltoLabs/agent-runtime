@@ -113,7 +113,7 @@ class SqlAlchemyConversationStore:
 
     def _row_to_message(self, row: RowMapping) -> CanonicalMessage:
         meta = dict(row["metadata"] or {})
-        if row.get("seq") is not None:
+        if row["seq"] is not None:
             meta["seq"] = int(row["seq"])
         return CanonicalMessage.model_validate(
             {
@@ -547,8 +547,8 @@ class SqlAlchemyTaskLedgerStore:
             title=str(row["title"]),
             status=cast(TaskStatus, str(row["status"])),
             conversation_uid=str(row["conversation_uid"]) if row["conversation_uid"] is not None else None,
-            owner_id=str(row["owner_id"]) if row.get("owner_id") is not None else None,
-            worker_id=str(row["worker_id"]) if row.get("worker_id") is not None else None,
+            owner_id=str(row["owner_id"]) if row["owner_id"] is not None else None,
+            worker_id=str(row["worker_id"]) if row["worker_id"] is not None else None,
             stage=str(row["stage"]) if row["stage"] is not None else None,
             progress_pct=int(row["progress_pct"] or 0),
             artifact=artifact,
@@ -944,13 +944,13 @@ class SqlAlchemyAuditStore:
         self._post_sanitizer = post_sanitizer
 
     def _row_to_turn_audit(self, row: RowMapping) -> TurnAuditRecord:
-        raw_phase = row.get("phase")
+        raw_phase = row["phase"]
         phase_val: TurnPhase | None = (
             cast(TurnPhase, str(raw_phase))
             if isinstance(raw_phase, str) and is_turn_phase(raw_phase)
             else None
         )
-        raw_tc = row.get("transition_count")
+        raw_tc = row["transition_count"]
         return TurnAuditRecord(
             run_id=str(row["run_id"]),
             conversation_uid=str(row["conversation_uid"]),

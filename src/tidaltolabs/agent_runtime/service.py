@@ -9,7 +9,7 @@ import time
 import uuid
 import weakref
 from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
-from typing import Any, cast
+from typing import Any
 
 from tidaltolabs.agent_core import (
     AgentContext,
@@ -38,7 +38,6 @@ from tidaltolabs.agent_protocol import (
     TurnAuditStatus,
     TurnFrameAccumulator,
     TurnSnapshot,
-    format_sse_frame,
     normalize_guard_source,
 )
 
@@ -175,7 +174,7 @@ class AgentSessionService:
         self._auto_compact_history = auto_compact_history
         self._compactor_slot = compactor_slot
         self._persist_intermediate_steps = persist_intermediate_steps
-        self._audit_listener_registered = False
+        self._audit_listener_key: str | None = f"audit_store:{id(self.audits)}" if self.audits is not None else None
         self._bg_tasks: set[asyncio.Task[Any]] = set()
         self._compact_locks: weakref.WeakValueDictionary[str, asyncio.Lock] = weakref.WeakValueDictionary()
         self.jobs = AsyncJobManager(
@@ -186,17 +185,8 @@ class AgentSessionService:
             artifact_ttl_seconds=artifact_ttl_seconds,
             worker_id=worker_id,
         )
-        if self.audits is not None:
-            # 幂等去重：共享同一 AgentRuntimeApp 与同一 AuditStore 构造多实例时避免重复挂载工具审计监听
-            existing_listeners = getattr(self.app.registry, "_audit_listeners", None)
-            already_bound_same_store = isinstance(existing_listeners, list) and any(
-                getattr(getattr(fn, "__self__", None), "audits", None) is self.audits
-                and getattr(fn, "__name__", None) == "_on_tool_audit_event"
-                for fn in existing_listeners
-            )
-            if not already_bound_same_store:
-                self.app.registry.add_audit_listener(self._on_tool_audit_event)
-                self._audit_listener_registered = True
+        if self._audit_listener_key is not None:
+            self.app.registry.add_audit_listener(self._on_tool_audit_event, key=self._audit_listener_key)
 
     async def _on_tool_audit_event(self, event: ToolAuditEvent, ctx: AgentContext) -> None:
         """将控制平面发出的标准化工具审计事件异步持久化至 AuditStore。"""
@@ -267,12 +257,8 @@ class AgentSessionService:
         *,
         limit: int,
     ) -> list[CanonicalMessage]:
-        """优先调用倒序近 N 条查询，向后兼容未实现 get_recent_messages 的自定义 Store。"""
-        recent_fn = getattr(self.conversations, "get_recent_messages", None)
-        if callable(recent_fn):
-            res = await recent_fn(conversation_uid, limit=limit)
-            return list(cast(Sequence[CanonicalMessage], res))
-        return await self.conversations.get_messages(conversation_uid, limit=limit)
+        """按倒序取最近 `limit` 条并正序返回，防止长历史截断失忆。"""
+        return await self.conversations.get_recent_messages(conversation_uid, limit=limit)
 
     async def start_turn(
         self,
@@ -342,7 +328,7 @@ class AgentSessionService:
                 telem = snap.telemetry or {}
                 usage = snap.usage or {}
                 err = snap.error or {}
-                guard_verdict = telem.get("guardVerdict") or telem.get("guard_verdict")
+                guard_verdict = telem.get("guardVerdict")
                 if was_cancelled or snap.status == "cancelled" or snap.phase == "cancelled":
                     audit_status: TurnAuditStatus = "cancelled"
                 elif snap.status == "awaiting_hitl" or snap.phase == "parked_hitl":
@@ -364,7 +350,7 @@ class AgentSessionService:
                 else:
                     audit_status = "succeeded"
 
-                err_code = err.get("errorCode") or err.get("error_code")
+                err_code = err.get("errorCode")
                 err_msg = err.get("message")
                 if audit_status == "failed" and unhandled_exc is not None:
                     if not err_code:
@@ -376,15 +362,18 @@ class AgentSessionService:
                     sub.subagent_id
                     for s in snap.steps
                     for sub in s.subagent_steps
-                    if getattr(sub, "subagent_id", None)
+                    if sub.subagent_id
                 }
                 subagent_count = len(subagent_ids)
-                tool_call_count = sum(1 for s in snap.steps if not getattr(s, "is_meta", False))
-                compacted = telem.get("compactedLayers") or telem.get("compacted_layers") or []
-                tripped = telem.get("trippedScopes") or telem.get("tripped_scopes") or []
-                guard_lat = telem.get("guardLatencyMs") or telem.get("guard_latency_ms") or 0
-                raw_gs = telem.get("guardSource") or telem.get("guard_source")
+                tool_call_count = sum(1 for s in snap.steps if not s.is_meta)
+                compacted = telem.get("compactedLayers") or []
+                tripped = telem.get("trippedScopes") or []
+                guard_lat = telem.get("guardLatencyMs") or 0
+                raw_gs = telem.get("guardSource")
                 norm_gs = normalize_guard_source(raw_gs) if raw_gs is not None else None
+                raw_model_slot = telem.get("modelSlot")
+                raw_provider_id = telem.get("providerId")
+                raw_fast_lane = telem.get("fastLaneRoute")
                 return TurnAuditRecord(
                     run_id=assigned_run_id,
                     conversation_uid=conv.conversation_uid,
@@ -401,23 +390,17 @@ class AgentSessionService:
                     subagent_count=subagent_count,
                     latency_ms=snap.total_ms if snap.total_ms is not None else elapsed_ms,
                     ttft_ms=ttft_ms,
-                    prompt_tokens=int(usage.get("promptTokens") or usage.get("prompt_tokens") or 0),
-                    completion_tokens=int(usage.get("completionTokens") or usage.get("completion_tokens") or 0),
-                    total_tokens=int(usage.get("totalTokens") or usage.get("total_tokens") or 0),
-                    cached_tokens=int(usage.get("cachedTokens") or usage.get("cached_tokens") or 0),
-                    model_slot=str(telem.get("modelSlot") or telem.get("model_slot"))
-                    if (telem.get("modelSlot") or telem.get("model_slot")) is not None
-                    else None,
-                    provider_id=str(telem.get("providerId") or telem.get("provider_id"))
-                    if (telem.get("providerId") or telem.get("provider_id")) is not None
-                    else None,
-                    system1_ready=bool(telem.get("system1Ready") or telem.get("system1_ready") or False),
+                    prompt_tokens=int(usage.get("promptTokens") or 0),
+                    completion_tokens=int(usage.get("completionTokens") or 0),
+                    total_tokens=int(usage.get("totalTokens") or 0),
+                    cached_tokens=int(usage.get("cachedTokens") or 0),
+                    model_slot=str(raw_model_slot) if raw_model_slot is not None else None,
+                    provider_id=str(raw_provider_id) if raw_provider_id is not None else None,
+                    system1_ready=bool(telem.get("system1Ready") or False),
                     guard_verdict=str(guard_verdict) if guard_verdict is not None else None,
                     guard_source=norm_gs,
                     guard_latency_ms=int(guard_lat),
-                    fast_lane_route=str(telem.get("fastLaneRoute") or telem.get("fast_lane_route"))
-                    if (telem.get("fastLaneRoute") or telem.get("fast_lane_route")) is not None
-                    else None,
+                    fast_lane_route=str(raw_fast_lane) if raw_fast_lane is not None else None,
                     compacted_layers=[str(x) for x in compacted] if isinstance(compacted, list) else [],
                     tripped_scopes=[str(x) for x in tripped] if isinstance(tripped, list) else [],
                     error_code=str(err_code) if err_code is not None else None,
@@ -602,12 +585,8 @@ class AgentSessionService:
                     elif isinstance(frame.payload, AsyncTaskCreatedPayload):
                         task_type = frame.payload.task_type
                         handler = self.app.get_executor(task_type)
-                        # 优先消费服务端进程内暂存的完整执行载荷（含受保护字段），账本仅保存脱敏 summaryPayload
-                        stashed_payload = (
-                            self.app.pop_dispatch_payload(frame.payload.task_uid)
-                            if hasattr(self.app, "pop_dispatch_payload")
-                            else None
-                        )
+                        # 优先消费标准化 DispatchPayloadStore 中的完整执行载荷，账本仅保存脱敏 summaryPayload
+                        stashed_payload = await self.app.dispatch_payload_store.pop(frame.payload.task_uid)
                         public_summary = dict(frame.payload.summary_payload)
                         exec_payload = dict(stashed_payload) if stashed_payload is not None else dict(public_summary)
                         if handler is not None:
@@ -619,6 +598,7 @@ class AgentSessionService:
                                 conversation_uid=conv.conversation_uid,
                                 run_id=assigned_run_id,
                                 turn=turn,
+                                is_cancelled=_combined_is_cancelled,
                             )
                             await self.jobs.submit(
                                 handler=handler,
@@ -677,13 +657,8 @@ class AgentSessionService:
 
     async def stream_sse(self, run_id: str, *, after_seq: int = 0) -> AsyncIterator[str]:
         """按标准 SSE 文本帧格式订阅或断点续流回放指定 run 的事件流（含心跳注释保活）。"""
-        subscribe_sse = getattr(self.broker, "subscribe_sse", None)
-        if callable(subscribe_sse):
-            async for chunk in subscribe_sse(run_id, after_seq=after_seq):
-                yield chunk
-            return
-        async for frame in self.stream_run(run_id, after_seq=after_seq):
-            yield format_sse_frame(frame.event, frame.payload)
+        async for chunk in self.broker.subscribe_sse(run_id, after_seq=after_seq):
+            yield chunk
 
     async def cancel_run(self, run_id: str) -> bool:
         """取消正在进行的流式运行。"""
@@ -721,8 +696,6 @@ class AgentSessionService:
             for task in done_bg:
                 with contextlib.suppress(BaseException):
                     task.result()
-        if self._audit_listener_registered:
-            remove_fn = getattr(self.app.registry, "remove_audit_listener", None)
-            if callable(remove_fn):
-                remove_fn(self._on_tool_audit_event)
-            self._audit_listener_registered = False
+        if self._audit_listener_key is not None:
+            self.app.registry.remove_audit_listener(key=self._audit_listener_key)
+            self._audit_listener_key = None

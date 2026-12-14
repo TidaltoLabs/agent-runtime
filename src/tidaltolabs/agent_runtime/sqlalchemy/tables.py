@@ -20,7 +20,7 @@ from sqlalchemy import (
     text,
 )
 
-AGENT_SCHEMA_LATEST_VERSION = 2
+AGENT_SCHEMA_LATEST_VERSION = 1
 
 AGENT_TABLE_SUFFIXES: tuple[str, ...] = (
     "schema_version",
@@ -122,7 +122,6 @@ def build_agent_tables(
         Column("metadata", JSON, nullable=False),
         Column("created_at", DateTime(timezone=True), nullable=False),
         UniqueConstraint("conversation_uid", "seq", name=f"uq_{prefix}msg_conv_seq"),
-        Index(f"ix_{prefix}msg_conv_task", "conversation_uid", "task_uid"),
         Index(
             f"uq_{prefix}msg_conv_task",
             "conversation_uid",

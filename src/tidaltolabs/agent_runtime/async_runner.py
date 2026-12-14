@@ -4,9 +4,9 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import inspect
 import uuid
 from collections.abc import Coroutine
+from dataclasses import replace
 from typing import Any
 
 from tidaltolabs.agent_core import AgentContext, ArtifactResult, AsyncExecutionHandler
@@ -131,11 +131,22 @@ class AsyncJobManager:
         self._broker = broker
         self._artifact_ttl = artifact_ttl_seconds
         self._worker_id = worker_id or f"worker_{uuid.uuid4().hex[:8]}"
-        self._shutting_down = False
-        self._tasks: dict[str, asyncio.Task[None]] = {}
-        self._sem: asyncio.Semaphore | None = (
-            asyncio.Semaphore(max(1, int(max_concurrency))) if max_concurrency is not None else None
-        )
+        self._max_concurrency = max(1, int(max_concurrency)) if max_concurrency is not None else None
+        self._pool = BackgroundTaskPool(max_concurrency=self._max_concurrency, name_prefix="async-job")
+        self._cancelled_uids: set[str] = set()
+
+    @property
+    def _tasks(self) -> dict[str, asyncio.Task[Any]]:
+        return self._pool.tasks
+
+    async def _is_job_cancelled(self, task_uid: str, run_id: str | None) -> bool:
+        if task_uid in self._cancelled_uids or not self._pool.has_task(task_uid):
+            return True
+        if run_id and self._broker is not None:
+            with contextlib.suppress(Exception):
+                if await self._broker.is_cancelled(run_id):
+                    return True
+        return False
 
     @property
     def worker_id(self) -> str:
@@ -189,11 +200,19 @@ class AsyncJobManager:
                 ),
             )
 
-        bg = asyncio.create_task(
-            self._run_job(uid, handler, title, payload, ctx, run_id=run_id),
+        if ctx.is_cancelled_fn is not None:
+            job_ctx = ctx
+        else:
+
+            async def _check_job_cancelled() -> bool:
+                return await self._is_job_cancelled(uid, run_id)
+
+            job_ctx = replace(ctx, is_cancelled_fn=_check_job_cancelled)
+        self._pool.spawn(
+            uid,
+            self._run_job(uid, handler, title, payload, job_ctx, run_id=run_id),
             name=f"async-job-{uid}",
         )
-        self._tasks[uid] = bg
         return created
 
     async def _try_publish(self, run_id: str, event: SseEventType, payload: SseEventPayload) -> None:
@@ -255,8 +274,8 @@ class AsyncJobManager:
                     )
                 return await handler.run(task_uid, payload, ctx, progress_cb)
 
-            if self._sem is not None:
-                async with self._sem:
+            if self._max_concurrency is not None:
+                async with self._pool.semaphore:
                     result: ArtifactResult = await _mark_running_and_execute()
             else:
                 result = await _mark_running_and_execute()
@@ -312,7 +331,7 @@ class AsyncJobManager:
                     ),
                 )
         except asyncio.CancelledError:
-            if self._shutting_down:
+            if self._pool.is_shutting_down:
                 await self._ledger.fail_task(
                     task_uid, error_message="服务停机导致任务中断", status="interrupted"
                 )
@@ -354,7 +373,7 @@ class AsyncJobManager:
                     ),
                 )
         finally:
-            self._tasks.pop(task_uid, None)
+            self._cancelled_uids.discard(task_uid)
 
     async def wait_for(self, task_uid: str) -> AsyncTaskRecord | None:
         """等待指定任务后台协程结束（常用于测试或同步收口），返回最终账本记录。"""
@@ -365,9 +384,10 @@ class AsyncJobManager:
 
     async def cancel(self, task_uid: str) -> bool:
         """取消正在执行的异步后台任务。"""
+        self._cancelled_uids.add(task_uid)
         task = self._tasks.get(task_uid)
         if task is not None and not task.done():
-            task.cancel()
+            self._pool.abort(task_uid)
             await asyncio.gather(task, return_exceptions=True)
             return True
         rec = await self._ledger.get_task(task_uid)
@@ -377,11 +397,7 @@ class AsyncJobManager:
         return False
 
     async def _mark_interrupted(self, worker_id: str | None) -> int:
-        mark_fn = self._ledger.mark_interrupted_running_tasks
-        sig = inspect.signature(mark_fn)
-        if "worker_id" in sig.parameters:
-            return await mark_fn(worker_id=worker_id)
-        return await mark_fn()
+        return await self._ledger.mark_interrupted_running_tasks(worker_id=worker_id)
 
     async def recover_interrupted_on_startup(self, *, worker_id: str | None = None) -> int:
         """启动自愈：将残留的运行态/排队态任务标记为 interrupted，默认支持按 worker_id 隔离。"""
@@ -390,15 +406,5 @@ class AsyncJobManager:
 
     async def shutdown(self, *, grace_seconds: float = 5.0) -> None:
         """优雅停机：等待宽限期后取消未完成任务并将其标为 interrupted。"""
-        self._shutting_down = True
-        try:
-            tasks = [t for t in self._tasks.values() if not t.done()]
-            if tasks:
-                _, pending = await asyncio.wait(tasks, timeout=max(0.1, grace_seconds))
-                for t in pending:
-                    t.cancel()
-                if pending:
-                    await asyncio.gather(*pending, return_exceptions=True)
-            await self._mark_interrupted(self._worker_id)
-        finally:
-            self._shutting_down = False
+        await self._pool.shutdown(grace_seconds=grace_seconds)
+        await self._mark_interrupted(self._worker_id)

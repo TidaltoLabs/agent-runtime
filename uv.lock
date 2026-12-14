@@ -1632,7 +1632,7 @@ wheels = [
 
 [[package]]
 name = "tidaltolabs-agent-runtime"
-version = "1.0.0b4"
+version = "1.0.0b6"
 source = { editable = "." }
 dependencies = [
     { name = "tidaltolabs-agent-core" },

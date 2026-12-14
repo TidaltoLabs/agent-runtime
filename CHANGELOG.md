@@ -2,6 +2,16 @@
 
 所有重要变更都将记录在本文件中。格式遵循 Keep a Changelog。
 
+## [1.0.0-beta.6] - Unreleased
+
+### Breaking Changes & Cleanup
+- **Decision 2A（移除原始文本流遗留实现）**：删除 `raw_broker.py`（`RedisRawStreamBroker`、`RawRunnerFactory`、`format_raw_sse_frame`、`parse_raw_sse_frame`），全栈统一采用 SSE v1 强类型 `RunStreamBroker` / `RedisStreamBroker`，并将 `subscribe_sse()` 与 `frames_to_sse_with_heartbeat()` 纳入公开契约；
+- **Decision 3B（SQLAlchemy Schema 1.0 基线压平）**：`AGENT_SCHEMA_LATEST_VERSION` 压平为 `1`，移除 `_apply_v2_migration()`、历史回填补丁、冗余索引 `ix_{prefix}msg_conv_task` 及 `sqlalchemy/stores.py` 中 `row.get()` 列兜底；
+- **C38 / 接缝收口**：
+  - 新增并导出 `RedisDispatchPayloadStore`（`SET EX` + `GETDEL`/Lua 原子消费，无客户端时降级 `InMemoryDispatchPayloadStore`）；
+  - `AgentSessionService` 切换至 `app.registry.add_audit_listener(..., key=...)`、`await app.dispatch_payload_store.pop(...)` 与 `app.kernel.stream_turn(...)`，并统一只消费 `camelCase` 遥测字段；
+  - `AsyncJobManager` 内部委托复用 `BackgroundTaskPool` 并自动向异步任务的 `AgentContext` 注入 `is_cancelled_fn`；`RedisStreamBroker.__init__` 一次性缓存 `xadd` 参数签名；清除 `fastapi.py` / `async_runner.py` / `service.py` / `scheduler.py` 5 处鸭子签名反射。
+
 ## [1.0.0-beta.4] - 2026-12-13
 
 ### Added & Changed

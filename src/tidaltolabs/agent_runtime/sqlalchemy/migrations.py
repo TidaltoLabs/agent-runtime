@@ -5,7 +5,7 @@ from __future__ import annotations
 import hashlib
 from datetime import datetime, timezone
 
-from sqlalchemy import Connection, Engine, and_, delete, func, inspect, select, text, update
+from sqlalchemy import Connection, Engine, inspect, select, text
 from sqlalchemy.dialects import postgresql, sqlite
 from sqlalchemy.engine import Dialect
 from sqlalchemy.ext.asyncio import AsyncEngine
@@ -13,7 +13,6 @@ from sqlalchemy.schema import CreateIndex, CreateTable
 
 from tidaltolabs.agent_runtime.sqlalchemy.tables import (
     AGENT_SCHEMA_LATEST_VERSION,
-    AgentTableBundle,
     build_agent_tables,
 )
 
@@ -41,102 +40,6 @@ def _resolve_dialect(dialect_name: str) -> Dialect:
 
         return mysql.dialect()
     raise ValueError(f"不支持的方言名称: {dialect_name!r}，可选: postgresql / sqlite / mysql。")
-
-
-def _format_table_name(conn: Connection, table_name: str, schema: str | None) -> str:
-    preparer = conn.dialect.identifier_preparer
-    if schema:
-        return f"{preparer.quote_schema(schema)}.{preparer.quote(table_name)}"
-    return preparer.quote(table_name)
-
-
-def _dedup_task_delivery_messages(conn: Connection, bundle: AgentTableBundle) -> None:
-    """升级唯一索引前，按 (conversation_uid, task_uid) 幂等去重，仅保留最小 seq 记录。"""
-    msg_tbl = bundle.message
-    dup_groups = conn.execute(
-        select(
-            msg_tbl.c.conversation_uid,
-            msg_tbl.c.task_uid,
-            func.min(msg_tbl.c.seq).label("keep_seq"),
-        )
-        .where(msg_tbl.c.task_uid.is_not(None))
-        .group_by(msg_tbl.c.conversation_uid, msg_tbl.c.task_uid)
-        .having(func.count() > 1)
-    ).all()
-    for conv_uid, task_uid, keep_seq in dup_groups:
-        conn.execute(
-            delete(msg_tbl).where(
-                and_(
-                    msg_tbl.c.conversation_uid == conv_uid,
-                    msg_tbl.c.task_uid == task_uid,
-                    msg_tbl.c.seq > int(keep_seq),
-                )
-            )
-        )
-
-
-def _apply_v2_migration(
-    conn: Connection,
-    *,
-    bundle: AgentTableBundle,
-    schema: str | None,
-) -> None:
-    """幂等应用 Schema v2 变更：多租户属主列、Worker 隔离、真 LT 审计列与交付唯一索引。"""
-    inspector = inspect(conn)
-
-    # 1. agent_async_task 新增 owner_id / worker_id 及对应索引
-    task_tbl = bundle.async_task
-    task_cols = {c["name"] for c in inspector.get_columns(task_tbl.name, schema=schema)}
-    task_table_sql = _format_table_name(conn, task_tbl.name, schema)
-    if "owner_id" not in task_cols:
-        conn.execute(text(f"ALTER TABLE {task_table_sql} ADD COLUMN owner_id VARCHAR(128)"))
-    if "worker_id" not in task_cols:
-        conn.execute(text(f"ALTER TABLE {task_table_sql} ADD COLUMN worker_id VARCHAR(128)"))
-
-    # 从已有会话记录回填历史异步任务缺失的 owner_id，避免升级后列表与取消校验全盘不可见
-    conv_tbl = bundle.conversation
-    backfill_rows = conn.execute(
-        select(task_tbl.c.task_uid, conv_tbl.c.user_id)
-        .join(conv_tbl, task_tbl.c.conversation_uid == conv_tbl.c.conversation_uid)
-        .where(and_(task_tbl.c.owner_id.is_(None), task_tbl.c.conversation_uid.is_not(None)))
-    ).all()
-    for t_uid, u_id in backfill_rows:
-        conn.execute(
-            update(task_tbl).where(task_tbl.c.task_uid == t_uid).values(owner_id=str(u_id))
-        )
-
-    task_idxs = {str(ix.get("name") or "") for ix in inspector.get_indexes(task_tbl.name, schema=schema)}
-    for idx in sorted(task_tbl.indexes, key=lambda x: str(x.name or "")):
-        if str(idx.name or "") not in task_idxs:
-            conn.execute(text(str(CreateIndex(idx, if_not_exists=True).compile(dialect=conn.dialect))))
-
-    # 2. agent_scheduled_job 新增 owner_id 联合索引
-    sched_tbl = bundle.scheduled_job
-    sched_idxs = {str(ix.get("name") or "") for ix in inspector.get_indexes(sched_tbl.name, schema=schema)}
-    for idx in sorted(sched_tbl.indexes, key=lambda x: str(x.name or "")):
-        if str(idx.name or "") not in sched_idxs:
-            conn.execute(text(str(CreateIndex(idx, if_not_exists=True).compile(dialect=conn.dialect))))
-
-    # 3. agent_turn_audit 新增 phase / transition_count 列
-    audit_tbl = bundle.turn_audit
-    audit_cols = {c["name"] for c in inspector.get_columns(audit_tbl.name, schema=schema)}
-    audit_table_sql = _format_table_name(conn, audit_tbl.name, schema)
-    if "phase" not in audit_cols:
-        conn.execute(text(f"ALTER TABLE {audit_table_sql} ADD COLUMN phase VARCHAR(32)"))
-    if "transition_count" not in audit_cols:
-        conn.execute(
-            text(f"ALTER TABLE {audit_table_sql} ADD COLUMN transition_count INTEGER NOT NULL DEFAULT 0")
-        )
-
-    # 4. agent_message 去重后创建部分唯一索引 uq_{prefix}msg_conv_task
-    msg_tbl = bundle.message
-    msg_idxs = {str(ix.get("name") or "") for ix in inspector.get_indexes(msg_tbl.name, schema=schema)}
-    uq_task_idx_name = f"uq_{bundle.table_prefix}msg_conv_task"
-    if uq_task_idx_name not in msg_idxs:
-        _dedup_task_delivery_messages(conn, bundle)
-        for idx in sorted(msg_tbl.indexes, key=lambda x: str(x.name or "")):
-            if str(idx.name or "") not in msg_idxs:
-                conn.execute(text(str(CreateIndex(idx, if_not_exists=True).compile(dialect=conn.dialect))))
 
 
 def _upgrade_on_connection(
@@ -180,26 +83,11 @@ def _upgrade_on_connection(
             conn.execute(
                 bundle.schema_version.insert().values(
                     version=1,
-                    description="初始化 Agent Runtime 7 张标准化套表（会话/消息/任务/调度/双审计）",
+                    description="初始化 Agent Runtime 1.0 标准化 7 张套表（含租户属主、交付唯一索引与真 LT 审计字段）",
                     applied_at=_utc_now(),
                 )
             )
         current_version = 1
-
-    if current_version < 2 and target_version >= 2:
-        _apply_v2_migration(conn, bundle=bundle, schema=schema)
-        existing_v2 = conn.execute(
-            select(bundle.schema_version.c.version).where(bundle.schema_version.c.version == 2)
-        ).first()
-        if existing_v2 is None:
-            conn.execute(
-                bundle.schema_version.insert().values(
-                    version=2,
-                    description="Schema v2：任务属主/节点隔离、交付唯一索引与真 LT 审计状态字段",
-                    applied_at=_utc_now(),
-                )
-            )
-        current_version = 2
 
     return current_version
 

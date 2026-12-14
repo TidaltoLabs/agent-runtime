@@ -16,7 +16,7 @@ import pytest
 from alembic.autogenerate import compare_metadata
 from alembic.runtime.migration import MigrationContext
 from fastapi import FastAPI, Request
-from sqlalchemy import Integer, String, create_engine, inspect, text
+from sqlalchemy import Integer, String, create_engine, inspect
 from sqlalchemy.ext.asyncio import create_async_engine
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 from tidaltolabs.agent_core import (
@@ -59,9 +59,7 @@ from tidaltolabs.agent_runtime import (
     InMemoryScheduleStore,
     InMemoryTaskLedgerStore,
     LocalFsArtifactStore,
-    RedisRawStreamBroker,
     RedisStreamBroker,
-    RunBusyError,
     ScheduledJobRecord,
     ScheduleRunner,
     compute_next_cron_run,
@@ -389,111 +387,23 @@ class _HostBizOrder(_HostBizBase):
     code: Mapped[str] = mapped_column(String(32))
 
 
-async def test_sqlalchemy_v1_to_v2_migration_dedup_and_alembic_guard(tmp_path: Path) -> None:
-    """构造真实 v1 旧库及重复交付行，验证 upgrade_agent_schema() 幂等升版至 v2 且 Alembic 零冲突。"""
-    db_path = tmp_path / "legacy_v1.db"
+async def test_sqlalchemy_v1_baseline_schema_and_alembic_guard(tmp_path: Path) -> None:
+    """验证压平后的 1.0 基线 Schema（v1）幂等建表、唯一部分索引、无冗余索引及 Alembic 零冲突。"""
+    db_path = tmp_path / "flat_v1.db"
     sync_engine = create_engine(f"sqlite:///{db_path}")
     _HostBizBase.metadata.create_all(sync_engine)
-    with sync_engine.begin() as conn:
-        conn.execute(
-            text(
-                "CREATE TABLE agent_schema_version "
-                "(version INTEGER PRIMARY KEY, description VARCHAR(255) NOT NULL, applied_at DATETIME NOT NULL)"
-            )
-        )
-        conn.execute(
-            text(
-                "CREATE TABLE agent_conversation ("
-                "conversation_uid VARCHAR(128) PRIMARY KEY, user_id VARCHAR(128) NOT NULL, "
-                "principal VARCHAR(255), mode VARCHAR(64) NOT NULL, title VARCHAR(255) NOT NULL, "
-                "group_name VARCHAR(128), rolling_summary TEXT, message_count INTEGER NOT NULL, "
-                "metadata JSON NOT NULL, created_at DATETIME NOT NULL, updated_at DATETIME NOT NULL)"
-            )
-        )
-        conn.execute(
-            text(
-                "CREATE TABLE agent_message ("
-                "message_uid VARCHAR(128) PRIMARY KEY, conversation_uid VARCHAR(128) NOT NULL, "
-                "seq INTEGER NOT NULL, role VARCHAR(32) NOT NULL, blocks JSON NOT NULL, "
-                "task_uid VARCHAR(128), metadata JSON NOT NULL, created_at DATETIME NOT NULL, "
-                "CONSTRAINT uq_agent_msg_conv_seq UNIQUE (conversation_uid, seq))"
-            )
-        )
-        conn.execute(
-            text(
-                "CREATE TABLE agent_async_task ("
-                "task_uid VARCHAR(128) PRIMARY KEY, task_type VARCHAR(128) NOT NULL, "
-                "title VARCHAR(255) NOT NULL, status VARCHAR(32) NOT NULL, "
-                "conversation_uid VARCHAR(128), stage VARCHAR(128), progress_pct INTEGER NOT NULL, "
-                "artifact JSON, summary_payload JSON NOT NULL, error_message TEXT, "
-                "created_at DATETIME NOT NULL, updated_at DATETIME NOT NULL)"
-            )
-        )
-        conn.execute(
-            text(
-                "CREATE TABLE agent_scheduled_job ("
-                "job_uid VARCHAR(128) PRIMARY KEY, name VARCHAR(255) NOT NULL, "
-                "interval_seconds INTEGER, cron_expr VARCHAR(128), timezone VARCHAR(64) NOT NULL, "
-                "next_run_at DATETIME NOT NULL, enabled BOOLEAN NOT NULL, mode VARCHAR(64) NOT NULL, "
-                "prompt TEXT NOT NULL, owner_id VARCHAR(128) NOT NULL, principal VARCHAR(255), "
-                "metadata JSON NOT NULL, last_run_at DATETIME, last_status VARCHAR(64), "
-                "last_error TEXT, lease_owner VARCHAR(128), lease_expires_at DATETIME)"
-            )
-        )
-        conn.execute(
-            text(
-                "CREATE TABLE agent_turn_audit ("
-                "run_id VARCHAR(128) PRIMARY KEY, conversation_uid VARCHAR(128) NOT NULL, "
-                "user_id VARCHAR(128) NOT NULL, principal VARCHAR(255), mode VARCHAR(64) NOT NULL, "
-                "status VARCHAR(32) NOT NULL, finish_reason VARCHAR(64), reason_detail TEXT, "
-                "total_steps INTEGER NOT NULL, tool_call_count INTEGER NOT NULL, subagent_count INTEGER NOT NULL, "
-                "latency_ms INTEGER NOT NULL, ttft_ms INTEGER, prompt_tokens INTEGER NOT NULL, "
-                "completion_tokens INTEGER NOT NULL, total_tokens INTEGER NOT NULL, cached_tokens INTEGER NOT NULL, "
-                "model_slot VARCHAR(128), provider_id VARCHAR(128), system1_ready BOOLEAN NOT NULL, "
-                "guard_verdict VARCHAR(64), guard_source VARCHAR(64), guard_latency_ms INTEGER NOT NULL, "
-                "fast_lane_route VARCHAR(128), compacted_layers JSON NOT NULL, tripped_scopes JSON NOT NULL, "
-                "error_code VARCHAR(128), error_message TEXT, telemetry JSON NOT NULL, created_at DATETIME NOT NULL)"
-            )
-        )
-        conn.execute(
-            text(
-                "CREATE TABLE agent_tool_audit ("
-                "audit_uid VARCHAR(128) PRIMARY KEY, run_id VARCHAR(128) NOT NULL, "
-                "conversation_uid VARCHAR(128) NOT NULL, message_uid VARCHAR(128), "
-                "user_id VARCHAR(128) NOT NULL, mode VARCHAR(64) NOT NULL, step_id VARCHAR(128) NOT NULL, "
-                "parent_step_id VARCHAR(128), subagent_id VARCHAR(128), phase VARCHAR(64) NOT NULL, "
-                "tool_name VARCHAR(128) NOT NULL, pack VARCHAR(64) NOT NULL, risk_level VARCHAR(32) NOT NULL, "
-                "status VARCHAR(32) NOT NULL, ok BOOLEAN NOT NULL, masked BOOLEAN NOT NULL, "
-                "guard_passed BOOLEAN, retry_count INTEGER NOT NULL, latency_ms INTEGER NOT NULL, "
-                "error_code VARCHAR(128), reject_reason TEXT, args_summary JSON NOT NULL, "
-                "result_summary JSON NOT NULL, metadata JSON NOT NULL, created_at DATETIME NOT NULL)"
-            )
-        )
-        conn.execute(
-            text("INSERT INTO agent_schema_version VALUES (1, 'v1', '2026-01-01 00:00:00')")
-        )
-        # 插入两条重复 (conv_dup, t_dup) 记录检验 v2 升级前自动去重
-        conn.execute(
-            text(
-                "INSERT INTO agent_message VALUES "
-                "('m_keep', 'conv_dup', 1, 'assistant', '[]', 't_dup', '{}', '2026-01-01 00:00:00'),"
-                "('m_drop', 'conv_dup', 2, 'assistant', '[]', 't_dup', '{}', '2026-01-01 00:00:01')"
-            )
-        )
     sync_engine.dispose()
 
     async_engine = create_async_engine(f"sqlite+aiosqlite:///{db_path}")
     suite = SqlAlchemyStoreSuite.from_engine(async_engine)
-    assert await suite.get_schema_version() == 1
+    assert await suite.get_schema_version() == 0
     upgraded_ver = await upgrade_agent_schema(async_engine)
-    assert upgraded_ver == AGENT_SCHEMA_LATEST_VERSION == 2
-    assert await upgrade_agent_schema(async_engine) == 2
+    assert upgraded_ver == AGENT_SCHEMA_LATEST_VERSION == 1
+    assert await upgrade_agent_schema(async_engine) == 1
 
     async with async_engine.connect() as aconn:
-        rows = (await aconn.execute(text("SELECT message_uid FROM agent_message WHERE task_uid = 't_dup'"))).all()
-        assert [r[0] for r in rows] == ["m_keep"]
 
-        def _inspect_v2(sc: Any) -> dict[str, Any]:
+        def _inspect_v1(sc: Any) -> dict[str, Any]:
             ins = inspect(sc)
             return {
                 "task_cols": {c["name"] for c in ins.get_columns("agent_async_task")},
@@ -502,13 +412,14 @@ async def test_sqlalchemy_v1_to_v2_migration_dedup_and_alembic_guard(tmp_path: P
                 "sched_idxs": {str(ix.get("name")) for ix in ins.get_indexes("agent_scheduled_job")},
             }
 
-        meta_info = await aconn.run_sync(_inspect_v2)
+        meta_info = await aconn.run_sync(_inspect_v1)
         assert {"owner_id", "worker_id"}.issubset(meta_info["task_cols"])
         assert {"phase", "transition_count"}.issubset(meta_info["audit_cols"])
         assert "uq_agent_msg_conv_task" in meta_info["msg_idxs"]
+        assert "ix_agent_msg_conv_task" not in meta_info["msg_idxs"]
         assert "ix_agent_sched_owner_next" in meta_info["sched_idxs"]
 
-    # Alembic 守卫对 v2 表与新索引同样零误报
+    # Alembic 守卫对 1.0 基线表与部分唯一索引零误报
     verify_sync = create_engine(f"sqlite:///{db_path}")
     with verify_sync.connect() as sconn:
         mc = MigrationContext.configure(
@@ -525,8 +436,8 @@ async def test_sqlalchemy_v1_to_v2_migration_dedup_and_alembic_guard(tmp_path: P
     # SqlAlchemyAuditStore 写入并读回 phase & transition_count
     await suite.audits.record_turn_audit(
         TurnAuditRecord(
-            run_id="r_v2",
-            conversation_uid="c_v2",
+            run_id="r_v1",
+            conversation_uid="c_v1",
             user_id="u1",
             status="refused",
             phase="route",
@@ -835,7 +746,7 @@ async def test_async_job_manager_semaphore_queued_and_dual_pod_recovery() -> Non
 
 
 async def test_redis_brokers_fault_injection_hash_expiry_throttle_and_bytes() -> None:
-    """验证 RedisStreamBroker 过期容错/节流/Pipeline/停机中断及 RedisRawStreamBroker bytes + NX 原子锁。"""
+    """验证 RedisStreamBroker 过期容错/节流/Pipeline/停机中断/bytes 与 NX 原子锁。"""
 
     class _PipelineFakeRedis:
         def __init__(self, *, return_bytes: bool = False) -> None:
@@ -1010,44 +921,6 @@ async def test_redis_brokers_fault_injection_hash_expiry_throttle_and_bytes() ->
     shut_frames = [f async for f in broker.subscribe(rid)]
     assert shut_frames[-1].event == "error"
     assert shut_frames[-1].payload.retryable is True  # type: ignore[union-attr]
-
-    # RedisRawStreamBroker bytes 响应兼容与 SET NX 并发抢锁互斥
-    fake_bytes = _PipelineFakeRedis(return_bytes=True)
-    raw_broker = RedisRawStreamBroker(redis_provider=lambda: fake_bytes, key_prefix="raw:")
-    raw_gate = asyncio.Event()
-
-    async def _raw_stream(_chk: Callable[[], Awaitable[bool]]) -> AsyncIterator[str]:
-        yield 'event: run_start\ndata: {"seq":1,"runId":"r1","conversationUid":"c_nx"}\n\n'
-        await raw_gate.wait()
-        yield 'event: done\ndata: {"seq":2,"finishReason":"stop"}\n\n'
-
-    results = await asyncio.gather(
-        raw_broker.start_background_run(
-            run_id="r1",
-            user_id="u1",
-            mode="default",
-            user_message="a",
-            conversation_uid="c_nx",
-            runner_factory=_raw_stream,
-        ),
-        raw_broker.start_background_run(
-            run_id="r2",
-            user_id="u1",
-            mode="default",
-            user_message="b",
-            conversation_uid="c_nx",
-            runner_factory=_raw_stream,
-        ),
-        return_exceptions=True,
-    )
-    assert sum(1 for r in results if isinstance(r, str)) == 1
-    assert sum(1 for r in results if isinstance(r, RunBusyError)) == 1
-    ok_rid = next(r for r in results if isinstance(r, str))
-    active = await raw_broker.get_conversation_active_run("c_nx", "u1")
-    assert active is not None and active["runId"] == ok_rid
-    raw_gate.set()
-    collected = [f async for f in raw_broker.subscribe_raw(ok_rid)]
-    assert any("done" in c for c in collected)
 
 
 async def test_m03_review_fixes_ownership_concurrency_and_incomplete_audit(tmp_path: Path) -> None:

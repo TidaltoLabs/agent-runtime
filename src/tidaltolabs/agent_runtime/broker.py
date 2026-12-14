@@ -15,6 +15,7 @@ from typing import Any, Literal, Protocol
 
 from pydantic import BaseModel, ConfigDict, Field
 from pydantic.alias_generators import to_camel
+from tidaltolabs.agent_core import InMemoryDispatchPayloadStore
 from tidaltolabs.agent_protocol import (
     DonePayload,
     ErrorPayload,
@@ -34,6 +35,7 @@ _LUA_CLEAR_ACTIVE_RUN = (
     "if redis.call('GET', KEYS[1]) == ARGV[1] then "
     "return redis.call('DEL', KEYS[1]) else return 0 end"
 )
+_LUA_GETDEL = "local v = redis.call('GET', KEYS[1]); if v then redis.call('DEL', KEYS[1]) end; return v"
 
 
 def _utc_now() -> datetime:
@@ -43,7 +45,7 @@ def _utc_now() -> datetime:
 _SSE_SENTINEL = object()
 
 
-async def _frames_to_sse_with_heartbeat(
+async def frames_to_sse_with_heartbeat(
     frames: AsyncIterator[SseEventFrame],
     *,
     heartbeat_interval_seconds: float | None,
@@ -118,6 +120,14 @@ class RunStreamBroker(Protocol):
     async def publish(self, run_id: str, frame: SseEventFrame) -> int: ...
 
     def subscribe(self, run_id: str, *, after_seq: int = 0) -> AsyncIterator[SseEventFrame]: ...
+
+    def subscribe_sse(
+        self,
+        run_id: str,
+        *,
+        after_seq: int = 0,
+        heartbeat_interval_seconds: float | None = 15.0,
+    ) -> AsyncIterator[str]: ...
 
     async def cancel_run(self, run_id: str) -> bool: ...
 
@@ -358,7 +368,7 @@ class InMemoryRunBroker:
         heartbeat_interval_seconds: float | None = 15.0,
     ) -> AsyncIterator[str]:
         """订阅标准 SSE 文本帧，并在空闲超时周期内输出 `: ping` 心跳保活注释。"""
-        async for chunk in _frames_to_sse_with_heartbeat(
+        async for chunk in frames_to_sse_with_heartbeat(
             self.subscribe(run_id, after_seq=after_seq),
             heartbeat_interval_seconds=heartbeat_interval_seconds,
         ):
@@ -499,6 +509,24 @@ class RedisStreamBroker:
             if not self._auto_fallback:
                 raise ValueError("未提供 redis_client 或 redis_url，且禁用了 auto_fallback。")
             self._using_fallback = True
+        self._cached_xadd_kwargs = self._compute_xadd_kwargs()
+
+    def _compute_xadd_kwargs(self) -> dict[str, Any]:
+        if self._client is None:
+            return {}
+        xadd_fn = getattr(self._client, "xadd", None)
+        if not callable(xadd_fn):
+            return {}
+        try:
+            sig = inspect.signature(xadd_fn)
+        except (TypeError, ValueError):
+            return {}
+        kwargs: dict[str, Any] = {}
+        if "maxlen" in sig.parameters:
+            kwargs["maxlen"] = self._stream_maxlen
+        if "approximate" in sig.parameters:
+            kwargs["approximate"] = True
+        return kwargs
 
     def _get_sub_client(self) -> Any:
         return self._sub_client if self._sub_client is not None else self._client
@@ -622,17 +650,7 @@ class RedisStreamBroker:
         await self._client.expire(meta_key, self._stream_ttl)
 
     def _xadd_kwargs(self) -> dict[str, Any]:
-        assert self._client is not None
-        try:
-            sig = inspect.signature(self._client.xadd)
-        except (TypeError, ValueError):
-            return {}
-        kwargs: dict[str, Any] = {}
-        if "maxlen" in sig.parameters:
-            kwargs["maxlen"] = self._stream_maxlen
-        if "approximate" in sig.parameters:
-            kwargs["approximate"] = True
-        return kwargs
+        return self._cached_xadd_kwargs
 
     async def _drive_redis_run(self, meta: RunMeta, runner_factory: RunnerFactory) -> None:
         rid = meta.run_id
@@ -867,7 +885,7 @@ class RedisStreamBroker:
     ) -> AsyncIterator[str]:
         """订阅标准 SSE 文本帧并在空闲超时期间周期性输出 `: ping` 心跳保活注释。"""
         hb = self._heartbeat_interval if heartbeat_interval_seconds is None else heartbeat_interval_seconds
-        async for chunk in _frames_to_sse_with_heartbeat(
+        async for chunk in frames_to_sse_with_heartbeat(
             self.subscribe(run_id, after_seq=after_seq),
             heartbeat_interval_seconds=hb,
         ):
@@ -978,3 +996,52 @@ class RedisStreamBroker:
                     await asyncio.gather(*pending, return_exceptions=True)
         finally:
             self._shutting_down = False
+
+
+class RedisDispatchPayloadStore:
+    """分布式 Redis 异步任务敏感载荷暂存器（SET EX + GETDEL/Lua 原子消费，无客户端时自动退回内存存储）。"""
+
+    def __init__(
+        self,
+        *,
+        redis_client: Any = None,
+        key_prefix: str = "agent:dispatch_payload:",
+        default_ttl_seconds: int = 300,
+    ) -> None:
+        self._client = redis_client
+        self._prefix = key_prefix
+        self._default_ttl_seconds = max(1, int(default_ttl_seconds))
+        self._fallback = InMemoryDispatchPayloadStore(default_ttl_seconds=self._default_ttl_seconds)
+
+    def _key(self, task_uid: str) -> str:
+        return f"{self._prefix}{task_uid}"
+
+    async def stash(
+        self,
+        task_uid: str,
+        payload: dict[str, Any],
+        *,
+        ttl_seconds: int | None = None,
+    ) -> None:
+        if not task_uid:
+            return
+        if self._client is None:
+            await self._fallback.stash(task_uid, payload, ttl_seconds=ttl_seconds)
+            return
+        ttl = max(1, int(ttl_seconds if ttl_seconds is not None else self._default_ttl_seconds))
+        encoded = json.dumps(dict(payload), ensure_ascii=False)
+        await self._client.set(self._key(task_uid), encoded, ex=ttl)
+
+    async def pop(self, task_uid: str) -> dict[str, Any] | None:
+        if not task_uid:
+            return None
+        if self._client is None:
+            return await self._fallback.pop(task_uid)
+        key = self._key(task_uid)
+        getdel_fn = getattr(self._client, "getdel", None)
+        raw = await getdel_fn(key) if callable(getdel_fn) else await self._client.eval(_LUA_GETDEL, 1, key)
+        if raw is None:
+            return None
+        text = raw.decode("utf-8") if isinstance(raw, bytes) else str(raw)
+        loaded = json.loads(text)
+        return dict(loaded) if isinstance(loaded, dict) else None

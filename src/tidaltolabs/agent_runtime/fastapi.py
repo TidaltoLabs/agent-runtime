@@ -325,22 +325,20 @@ def create_fastapi_router(
     ) -> dict[str, Any]:
         """返回服务端已注册模式、能力插件与运行时特性开关清单。"""
         _ = user
-        list_modes_fn = getattr(service.app, "list_modes", None)
-        list_caps_fn = getattr(service.app, "list_capabilities", None)
-        raw_modes = list_modes_fn() if callable(list_modes_fn) else {}
-        raw_caps = list_caps_fn() if callable(list_caps_fn) else {}
+        raw_modes = service.app.list_modes()
+        raw_caps = service.app.list_capabilities()
         modes_out = [
             {
-                "name": str(getattr(m, "name", key)),
-                "description": str(getattr(m, "description", "")),
-                "maxSteps": int(getattr(m, "max_steps", getattr(m, "default_max_steps", 0))),
+                "name": m.name or key,
+                "description": m.description,
+                "maxSteps": m.default_max_steps,
             }
             for key, m in raw_modes.items()
         ]
         caps_out = [
             {
-                "name": str(getattr(cap, "name", key)),
-                "version": str(getattr(cap, "version", "0.0.0")),
+                "name": cap.name or key,
+                "version": cap.version,
             }
             for key, cap in raw_caps.items()
         ]
@@ -485,21 +483,11 @@ def create_fastapi_router(
         """查询当前用户的异步任务台账列表（SQL/Store 层按 owner_id 过滤）。"""
         if conversation_uid:
             await _ensure_conversation_owner(conversation_uid, user)
-        list_fn = service.task_ledger.list_tasks
-        sig = inspect.signature(list_fn)
-        if "owner_id" in sig.parameters:
-            tasks = await list_fn(conversation_uid=conversation_uid, owner_id=str(user.user_id))
-            return [t.model_dump(by_alias=True, mode="json") for t in tasks]
-        convs = await service.conversations.list_conversations(user.user_id, limit=500)
-        owned_cids = {c.conversation_uid for c in convs}
-        tasks = await list_fn(conversation_uid=conversation_uid)
-        visible = [
-            t
-            for t in tasks
-            if (t.owner_id is not None and str(t.owner_id) == str(user.user_id))
-            or (t.conversation_uid is not None and t.conversation_uid in owned_cids)
-        ]
-        return [t.model_dump(by_alias=True, mode="json") for t in visible]
+        tasks = await service.task_ledger.list_tasks(
+            conversation_uid=conversation_uid,
+            owner_id=str(user.user_id),
+        )
+        return [t.model_dump(by_alias=True, mode="json") for t in tasks]
 
     @router.post("/tasks/{task_uid}/cancel")
     async def cancel_task_endpoint(
