@@ -5,8 +5,10 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
+import os
 import re
 import shutil
+import uuid
 from collections.abc import AsyncIterator
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -202,19 +204,27 @@ class InMemoryArtifactStore:
         ttl_seconds: int | None = None,
         move: bool = False,
     ) -> ArtifactRef:
+        safe_scope = _validate_segment(scope, field_name="scope")
+        safe_uid = _validate_segment(artifact_uid, field_name="artifact_uid")
         src = Path(source_path)
-        data = src.read_bytes()
+
+        def _read_sync() -> bytes:
+            if not src.is_file():
+                raise FileNotFoundError(f"源产物文件不存在: {source_path}")
+            return src.read_bytes()
+
+        data = await asyncio.to_thread(_read_sync)
         ref = await self.save(
-            artifact_uid,
+            safe_uid,
             filename,
             mime_type,
             data,
-            scope=scope,
+            scope=safe_scope,
             owner_id=owner_id,
             ttl_seconds=ttl_seconds,
         )
-        if move and src.exists():
-            src.unlink()
+        if move:
+            await asyncio.to_thread(src.unlink, True)
         return ref
 
     async def open_stream(
@@ -376,20 +386,23 @@ class LocalFsArtifactStore:
         ttl_seconds: int | None = None,
         move: bool = False,
     ) -> ArtifactRef:
-        """从磁盘源文件流式拷贝或原子移动归档大体积产物，避免整文件读入内存。"""
-        src = Path(source_path)
-
-        def _stat_src_sync() -> int:
-            if not src.is_file():
-                raise FileNotFoundError(f"源产物文件不存在: {source_path}")
-            return src.stat().st_size
-
-        size_bytes = await asyncio.to_thread(_stat_src_sync)
+        """从磁盘源文件原子拷贝或硬链接零拷贝归档大体积产物，异常时不提前删除源文件且不留孤儿。"""
         safe_scope = _validate_segment(scope, field_name="scope")
         safe_uid = _validate_segment(artifact_uid, field_name="artifact_uid")
         safe_name = _sanitize_filename(filename)
         storage_key = f"{safe_scope}/{safe_uid}/{safe_name}"
         target = self._resolve_safe_path(storage_key)
+
+        src = Path(source_path)
+
+        def _stat_src_sync() -> int:
+            if not src.is_file():
+                raise FileNotFoundError(f"源产物文件不存在: {source_path}")
+            if src.resolve() == target:
+                raise ArtifactSecurityError("源文件路径不能与目标归档路径相同")
+            return src.stat().st_size
+
+        size_bytes = await asyncio.to_thread(_stat_src_sync)
 
         now = _utc_now()
         expires_at = now + timedelta(seconds=ttl_seconds) if ttl_seconds and ttl_seconds > 0 else None
@@ -407,14 +420,58 @@ class LocalFsArtifactStore:
 
         def _transfer_sync() -> None:
             target.parent.mkdir(parents=True, exist_ok=True)
-            if move:
-                shutil.move(str(src), str(target))
-            else:
-                shutil.copyfile(str(src), str(target))
-            meta_path.write_text(meta_json, encoding="utf-8")
+            part_path = target.with_name(f".{target.name}.{uuid.uuid4().hex[:8]}.part")
+            meta_tmp = meta_path.with_name(f".{meta_path.name}.{uuid.uuid4().hex[:8]}.tmp")
+            target_replaced = False
+            try:
+                if move:
+                    try:
+                        os.link(src, part_path)
+                    except OSError:
+                        shutil.copyfile(src, part_path)
+                else:
+                    shutil.copyfile(src, part_path)
+                meta_tmp.write_text(meta_json, encoding="utf-8")
+                os.replace(part_path, target)
+                target_replaced = True
+                os.replace(meta_tmp, meta_path)
+            except BaseException:
+                with contextlib.suppress(OSError):
+                    if part_path.exists():
+                        part_path.unlink()
+                    if meta_tmp.exists():
+                        meta_tmp.unlink()
+                    if target_replaced and target.exists():
+                        target.unlink()
+                raise
+
+        def _rollback_target_sync() -> None:
+            with contextlib.suppress(OSError):
+                if meta_path.exists():
+                    meta_path.unlink()
+            with contextlib.suppress(OSError):
+                if target.exists():
+                    target.unlink()
 
         async with self._lock:
-            await asyncio.to_thread(_transfer_sync)
+            transfer_task = asyncio.create_task(asyncio.to_thread(_transfer_sync))
+            try:
+                await asyncio.shield(transfer_task)
+                if move:
+                    unlink_task = asyncio.create_task(asyncio.to_thread(src.unlink, True))
+                    try:
+                        await asyncio.shield(unlink_task)
+                    except BaseException:
+                        if not unlink_task.done():
+                            with contextlib.suppress(BaseException):
+                                await unlink_task
+                        raise
+            except BaseException:
+                if not transfer_task.done():
+                    with contextlib.suppress(BaseException):
+                        await transfer_task
+                await asyncio.shield(asyncio.to_thread(_rollback_target_sync))
+                raise
         return ref
 
     async def open_stream(

@@ -7,6 +7,7 @@ import contextlib
 import uuid
 from collections.abc import Coroutine
 from dataclasses import replace
+from pathlib import Path
 from typing import Any
 
 from tidaltolabs.agent_core import AgentContext, ArtifactResult, AsyncExecutionHandler
@@ -238,7 +239,9 @@ class AsyncJobManager:
         run_id: str | None,
     ) -> None:
         saved_art_ref: ArtifactRef | None = None
+        artifact_uid: str | None = None
         task_succeeded = False
+        source_cleanup_path: Path | None = None
         try:
             async def progress_cb(stage: str, pct: int, message: str) -> None:
                 clamped = max(0, min(99, int(pct)))
@@ -287,16 +290,30 @@ class AsyncJobManager:
                     result: ArtifactResult = await _mark_running_and_execute()
             else:
                 result = await _mark_running_and_execute()
+            if result.file_path is not None and result.delete_source_after_save:
+                source_cleanup_path = result.file_path
             artifact_uid = f"art_{uuid.uuid4().hex[:12]}"
-            art_ref: ArtifactRef = await self._artifacts.save(
-                artifact_uid=artifact_uid,
-                filename=result.filename,
-                mime_type=result.mime_type,
-                content=result.content,
-                scope=handler.task_kind,
-                owner_id=str(ctx.user_id),
-                ttl_seconds=self._artifact_ttl,
-            )
+            if result.file_path is not None:
+                art_ref: ArtifactRef = await self._artifacts.save_file(
+                    artifact_uid=artifact_uid,
+                    filename=result.filename,
+                    mime_type=result.mime_type,
+                    source_path=result.file_path,
+                    scope=handler.task_kind,
+                    owner_id=str(ctx.user_id),
+                    ttl_seconds=self._artifact_ttl,
+                    move=result.delete_source_after_save,
+                )
+            else:
+                art_ref = await self._artifacts.save(
+                    artifact_uid=artifact_uid,
+                    filename=result.filename,
+                    mime_type=result.mime_type,
+                    content=result.content or b"",
+                    scope=handler.task_kind,
+                    owner_id=str(ctx.user_id),
+                    ttl_seconds=self._artifact_ttl,
+                )
             saved_art_ref = art_ref
             completed = await self._ledger.complete_task(
                 task_uid,
@@ -385,9 +402,17 @@ class AsyncJobManager:
                     ),
                 )
         finally:
-            if saved_art_ref is not None and not task_succeeded:
-                with contextlib.suppress(Exception):
-                    await asyncio.shield(self._artifacts.delete(saved_art_ref.storage_key))
+            if not task_succeeded:
+                cleanup_ref = saved_art_ref
+                if cleanup_ref is None and artifact_uid is not None:
+                    with contextlib.suppress(Exception):
+                        cleanup_ref = await asyncio.shield(self._artifacts.get_ref(artifact_uid))
+                if cleanup_ref is not None:
+                    with contextlib.suppress(Exception):
+                        await asyncio.shield(self._artifacts.delete(cleanup_ref.storage_key))
+            if source_cleanup_path is not None:
+                with contextlib.suppress(OSError):
+                    await asyncio.shield(asyncio.to_thread(source_cleanup_path.unlink, True))
             self._cancelled_uids.discard(task_uid)
 
     async def wait_for(self, task_uid: str) -> AsyncTaskRecord | None:

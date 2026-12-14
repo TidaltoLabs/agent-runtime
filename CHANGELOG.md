@@ -2,7 +2,14 @@
 
 所有重要变更都将记录在本文件中。格式遵循 Keep a Changelog。
 
-## [1.0.0-beta.6] - Unreleased
+## [1.0.0-beta.7] - Unreleased
+
+### 新增与加固
+- **零内存大文件交付与原子双清理（`async_runner.py` / `artifacts.py`）**：
+  - `AsyncJobManager._run_job()` 按 `ArtifactResult.is_file_backed` 分流调用 `ArtifactStore.save_file(..., move=result.delete_source_after_save)`；在 `finally` 块通过 `asyncio.shield` 执行未成功删除孤儿对象 + 兜底清理本地临时文件（覆盖外部对象存储 `save_file` 异常/取消竞态）；
+  - `LocalFsArtifactStore.save_file()` 反置安全校验至 `stat` 之前，改用 `.part` + `.meta.json.tmp` + `os.replace` 原子落盘（绝不在写元数据前删除源文件）；`InMemoryArtifactStore.save_file()` 文件 I/O 移至 `asyncio.to_thread` 避免阻塞事件循环。
+
+## [1.0.0-beta.6] - 2026-12-14
 
 ### Breaking Changes & Cleanup
 - **Decision 2A（移除原始文本流遗留实现）**：删除 `raw_broker.py`（`RedisRawStreamBroker`、`RawRunnerFactory`、`format_raw_sse_frame`、`parse_raw_sse_frame`），全栈统一采用 SSE v1 强类型 `RunStreamBroker` / `RedisStreamBroker`，并将 `subscribe_sse()` 与 `frames_to_sse_with_heartbeat()` 纳入公开契约；
