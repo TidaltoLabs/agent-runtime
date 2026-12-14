@@ -1288,3 +1288,280 @@ async def test_b6_runtime_rc_fixes(tmp_path: Path) -> None:
     await svc.shutdown()
     await app.aclose()
     await dummy_llm.aclose()
+
+
+async def test_b6_r2_runtime_atomic_lua_mode_check_and_cleanup(tmp_path: Any) -> None:
+    """验证 b6-r2：Lua 原子发布不丢 done、未启动单终态、selectedOptionId=null、模式前检、孤儿异常清理与列宽对齐。"""
+    import asyncio
+    from datetime import datetime, timezone
+
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    from tidaltolabs.agent_core import (
+        AgentRuntimeApp,
+        ArtifactResult,
+        CoreError,
+        ModeSpec,
+    )
+    from tidaltolabs.agent_llm import LlmRouter
+    from tidaltolabs.agent_protocol import (
+        ContentDeltaPayload,
+        DonePayload,
+        SseEventFrame,
+        TurnAuditRecord,
+    )
+
+    from tidaltolabs.agent_runtime import (
+        AgentSessionService,
+        AsyncJobManager,
+        InMemoryConversationStore,
+        InMemoryRunBroker,
+        InMemoryScheduleStore,
+        InMemoryTaskLedgerStore,
+        LocalFsArtifactStore,
+        RedisDispatchPayloadStore,
+        RedisStreamBroker,
+        ScheduledJobRecord,
+        sanitize_turn_audit,
+    )
+    from tidaltolabs.agent_runtime.fastapi import HitlResolutionBody, RequestUser, create_fastapi_router
+
+    # 1. HitlResolutionBody 兼容 selectedOptionId=null（不报 422）
+    body_null = HitlResolutionBody.model_validate(
+        {"requestId": "req_null", "selectedOptionId": None, "action": "cancel"}
+    )
+    assert body_null.selected_option_id is None
+
+    # 2. RedisDispatchPayloadStore.pop 兼容 Redis<6.2 GETDEL 报错自动降级 Lua 与坏 JSON 容错
+    class _LegacyRedis:
+        def __init__(self) -> None:
+            self.kv: dict[str, str] = {}
+
+        async def set(self, k: str, v: str, *, ex: int | None = None) -> None:
+            _ = ex
+            self.kv[k] = v
+
+        async def getdel(self, _k: str) -> Any:
+            raise RuntimeError("ERR unknown command 'GETDEL'")
+
+        async def eval(self, _script: str, _n: int, k: str) -> str | None:
+            return self.kv.pop(k, None)
+
+    leg_cli = _LegacyRedis()
+    dp_store = RedisDispatchPayloadStore(redis_client=leg_cli)
+    await dp_store.stash("t_leg", {"sql": "SELECT 1"})
+    assert await dp_store.pop("t_leg") == {"sql": "SELECT 1"}
+    await leg_cli.set("agent:dispatch_payload:t_bad", "{broken-json")
+    assert await dp_store.pop("t_bad") is None
+
+    # 3. RedisStreamBroker 原子 Lua 发布（register_script 路径）并发不丢 done
+    class _AtomicLuaFakeRedis:
+        def __init__(self) -> None:
+            self.strings: dict[str, str] = {}
+            self.hashes: dict[str, dict[str, str]] = {}
+            self.streams: dict[str, list[tuple[str, dict[str, str]]]] = {}
+            self._next_id = 0
+
+        def register_script(self, _script: str) -> Any:
+            return lambda keys=(), args=(): None
+
+        async def set(self, k: str, v: Any, *, nx: bool = False, ex: int | None = None) -> bool:
+            _ = ex
+            if nx and k in self.strings:
+                return False
+            self.strings[k] = str(v)
+            return True
+
+        async def get(self, k: str) -> str | None:
+            return self.strings.get(k)
+
+        async def hset(self, k: str, mapping: dict[str, str] | None = None) -> int:
+            if mapping:
+                self.hashes.setdefault(k, {}).update(mapping)
+            return 1
+
+        async def hget(self, k: str, field: str) -> str | None:
+            return self.hashes.get(k, {}).get(field)
+
+        async def hgetall(self, k: str) -> dict[str, str]:
+            return dict(self.hashes.get(k, {}))
+
+        async def expire(self, _k: str, _ttl: int) -> bool:
+            return True
+
+        async def xrange(self, k: str, *, min: str = "-", max: str = "+") -> list[tuple[str, dict[str, str]]]:
+            _ = max
+            items = self.streams.get(k, [])
+            if min == "-":
+                return list(items)
+            anchor = int(min[1:].split("-")[0]) if min.startswith("(") else int(min.split("-")[0])
+            return [(eid, f) for eid, f in items if int(eid.split("-")[0]) > anchor]
+
+        async def eval(self, script: str, numkeys: int, *args: Any) -> Any:
+            if "HINCRBY" in script:
+                keys = args[:numkeys]
+                argv = args[numkeys:]
+                meta_k, stream_k = str(keys[0]), str(keys[1])
+                ev, prefix, suffix, rid, now_iso = (
+                    str(argv[0]),
+                    str(argv[1]),
+                    str(argv[2]),
+                    str(argv[3]),
+                    str(argv[4]),
+                )
+                h = self.hashes.setdefault(meta_k, {})
+                seq = int(h.get("last_seq", "0")) + 1
+                h["last_seq"] = str(seq)
+                h["run_id"] = rid
+                h["updated_at"] = now_iso
+                self._next_id += 1
+                eid = f"{self._next_id}-0"
+                self.streams.setdefault(stream_k, []).append(
+                    (eid, {"event": ev, "seq": str(seq), "payload": f"{prefix}{seq}{suffix}"})
+                )
+                return seq
+            key, expected = str(args[0]), str(args[1])
+            if self.strings.get(key) == expected:
+                self.strings.pop(key, None)
+                return 1
+            return 0
+
+    atomic_redis = _AtomicLuaFakeRedis()
+    r_broker = RedisStreamBroker(redis_client=atomic_redis)
+    gate = asyncio.Event()
+
+    async def _holding_runner(rid: str) -> Any:
+        await gate.wait()
+        yield SseEventFrame(event="content_delta", seq=1, payload=ContentDeltaPayload(seq=1, delta="ok"))
+        yield SseEventFrame(event="done", seq=2, payload=DonePayload(seq=2, finish_reason="stop"))
+
+    rid_a = await r_broker.start_run(conversation_uid="c_lua", user_id="u1", runner_factory=_holding_runner)
+    await asyncio.sleep(0.01)
+    # 并发向同一 run_id 发布与释放
+    await r_broker.publish(
+        rid_a, SseEventFrame(event="content_delta", seq=1, payload=ContentDeltaPayload(seq=1, delta="pre"))
+    )
+    gate.set()
+    sub_frames = [f async for f in r_broker.subscribe(rid_a)]
+    assert sub_frames[-1].event == "done"
+
+    # InMemoryRunBroker 未启动并发 cancel_run + shutdown 只写入唯一终态 error 帧
+    mem_broker = InMemoryRunBroker()
+
+    async def _never_started_runner(_rid: str) -> Any:
+        await asyncio.sleep(5)
+        yield SseEventFrame(event="done", seq=1, payload=DonePayload(seq=1, finish_reason="stop"))
+
+    rid_m = await mem_broker.start_run(
+        conversation_uid="c_mem_race", user_id="u1", runner_factory=_never_started_runner
+    )
+    await asyncio.gather(mem_broker.cancel_run(rid_m), mem_broker.shutdown(grace_seconds=0.05))
+    frames_m = [f async for f in mem_broker.subscribe(rid_m)]
+    assert sum(1 for f in frames_m if f.event == "error") == 1
+
+    # 4. service.start_turn 前置模式校验不写入脏会话
+    dummy_llm = LlmRouter.from_dict(
+        {
+            "providers": {"p": {"base_url": "http://mock/v1"}},
+            "models": {"m": {"provider": "p", "model_name": "m", "kind": "chat", "api": "openai-completions"}},
+            "slots": {"chat.main": {"kind": "chat", "primary": "m"}},
+        }
+    )
+    app = AgentRuntimeApp(llm=dummy_llm)
+    app.register_mode(ModeSpec(name="default", system_prompt="sys"))
+    convs = InMemoryConversationStore()
+    ledger = InMemoryTaskLedgerStore()
+    art_store = LocalFsArtifactStore(tmp_path / "r2_arts")
+    svc = AgentSessionService(
+        app=app,
+        conversations=convs,
+        broker=InMemoryRunBroker(),
+        task_ledger=ledger,
+        artifacts=art_store,
+    )
+    try:
+        await svc.start_turn(
+            message="bad mode",
+            user_id="u1",
+            mode="nonexistent_mode",
+            conversation_uid="c_bad_mode",
+        )
+        raise AssertionError("expected CoreError")
+    except CoreError as exc:
+        assert exc.error_code == "MODE_NOT_FOUND"
+    assert await convs.get_conversation("c_bad_mode") is None
+
+    # 5. FastAPI /runs 使用不存在模式同步返回 404 + X-Error-Code
+    f_app = FastAPI()
+    f_app.include_router(
+        create_fastapi_router(
+            svc,
+            user_resolver=lambda _req: RequestUser(user_id="u1", username="u1"),
+        )
+    )
+    client = TestClient(f_app)
+    resp = client.post("/runs", json={"message": "hi", "mode": "no_such_mode"})
+    assert resp.status_code == 404
+    assert resp.headers.get("X-Error-Code") == "MODE_NOT_FOUND"
+
+    # 6. AsyncJobManager complete_task 抛错时 finally 清理孤儿产物
+    class _ErrLedger(InMemoryTaskLedgerStore):
+        async def complete_task(self, task_uid: str, **kwargs: Any) -> Any:
+            raise RuntimeError("db failure")
+
+    class _TxtHandler:
+        task_kind = "txt_job"
+
+        async def run(self, task_uid: str, payload: dict[str, Any], ctx: Any, progress: Any) -> ArtifactResult:
+            return ArtifactResult(filename="should_delete.txt", mime_type="text/plain", content=b"leak")
+
+    err_ledger = _ErrLedger()
+    job_mgr = AsyncJobManager(
+        task_ledger=err_ledger,
+        artifacts=art_store,
+        conversations=convs,
+        broker=svc.broker,
+    )
+    ctx_j = app.create_context(user_id="u1", username="u1")
+    t_rec = await job_mgr.submit(handler=_TxtHandler(), task_type="txt_job", title="x", payload={}, ctx=ctx_j)
+    await job_mgr.wait_for(t_rec.task_uid)
+    assert list((tmp_path / "r2_arts").rglob("should_delete.txt")) == []
+    await job_mgr.shutdown(grace_seconds=0.05)
+
+    # 7. ScheduleStore.upsert_job 禁止跨属主覆写 & audit 截断严格不超 PG 列宽
+    sched = InMemoryScheduleStore()
+    job1 = ScheduledJobRecord(
+        job_uid="j_owner",
+        name="job",
+        interval_seconds=60,
+        next_run_at=datetime.now(timezone.utc),
+        mode="default",
+        prompt="hi",
+        owner_id="u1",
+    )
+    await sched.upsert_job(job1)
+    try:
+        await sched.upsert_job(job1.model_copy(update={"owner_id": "u2"}))
+        raise AssertionError("expected PermissionError")
+    except PermissionError:
+        pass
+
+    ta = sanitize_turn_audit(
+        TurnAuditRecord(
+            run_id="r_a",
+            conversation_uid="c_a",
+            user_id="u1",
+            mode="default",
+            status="failed",
+            guard_verdict="X" * 200,
+            fast_lane_route="Y" * 300,
+            error_code="E" * 300,
+        )
+    )
+    assert len(ta.guard_verdict or "") <= 64
+    assert len(ta.fast_lane_route or "") <= 128
+    assert len(ta.error_code or "") <= 128
+
+    await svc.shutdown()
+    await app.aclose()
+    await dummy_llm.aclose()

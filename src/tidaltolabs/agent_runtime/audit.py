@@ -37,10 +37,10 @@ def sanitize_turn_audit(
             "error_code": san.sanitize_text(record.error_code, max_len=128)
             if record.error_code is not None
             else None,
-            "guard_verdict": san.sanitize_text(record.guard_verdict, max_len=128)
+            "guard_verdict": san.sanitize_text(record.guard_verdict, max_len=64)
             if record.guard_verdict is not None
             else None,
-            "fast_lane_route": san.sanitize_text(record.fast_lane_route, max_len=256)
+            "fast_lane_route": san.sanitize_text(record.fast_lane_route, max_len=128)
             if record.fast_lane_route is not None
             else None,
             "tripped_scopes": cleaned_tripped,

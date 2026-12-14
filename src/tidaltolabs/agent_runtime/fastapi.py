@@ -46,7 +46,7 @@ class HitlResolutionBody(BaseModel):
     model_config = ConfigDict(alias_generator=to_camel, populate_by_name=True)
 
     request_id: str
-    selected_option_id: str = ""
+    selected_option_id: str | None = None
     selected_option_ids: list[str] = Field(default_factory=list)
     approved: bool | None = None
     action: Literal["confirm", "revise", "cancel"] | None = None
@@ -148,7 +148,7 @@ def create_fastapi_router(
         approved = (action != "cancel") if body.approved is None else body.approved
         return HitlResolution(
             request_id=body.request_id,
-            selected_option_id=body.selected_option_id,
+            selected_option_id=body.selected_option_id or "",
             selected_option_ids=list(body.selected_option_ids),
             approved=approved,
             action=action,

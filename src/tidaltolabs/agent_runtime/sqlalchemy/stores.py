@@ -8,9 +8,9 @@ import hashlib
 import random
 import uuid
 import weakref
-from collections.abc import Callable, Mapping
+from collections.abc import Awaitable, Callable, Mapping
 from datetime import datetime, timedelta, timezone
-from typing import Any, cast
+from typing import Any, TypeVar, cast
 
 from sqlalchemy import ColumnElement, RowMapping, and_, delete, func, or_, select, text, update
 from sqlalchemy.exc import IntegrityError, OperationalError
@@ -20,7 +20,6 @@ from tidaltolabs.agent_protocol import (
     ArtifactRef,
     AsyncTaskRecord,
     CanonicalMessage,
-    GuardSource,
     TaskStatus,
     ToolAuditRecord,
     ToolAuditStatus,
@@ -28,6 +27,7 @@ from tidaltolabs.agent_protocol import (
     TurnAuditStatus,
     TurnPhase,
     is_turn_phase,
+    normalize_guard_source,
 )
 
 from tidaltolabs.agent_runtime.audit import sanitize_tool_audit, sanitize_turn_audit
@@ -63,12 +63,31 @@ def _as_utc_req(value: Any) -> datetime:
 _SQLITE_WRITE_LOCKS: weakref.WeakKeyDictionary[AsyncEngine, asyncio.Lock] = weakref.WeakKeyDictionary()
 
 
+_WriteResT = TypeVar("_WriteResT")
+
+
 def _get_sqlite_write_lock(engine: AsyncEngine) -> asyncio.Lock:
     lock = _SQLITE_WRITE_LOCKS.get(engine)
     if lock is None:
         lock = asyncio.Lock()
         _SQLITE_WRITE_LOCKS[engine] = lock
     return lock
+
+
+async def _run_write_tx(engine: AsyncEngine, fn: Callable[[AsyncConnection], Awaitable[_WriteResT]]) -> _WriteResT:
+    """在 SQLite 上串行化库级写事务并重试锁冲突，非 SQLite 直接开启独立事务。"""
+    if engine.dialect.name == "sqlite":
+        async with _get_sqlite_write_lock(engine):
+            for attempt in range(4):
+                try:
+                    async with engine.begin() as conn:
+                        return await fn(conn)
+                except OperationalError:
+                    if attempt >= 3:
+                        raise
+                    await asyncio.sleep(0.005 * (2**attempt) + random.uniform(0.0, 0.01))
+    async with engine.begin() as conn:
+        return await fn(conn)
 
 
 class SqlAlchemyConversationStore:
@@ -564,7 +583,7 @@ class SqlAlchemyTaskLedgerStore:
         dumped_art = record.artifact.model_dump(by_alias=True, mode="json") if record.artifact else None
         created = _as_utc(record.created_at) or now
         updated = _as_utc(record.updated_at) or now
-        async with self._engine.begin() as conn:
+        async def _op(conn: AsyncConnection) -> AsyncTaskRecord:
             await conn.execute(
                 tbl.insert().values(
                     task_uid=record.task_uid,
@@ -584,7 +603,9 @@ class SqlAlchemyTaskLedgerStore:
                 )
             )
             fresh = (await conn.execute(select(tbl).where(tbl.c.task_uid == record.task_uid))).mappings().one()
-        return self._row_to_task(fresh)
+            return self._row_to_task(fresh)
+
+        return await _run_write_tx(self._engine, _op)
 
     async def get_task(self, task_uid: str) -> AsyncTaskRecord | None:
         tbl = self._tables.async_task
@@ -623,7 +644,7 @@ class SqlAlchemyTaskLedgerStore:
         summary_payload: dict[str, Any] | None = None,
     ) -> AsyncTaskRecord:
         tbl = self._tables.async_task
-        async with self._engine.begin() as conn:
+        async def _op(conn: AsyncConnection) -> AsyncTaskRecord:
             existing = (await conn.execute(select(tbl).where(tbl.c.task_uid == task_uid))).mappings().first()
             if existing is None:
                 raise KeyError(f"任务不存在: {task_uid}")
@@ -650,7 +671,9 @@ class SqlAlchemyTaskLedgerStore:
                 )
             )
             fresh = (await conn.execute(select(tbl).where(tbl.c.task_uid == task_uid))).mappings().one()
-        return self._row_to_task(fresh)
+            return self._row_to_task(fresh)
+
+        return await _run_write_tx(self._engine, _op)
 
     async def complete_task(
         self,
@@ -660,7 +683,8 @@ class SqlAlchemyTaskLedgerStore:
         summary_payload: dict[str, Any] | None = None,
     ) -> AsyncTaskRecord:
         tbl = self._tables.async_task
-        async with self._engine.begin() as conn:
+
+        async def _op(conn: AsyncConnection) -> AsyncTaskRecord:
             existing = (await conn.execute(select(tbl).where(tbl.c.task_uid == task_uid))).mappings().first()
             if existing is None:
                 raise KeyError(f"任务不存在: {task_uid}")
@@ -683,7 +707,9 @@ class SqlAlchemyTaskLedgerStore:
                 )
             )
             fresh = (await conn.execute(select(tbl).where(tbl.c.task_uid == task_uid))).mappings().one()
-        return self._row_to_task(fresh)
+            return self._row_to_task(fresh)
+
+        return await _run_write_tx(self._engine, _op)
 
     async def fail_task(
         self,
@@ -693,7 +719,8 @@ class SqlAlchemyTaskLedgerStore:
         status: TaskStatus = "failed",
     ) -> AsyncTaskRecord:
         tbl = self._tables.async_task
-        async with self._engine.begin() as conn:
+
+        async def _op(conn: AsyncConnection) -> AsyncTaskRecord:
             existing = (await conn.execute(select(tbl).where(tbl.c.task_uid == task_uid))).mappings().first()
             if existing is None:
                 raise KeyError(f"任务不存在: {task_uid}")
@@ -709,7 +736,9 @@ class SqlAlchemyTaskLedgerStore:
                 )
             )
             fresh = (await conn.execute(select(tbl).where(tbl.c.task_uid == task_uid))).mappings().one()
-        return self._row_to_task(fresh)
+            return self._row_to_task(fresh)
+
+        return await _run_write_tx(self._engine, _op)
 
     async def mark_interrupted_running_tasks(self, *, worker_id: str | None = None) -> int:
         tbl = self._tables.async_task
@@ -717,7 +746,8 @@ class SqlAlchemyTaskLedgerStore:
         cond: ColumnElement[bool] = tbl.c.status.in_(["queued", "running"])
         if worker_id is not None:
             cond = and_(cond, tbl.c.worker_id == worker_id)
-        async with self._engine.begin() as conn:
+
+        async def _op(conn: AsyncConnection) -> int:
             res = await conn.execute(
                 update(tbl)
                 .where(cond)
@@ -728,6 +758,8 @@ class SqlAlchemyTaskLedgerStore:
                 )
             )
             return int(res.rowcount or 0)
+
+        return await _run_write_tx(self._engine, _op)
 
 
 class SqlAlchemyScheduleStore:
@@ -774,23 +806,29 @@ class SqlAlchemyScheduleStore:
             "last_status": job.last_status,
             "last_error": job.last_error,
         }
+        async def _op(conn: AsyncConnection) -> ScheduledJobRecord:
+            existing = (
+                await conn.execute(select(tbl.c.job_uid, tbl.c.owner_id).where(tbl.c.job_uid == job.job_uid))
+            ).first()
+            if existing is not None:
+                if str(existing[1]) != str(job.owner_id):
+                    raise PermissionError(f"无权覆写其他用户的定时任务: {job.job_uid}")
+                await conn.execute(update(tbl).where(tbl.c.job_uid == job.job_uid).values(**values))
+            else:
+                await conn.execute(
+                    tbl.insert().values(
+                        job_uid=job.job_uid,
+                        lease_owner=None,
+                        lease_expires_at=None,
+                        **values,
+                    )
+                )
+            fresh = (await conn.execute(select(tbl).where(tbl.c.job_uid == job.job_uid))).mappings().one()
+            return self._row_to_job(fresh)
+
         for attempt in range(2):
             try:
-                async with self._engine.begin() as conn:
-                    existing = (await conn.execute(select(tbl.c.job_uid).where(tbl.c.job_uid == job.job_uid))).first()
-                    if existing is not None:
-                        await conn.execute(update(tbl).where(tbl.c.job_uid == job.job_uid).values(**values))
-                    else:
-                        await conn.execute(
-                            tbl.insert().values(
-                                job_uid=job.job_uid,
-                                lease_owner=None,
-                                lease_expires_at=None,
-                                **values,
-                            )
-                        )
-                    fresh = (await conn.execute(select(tbl).where(tbl.c.job_uid == job.job_uid))).mappings().one()
-                return self._row_to_job(fresh)
+                return await _run_write_tx(self._engine, _op)
             except IntegrityError:
                 if attempt == 1:
                     raise
@@ -829,7 +867,8 @@ class SqlAlchemyScheduleStore:
     ) -> ScheduledJobRecord | None:
         """切换定时任务启用状态；传入 owner_id 时强制校验任务属主。"""
         tbl = self._tables.scheduled_job
-        async with self._engine.begin() as conn:
+
+        async def _op(conn: AsyncConnection) -> ScheduledJobRecord | None:
             existing = (await conn.execute(select(tbl).where(tbl.c.job_uid == job_uid))).mappings().first()
             if existing is None:
                 return None
@@ -837,7 +876,9 @@ class SqlAlchemyScheduleStore:
                 raise PermissionError(f"无权操作其他用户的定时任务: {job_uid}")
             await conn.execute(update(tbl).where(tbl.c.job_uid == job_uid).values(enabled=bool(enabled)))
             fresh = (await conn.execute(select(tbl).where(tbl.c.job_uid == job_uid))).mappings().one()
-        return self._row_to_job(fresh)
+            return self._row_to_job(fresh)
+
+        return await _run_write_tx(self._engine, _op)
 
     async def list_due_jobs(self, now: datetime | None = None) -> list[ScheduledJobRecord]:
         cutoff = _as_utc_req(now) if now is not None else _utc_now()
@@ -863,7 +904,8 @@ class SqlAlchemyScheduleStore:
         cur = _as_utc_req(now) if now is not None else _utc_now()
         expires_at = cur + timedelta(seconds=ttl_seconds)
         tbl = self._tables.scheduled_job
-        async with self._engine.begin() as conn:
+
+        async def _op(conn: AsyncConnection) -> bool:
             res = await conn.execute(
                 update(tbl)
                 .where(
@@ -880,14 +922,19 @@ class SqlAlchemyScheduleStore:
             )
             return int(res.rowcount or 0) > 0
 
+        return await _run_write_tx(self._engine, _op)
+
     async def release_due_lock(self, job_uid: str, worker_id: str) -> None:
         tbl = self._tables.scheduled_job
-        async with self._engine.begin() as conn:
+
+        async def _op(conn: AsyncConnection) -> None:
             await conn.execute(
                 update(tbl)
                 .where(and_(tbl.c.job_uid == job_uid, tbl.c.lease_owner == worker_id))
                 .values(lease_owner=None, lease_expires_at=None)
             )
+
+        await _run_write_tx(self._engine, _op)
 
     async def renew_due_lock(
         self,
@@ -901,13 +948,16 @@ class SqlAlchemyScheduleStore:
         cur = _as_utc_req(now) if now is not None else _utc_now()
         expires_at = cur + timedelta(seconds=max(1, ttl_seconds))
         tbl = self._tables.scheduled_job
-        async with self._engine.begin() as conn:
+
+        async def _op(conn: AsyncConnection) -> bool:
             res = await conn.execute(
                 update(tbl)
                 .where(and_(tbl.c.job_uid == job_uid, tbl.c.lease_owner == worker_id))
                 .values(lease_expires_at=expires_at)
             )
             return int(res.rowcount or 0) > 0
+
+        return await _run_write_tx(self._engine, _op)
 
     async def record_execution(
         self,
@@ -920,7 +970,8 @@ class SqlAlchemyScheduleStore:
     ) -> None:
         cur = _as_utc_req(now) if now is not None else _utc_now()
         tbl = self._tables.scheduled_job
-        async with self._engine.begin() as conn:
+
+        async def _op(conn: AsyncConnection) -> None:
             await conn.execute(
                 update(tbl)
                 .where(tbl.c.job_uid == job_uid)
@@ -931,6 +982,8 @@ class SqlAlchemyScheduleStore:
                     next_run_at=_as_utc_req(next_run_at),
                 )
             )
+
+        await _run_write_tx(self._engine, _op)
 
 
 class SqlAlchemyAuditStore:
@@ -981,7 +1034,7 @@ class SqlAlchemyAuditStore:
             provider_id=str(row["provider_id"]) if row["provider_id"] is not None else None,
             system1_ready=bool(row["system1_ready"]),
             guard_verdict=str(row["guard_verdict"]) if row["guard_verdict"] is not None else None,
-            guard_source=cast(GuardSource, str(row["guard_source"])) if row["guard_source"] is not None else None,
+            guard_source=normalize_guard_source(row["guard_source"]) if row["guard_source"] is not None else None,
             guard_latency_ms=int(row["guard_latency_ms"] or 0),
             fast_lane_route=str(row["fast_lane_route"]) if row["fast_lane_route"] is not None else None,
             compacted_layers=list(row["compacted_layers"] or []),
@@ -1058,21 +1111,27 @@ class SqlAlchemyAuditStore:
             "telemetry": dict(cleaned.telemetry),
             "created_at": _as_utc_req(cleaned.created_at),
         }
+        async def _op_insert(conn: AsyncConnection) -> TurnAuditRecord:
+            existing = (await conn.execute(select(tbl.c.run_id).where(tbl.c.run_id == cleaned.run_id))).first()
+            if existing is not None:
+                await conn.execute(update(tbl).where(tbl.c.run_id == cleaned.run_id).values(**values))
+            else:
+                await conn.execute(tbl.insert().values(run_id=cleaned.run_id, **values))
+            fresh = (await conn.execute(select(tbl).where(tbl.c.run_id == cleaned.run_id))).mappings().one()
+            return self._row_to_turn_audit(fresh)
+
+        async def _op_update(conn: AsyncConnection, orig_exc: IntegrityError) -> TurnAuditRecord:
+            res = await conn.execute(update(tbl).where(tbl.c.run_id == cleaned.run_id).values(**values))
+            if int(res.rowcount or 0) == 0:
+                raise orig_exc
+            fresh = (await conn.execute(select(tbl).where(tbl.c.run_id == cleaned.run_id))).mappings().one()
+            return self._row_to_turn_audit(fresh)
+
         try:
-            async with self._engine.begin() as conn:
-                existing = (await conn.execute(select(tbl.c.run_id).where(tbl.c.run_id == cleaned.run_id))).first()
-                if existing is not None:
-                    await conn.execute(update(tbl).where(tbl.c.run_id == cleaned.run_id).values(**values))
-                else:
-                    await conn.execute(tbl.insert().values(run_id=cleaned.run_id, **values))
-                fresh = (await conn.execute(select(tbl).where(tbl.c.run_id == cleaned.run_id))).mappings().one()
+            return await _run_write_tx(self._engine, _op_insert)
         except IntegrityError as exc:
-            async with self._engine.begin() as conn:
-                res = await conn.execute(update(tbl).where(tbl.c.run_id == cleaned.run_id).values(**values))
-                if int(res.rowcount or 0) == 0:
-                    raise exc
-                fresh = (await conn.execute(select(tbl).where(tbl.c.run_id == cleaned.run_id))).mappings().one()
-        return self._row_to_turn_audit(fresh)
+            err = exc
+            return await _run_write_tx(self._engine, lambda conn: _op_update(conn, err))
 
     async def record_tool_audit(self, record: ToolAuditRecord) -> ToolAuditRecord:
         """在独立事务中脱敏写入单次工具调用或越权拦截审计记录。"""
@@ -1104,23 +1163,30 @@ class SqlAlchemyAuditStore:
             "metadata": dict(cleaned.metadata),
             "created_at": _as_utc_req(cleaned.created_at),
         }
+
+        async def _op_insert(conn: AsyncConnection) -> ToolAuditRecord:
+            existing = (
+                await conn.execute(select(tbl.c.audit_uid).where(tbl.c.audit_uid == cleaned.audit_uid))
+            ).first()
+            if existing is not None:
+                await conn.execute(update(tbl).where(tbl.c.audit_uid == cleaned.audit_uid).values(**values))
+            else:
+                await conn.execute(tbl.insert().values(audit_uid=cleaned.audit_uid, **values))
+            fresh = (await conn.execute(select(tbl).where(tbl.c.audit_uid == cleaned.audit_uid))).mappings().one()
+            return self._row_to_tool_audit(fresh)
+
+        async def _op_update(conn: AsyncConnection, orig_exc: IntegrityError) -> ToolAuditRecord:
+            res = await conn.execute(update(tbl).where(tbl.c.audit_uid == cleaned.audit_uid).values(**values))
+            if int(res.rowcount or 0) == 0:
+                raise orig_exc
+            fresh = (await conn.execute(select(tbl).where(tbl.c.audit_uid == cleaned.audit_uid))).mappings().one()
+            return self._row_to_tool_audit(fresh)
+
         try:
-            async with self._engine.begin() as conn:
-                existing = (
-                    await conn.execute(select(tbl.c.audit_uid).where(tbl.c.audit_uid == cleaned.audit_uid))
-                ).first()
-                if existing is not None:
-                    await conn.execute(update(tbl).where(tbl.c.audit_uid == cleaned.audit_uid).values(**values))
-                else:
-                    await conn.execute(tbl.insert().values(audit_uid=cleaned.audit_uid, **values))
-                fresh = (await conn.execute(select(tbl).where(tbl.c.audit_uid == cleaned.audit_uid))).mappings().one()
+            return await _run_write_tx(self._engine, _op_insert)
         except IntegrityError as exc:
-            async with self._engine.begin() as conn:
-                res = await conn.execute(update(tbl).where(tbl.c.audit_uid == cleaned.audit_uid).values(**values))
-                if int(res.rowcount or 0) == 0:
-                    raise exc
-                fresh = (await conn.execute(select(tbl).where(tbl.c.audit_uid == cleaned.audit_uid))).mappings().one()
-        return self._row_to_tool_audit(fresh)
+            err = exc
+            return await _run_write_tx(self._engine, lambda conn: _op_update(conn, err))
 
     async def list_turn_audits(
         self,

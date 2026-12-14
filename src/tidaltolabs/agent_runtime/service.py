@@ -283,7 +283,10 @@ class AgentSessionService:
         before_step: BeforeStepCallback | None = None,
         on_step_persisted: OnStepPersistedCallback | None = None,
     ) -> tuple[str, str]:
-        """先抢占 Broker 会话锁再落库 user 消息并启动异步流式运行，返回 (conversation_uid, run_id)。"""
+        """先校验模式权限并抢占 Broker 会话锁，再持锁加载最新历史、落库 user 消息并唤醒异步运行。"""
+        mode_spec = self.app.get_mode(mode)
+        mode_spec.access_policy.check_mode_access(mode_spec.name, principal)
+
         conv = await self.ensure_conversation(
             conversation_uid=conversation_uid,
             user_id=user_id,
@@ -291,8 +294,6 @@ class AgentSessionService:
             title=message[:30] if message else "新对话",
             principal=principal,
         )
-        prior_msgs = await self._load_recent_messages(conv.conversation_uid, limit=self._history_limit)
-        history = _canonical_to_history_dicts(prior_msgs)
 
         user_msg = CanonicalMessage(
             id=f"msg_{uuid.uuid4().hex[:10]}",
@@ -300,23 +301,17 @@ class AgentSessionService:
             blocks=[TextBlock(text=message)],
             metadata=dict(metadata or {}),
         )
-        turn = TurnInput(
-            message=message,
-            mode=mode,
-            history=history,
-            context_summary=conv.rolling_summary,
-            hitl_resolution=hitl_resolution,
-            metadata=dict(metadata or {}),
-        )
+        turn_box: list[TurnInput] = []
 
-        # 使用门控事件确保：只有抢到 Broker 锁并落库 user 消息后，后台协程才开始推演与写后续消息
+        # 使用门控事件确保：抢到 Broker 锁并完成持锁读历史 + 落库 user 消息后，后台协程才开始推演
         user_msg_ready = asyncio.Event()
         user_msg_aborted = False
 
         async def _runner(assigned_run_id: str) -> AsyncIterator[SseEventFrame]:
             await user_msg_ready.wait()
-            if user_msg_aborted:
+            if user_msg_aborted or not turn_box:
                 raise asyncio.CancelledError
+            turn = turn_box[0]
 
             assistant_chunks: list[str] = []
             saved_assistant = False
@@ -457,7 +452,7 @@ class AgentSessionService:
                                 },
                             }
                         )
-                final_text = (snap.clean_content or "".join(assistant_chunks)).strip()
+                final_text = (snap.clean_content if snap.content else "".join(assistant_chunks)).strip()
                 has_deliverable = bool(
                     final_text
                     or snap.steps
@@ -644,6 +639,19 @@ class AgentSessionService:
             run_id=run_id,
         )
         try:
+            # 已持有 Broker 会话互斥锁，安全读取最新滚动摘要与历史消息后再落库当前 user 消息
+            fresh_conv = await self.conversations.get_conversation(conv.conversation_uid)
+            prior_msgs = await self._load_recent_messages(conv.conversation_uid, limit=self._history_limit)
+            turn_box.append(
+                TurnInput(
+                    message=message,
+                    mode=mode,
+                    history=_canonical_to_history_dicts(prior_msgs),
+                    context_summary=(fresh_conv.rolling_summary if fresh_conv is not None else conv.rolling_summary),
+                    hitl_resolution=hitl_resolution,
+                    metadata=dict(metadata or {}),
+                )
+            )
             await self.conversations.append_messages(conv.conversation_uid, [user_msg])
         except BaseException:
             # 先唤醒已启动的后台运行器使其立即感知中止，再用 shield 通知 broker 释放活跃锁

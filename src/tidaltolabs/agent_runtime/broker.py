@@ -8,6 +8,7 @@ import inspect
 import json
 import time
 import uuid
+import weakref
 from collections import OrderedDict
 from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass
@@ -37,6 +38,27 @@ _LUA_CLEAR_ACTIVE_RUN = (
     "return redis.call('DEL', KEYS[1]) else return 0 end"
 )
 _LUA_GETDEL = "local v = redis.call('GET', KEYS[1]); if v then redis.call('DEL', KEYS[1]) end; return v"
+# 原子递增 last_seq、拼接首键 seq 并 XADD 落流与刷新 TTL，消除并发发布乱序丢帧
+_LUA_PUBLISH_EVENT = (
+    "local seq = tonumber(redis.call('HINCRBY', KEYS[1], 'last_seq', 1))\n"
+    "local payload = ARGV[2] .. tostring(seq) .. ARGV[3]\n"
+    "local maxlen = tonumber(ARGV[8])\n"
+    "if maxlen and maxlen > 0 then\n"
+    "  redis.call('XADD', KEYS[2], 'MAXLEN', '~', tostring(maxlen), '*', "
+    "'event', ARGV[1], 'seq', tostring(seq), 'payload', payload)\n"
+    "else\n"
+    "  redis.call('XADD', KEYS[2], '*', 'event', ARGV[1], 'seq', tostring(seq), 'payload', payload)\n"
+    "end\n"
+    "local ttl = tonumber(ARGV[6])\n"
+    "redis.call('EXPIRE', KEYS[2], ttl)\n"
+    "redis.call('HSET', KEYS[1], 'run_id', ARGV[4], 'updated_at', ARGV[5])\n"
+    "redis.call('EXPIRE', KEYS[1], ttl)\n"
+    "local active_ttl = tonumber(ARGV[7])\n"
+    "if KEYS[3] and KEYS[3] ~= '' and active_ttl and active_ttl > 0 then\n"
+    "  redis.call('EXPIRE', KEYS[3], active_ttl)\n"
+    "end\n"
+    "return seq"
+)
 
 
 def _utc_now() -> datetime:
@@ -60,11 +82,12 @@ async def _closing_async_iter(it: AsyncIterator[_IterItemT]) -> AsyncIterator[As
 
 @dataclass(slots=True)
 class _LocalRedisRunState:
-    """本机托管的 Redis 运行任务元状态（防止未启动即取消/停机漏写终态）。"""
+    """本机托管的 Redis 运行任务元状态（防止未启动即取消/停机漏写终态或双写重复终态）。"""
 
     meta: RunMeta
     task: asyncio.Task[None] | None = None
     started: bool = False
+    terminal_handled: bool = False
 
 
 async def frames_to_sse_with_heartbeat(
@@ -399,6 +422,40 @@ class InMemoryRunBroker:
         ):
             yield chunk
 
+    async def _append_terminal_if_running(
+        self,
+        state: _MemRunState,
+        *,
+        error_code: str,
+        message: str,
+        retryable: bool,
+        status: RunStatus,
+        error_message: str | None = None,
+    ) -> bool:
+        """持 condition 锁原子检查 running 状态并写入唯一终态错误帧，防并发 cancel/shutdown 双写。"""
+        async with state.cond:
+            if state.meta.status != "running":
+                return False
+            seq = state.meta.last_seq + 1
+            frame = SseEventFrame(
+                event="error",
+                seq=seq,
+                payload=ErrorPayload(
+                    seq=seq,
+                    error_code=error_code,
+                    message=message,
+                    retryable=retryable,
+                ),
+            )
+            state.frames.append(frame)
+            state.meta.last_seq = seq
+            state.meta.status = status
+            state.meta.error_message = error_message
+            state.meta.updated_at = _utc_now()
+            state.cond.notify_all()
+        await self._release_active_lock(state)
+        return True
+
     async def cancel_run(self, run_id: str) -> bool:
         state = self._runs.get(run_id)
         if state is None or state.meta.status != "running":
@@ -407,25 +464,14 @@ class InMemoryRunBroker:
         if state.task and not state.task.done():
             state.task.cancel()
         if not state.started:
-            # 后台任务尚未进入 _drive_run try 块时即被取消，直接补充终态避免订阅方无限等待
-            seq = state.meta.last_seq + 1
-            await self._append_frame_direct(
+            # 后台任务尚未进入 _drive_run try 块时即被取消，持锁原子补充唯一终态避免并发双写
+            await self._append_terminal_if_running(
                 state,
-                SseEventFrame(
-                    event="error",
-                    seq=seq,
-                    payload=ErrorPayload(
-                        seq=seq,
-                        error_code="RUN_CANCELLED",
-                        message="运行已取消",
-                        retryable=False,
-                    ),
-                ),
+                error_code="RUN_CANCELLED",
+                message="运行已取消",
+                retryable=False,
+                status="cancelled",
             )
-            await self._finish_run(state, status="cancelled")
-            async with self._lock:
-                if self._active_by_conv.get(state.meta.conversation_uid) == run_id:
-                    self._active_by_conv.pop(state.meta.conversation_uid, None)
         return True
 
     async def is_cancelled(self, run_id: str) -> bool:
@@ -459,21 +505,14 @@ class InMemoryRunBroker:
 
             for st in running:
                 if st.meta.status == "running":
-                    seq = st.meta.last_seq + 1
-                    await self._append_frame_direct(
+                    await self._append_terminal_if_running(
                         st,
-                        SseEventFrame(
-                            event="error",
-                            seq=seq,
-                            payload=ErrorPayload(
-                                seq=seq,
-                                error_code="RUN_INTERRUPTED",
-                                message="服务停机导致运行中断",
-                                retryable=True,
-                            ),
-                        ),
+                        error_code="RUN_INTERRUPTED",
+                        message="服务停机导致运行中断",
+                        retryable=True,
+                        status="interrupted",
+                        error_message="服务停机导致运行中断",
                     )
-                    await self._finish_run(st, status="interrupted", error_message="服务停机导致运行中断")
         finally:
             self._shutting_down = False
 
@@ -520,6 +559,7 @@ class RedisStreamBroker:
         self._local_runs: dict[str, _LocalRedisRunState] = {}
         self._conv_by_run: dict[str, str] = {}
         self._local_wake: dict[str, set[asyncio.Event]] = {}
+        self._publish_locks: weakref.WeakValueDictionary[str, asyncio.Lock] = weakref.WeakValueDictionary()
         self._cancel_cache: OrderedDict[str, tuple[float, bool]] = OrderedDict()
         self._cancel_cache_maxlen = 2048
 
@@ -695,6 +735,8 @@ class RedisStreamBroker:
         local_state: _LocalRedisRunState | None = None,
     ) -> None:
         if local_state is not None:
+            if local_state.terminal_handled:
+                return
             local_state.started = True
         rid = meta.run_id
         saw_terminal = False
@@ -825,44 +867,80 @@ class RedisStreamBroker:
                         return conv_uid
         return ""
 
+    def _get_publish_lock(self, run_id: str) -> asyncio.Lock:
+        lock = self._publish_locks.get(run_id)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._publish_locks[run_id] = lock
+        return lock
+
     async def publish(self, run_id: str, frame: SseEventFrame) -> int:
         if self._using_fallback or self._client is None:
             return await self._fallback.publish(run_id, frame)
 
-        meta_key = self._k_meta(run_id)
-        seq = int(await self._client.hincrby(meta_key, "last_seq", 1))
-        dumped = frame.payload.model_copy(update={"seq": seq}).model_dump(by_alias=True, exclude_none=True)
-        stream_key = self._k_events(run_id)
-        xadd_fields = {
-            "event": frame.event,
-            "seq": str(seq),
-            "payload": json.dumps(dumped, ensure_ascii=False, default=str),
-        }
-        xadd_kwargs = self._xadd_kwargs()
-        now_iso = _utc_now().isoformat()
-        conv_uid = (
-            await self._resolve_conv_for_publish(run_id, meta_key)
-            if frame.event not in _TERMINAL_EVENTS
-            else ""
-        )
+        async with self._get_publish_lock(run_id):
+            meta_key = self._k_meta(run_id)
+            stream_key = self._k_events(run_id)
+            now_iso = _utc_now().isoformat()
+            conv_uid = (
+                await self._resolve_conv_for_publish(run_id, meta_key)
+                if frame.event not in _TERMINAL_EVENTS
+                else ""
+            )
 
-        pipe_fn = getattr(self._client, "pipeline", None)
-        if callable(pipe_fn):
-            pipe = pipe_fn(transaction=False)
-            pipe.xadd(stream_key, xadd_fields, **xadd_kwargs)
-            pipe.expire(stream_key, self._stream_ttl)
-            pipe.hset(meta_key, mapping={"run_id": run_id, "updated_at": now_iso})
-            pipe.expire(meta_key, self._stream_ttl)
-            if conv_uid:
-                pipe.expire(self._k_active(conv_uid), self._active_ttl)
-            await pipe.execute()
-        else:
-            await self._client.xadd(stream_key, xadd_fields, **xadd_kwargs)
-            await self._client.expire(stream_key, self._stream_ttl)
-            await self._client.hset(meta_key, mapping={"run_id": run_id, "updated_at": now_iso})
-            await self._client.expire(meta_key, self._stream_ttl)
-            if conv_uid:
-                await self._client.expire(self._k_active(conv_uid), self._active_ttl)
+            # 真实 redis-py（具备 register_script）走单条 Lua 原子 HINCRBY+XADD+EXPIRE；
+            # 测试 FakeRedis 在上层 _get_publish_lock(run_id) 互斥串行化下执行
+            if callable(getattr(self._client, "register_script", None)):
+                raw_dumped = frame.payload.model_dump(by_alias=True, exclude_none=True)
+                rest = {k: v for k, v in raw_dumped.items() if k != "seq"}
+                rest_json = json.dumps(rest, ensure_ascii=False, default=str)
+                payload_suffix = "}" if rest_json == "{}" else ("," + rest_json[1:])
+                xadd_kwargs = self._xadd_kwargs()
+                maxlen_val = int(xadd_kwargs.get("maxlen") or 0)
+                keys = [meta_key, stream_key]
+                if conv_uid:
+                    keys.append(self._k_active(conv_uid))
+                seq = int(
+                    await self._client.eval(
+                        _LUA_PUBLISH_EVENT,
+                        len(keys),
+                        *keys,
+                        frame.event,
+                        '{"seq":',
+                        payload_suffix,
+                        run_id,
+                        now_iso,
+                        str(self._stream_ttl),
+                        str(self._active_ttl if conv_uid else 0),
+                        str(maxlen_val),
+                    )
+                )
+            else:
+                seq = int(await self._client.hincrby(meta_key, "last_seq", 1))
+                dumped = frame.payload.model_copy(update={"seq": seq}).model_dump(by_alias=True, exclude_none=True)
+                xadd_fields = {
+                    "event": frame.event,
+                    "seq": str(seq),
+                    "payload": json.dumps(dumped, ensure_ascii=False, default=str),
+                }
+                xadd_kwargs = self._xadd_kwargs()
+                pipe_fn = getattr(self._client, "pipeline", None)
+                if callable(pipe_fn):
+                    pipe = pipe_fn(transaction=False)
+                    pipe.xadd(stream_key, xadd_fields, **xadd_kwargs)
+                    pipe.expire(stream_key, self._stream_ttl)
+                    pipe.hset(meta_key, mapping={"run_id": run_id, "updated_at": now_iso})
+                    pipe.expire(meta_key, self._stream_ttl)
+                    if conv_uid:
+                        pipe.expire(self._k_active(conv_uid), self._active_ttl)
+                    await pipe.execute()
+                else:
+                    await self._client.xadd(stream_key, xadd_fields, **xadd_kwargs)
+                    await self._client.expire(stream_key, self._stream_ttl)
+                    await self._client.hset(meta_key, mapping={"run_id": run_id, "updated_at": now_iso})
+                    await self._client.expire(meta_key, self._stream_ttl)
+                    if conv_uid:
+                        await self._client.expire(self._k_active(conv_uid), self._active_ttl)
 
         self._wake_subscribers(run_id)
         return seq
@@ -1002,6 +1080,9 @@ class RedisStreamBroker:
             await asyncio.gather(local_task, return_exceptions=True)
 
         if local_state is not None and not local_state.started:
+            if local_state.terminal_handled or local_state.meta.status != "running":
+                return False
+            local_state.terminal_handled = True
             # 协程在进入 _drive_redis_run try 块前即被取消，补发终态帧并释放锁
             await self._release_active_lock(meta.conversation_uid, run_id)
             seq = meta.last_seq + 1
@@ -1114,7 +1195,8 @@ class RedisStreamBroker:
                     await asyncio.gather(*pending, return_exceptions=True)
 
             for rid, lst in snapshot:
-                if not lst.started and lst.meta.status == "running":
+                if not lst.started and lst.meta.status == "running" and not lst.terminal_handled:
+                    lst.terminal_handled = True
                     await self._release_active_lock(lst.meta.conversation_uid, rid)
                     seq = lst.meta.last_seq + 1
                     with contextlib.suppress(Exception):
@@ -1185,10 +1267,26 @@ class RedisDispatchPayloadStore:
         if self._client is None:
             return await self._fallback.pop(task_uid)
         key = self._key(task_uid)
+        eval_fn = getattr(self._client, "eval", None)
         getdel_fn = getattr(self._client, "getdel", None)
-        raw = await getdel_fn(key) if callable(getdel_fn) else await self._client.eval(_LUA_GETDEL, 1, key)
+        if callable(getdel_fn):
+            try:
+                raw = await getdel_fn(key)
+            except Exception as exc:
+                # 兼容 Redis < 6.2 服务端不支持 GETDEL 命令自动降级为原子 Lua
+                if callable(eval_fn) and "GETDEL" in str(exc).upper():
+                    raw = await eval_fn(_LUA_GETDEL, 1, key)
+                else:
+                    raise
+        elif callable(eval_fn):
+            raw = await eval_fn(_LUA_GETDEL, 1, key)
+        else:
+            raw = None
         if raw is None:
             return None
         text = raw.decode("utf-8") if isinstance(raw, bytes) else str(raw)
-        loaded = json.loads(text)
+        try:
+            loaded = json.loads(text)
+        except (ValueError, TypeError):
+            return None
         return dict(loaded) if isinstance(loaded, dict) else None

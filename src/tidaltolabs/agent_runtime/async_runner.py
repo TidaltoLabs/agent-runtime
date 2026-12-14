@@ -237,17 +237,19 @@ class AsyncJobManager:
         *,
         run_id: str | None,
     ) -> None:
+        saved_art_ref: ArtifactRef | None = None
+        task_succeeded = False
         try:
             async def progress_cb(stage: str, pct: int, message: str) -> None:
                 clamped = max(0, min(99, int(pct)))
-                await self._ledger.update_task_progress(
+                updated = await self._ledger.update_task_progress(
                     task_uid,
                     status="running",
                     stage=stage,
                     progress_pct=clamped,
                     summary_payload={"progressMessage": message},
                 )
-                if run_id:
+                if run_id and updated.status == "running":
                     await self._try_publish(
                         run_id,
                         "async_task_updated",
@@ -261,9 +263,11 @@ class AsyncJobManager:
                     )
 
             async def _mark_running_and_execute() -> ArtifactResult:
-                await self._ledger.update_task_progress(
+                updated = await self._ledger.update_task_progress(
                     task_uid, status="running", stage="starting", progress_pct=5
                 )
+                if updated.status != "running":
+                    raise asyncio.CancelledError
                 if run_id:
                     await self._try_publish(
                         run_id,
@@ -293,15 +297,15 @@ class AsyncJobManager:
                 owner_id=str(ctx.user_id),
                 ttl_seconds=self._artifact_ttl,
             )
+            saved_art_ref = art_ref
             completed = await self._ledger.complete_task(
                 task_uid,
                 artifact=art_ref,
                 summary_payload=result.summary_payload,
             )
             if completed.status != "succeeded":
-                with contextlib.suppress(Exception):
-                    await self._artifacts.delete(art_ref.storage_key)
                 return
+            task_succeeded = True
 
             # 按 (conversation_uid, task_uid) 幂等向对话历史追加交付卡片
             if ctx.conversation_uid:
@@ -381,6 +385,9 @@ class AsyncJobManager:
                     ),
                 )
         finally:
+            if saved_art_ref is not None and not task_succeeded:
+                with contextlib.suppress(Exception):
+                    await asyncio.shield(self._artifacts.delete(saved_art_ref.storage_key))
             self._cancelled_uids.discard(task_uid)
 
     async def wait_for(self, task_uid: str) -> AsyncTaskRecord | None:
@@ -392,16 +399,17 @@ class AsyncJobManager:
 
     async def cancel(self, task_uid: str) -> bool:
         """取消正在执行的异步后台任务。"""
-        self._cancelled_uids.add(task_uid)
         task = self._tasks.get(task_uid)
         if task is not None and not task.done():
+            self._cancelled_uids.add(task_uid)
             self._pool.abort(task_uid)
             await asyncio.gather(task, return_exceptions=True)
-            return True
+            rec_after = await self._ledger.get_task(task_uid)
+            return bool(rec_after and rec_after.status == "cancelled")
         rec = await self._ledger.get_task(task_uid)
         if rec and rec.status in {"queued", "running"}:
-            await self._ledger.fail_task(task_uid, error_message="任务已取消", status="cancelled")
-            return True
+            failed_rec = await self._ledger.fail_task(task_uid, error_message="任务已取消", status="cancelled")
+            return failed_rec.status == "cancelled"
         return False
 
     async def _mark_interrupted(self, worker_id: str | None) -> int:

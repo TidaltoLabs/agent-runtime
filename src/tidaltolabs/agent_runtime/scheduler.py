@@ -225,6 +225,9 @@ class InMemoryScheduleStore:
 
     async def upsert_job(self, job: ScheduledJobRecord) -> ScheduledJobRecord:
         async with self._lock:
+            existing = self._jobs.get(job.job_uid)
+            if existing is not None and str(existing.owner_id) != str(job.owner_id):
+                raise PermissionError(f"无权覆写其他用户的定时任务: {job.job_uid}")
             self._jobs[job.job_uid] = job.model_copy(deep=True)
             return job.model_copy(deep=True)
 
