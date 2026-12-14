@@ -1593,41 +1593,41 @@ wheels = [
 
 [[package]]
 name = "tidaltolabs-agent-core"
-version = "1.0.0b4"
+version = "1.0.0b6"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "httpx" },
     { name = "tidaltolabs-agent-llm" },
     { name = "tidaltolabs-agent-protocol" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/0d/04/e25b7056d9d9fab143377a0f74f5b083a74615f419efa285d1b6ac8a0f23/tidaltolabs_agent_core-1.0.0b4.tar.gz", hash = "sha256:3e2a4d0f49a5741bb275bbd9ae8052cf2406f63f2e3ce0f4c3306c1e4e0f9864", size = 273041, upload-time = "2026-12-13T16:26:37.581Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/b3/68/460b01bca3464064c282db9cd5e5daefe3e0273674f1c00756139292197e/tidaltolabs_agent_core-1.0.0b6.tar.gz", hash = "sha256:73e125f388c6687d901ae441cf5df5e46b1f80c22144a1c963d793e206d6968f", size = 285178, upload-time = "2026-12-14T09:10:09.695Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/f7/49/4a93fb259af0d00063cfdcb724724e6efa2182c9fdde198bca7fd10f8da3/tidaltolabs_agent_core-1.0.0b4-py3-none-any.whl", hash = "sha256:d17fa787af1e5548c18463b37c19942f4d8659f27824c5a36144886f430cc4dc", size = 115443, upload-time = "2026-12-13T16:26:36.121Z" },
+    { url = "https://files.pythonhosted.org/packages/c7/91/a9140e458dba71859792e69c2db351f7f3563e55ab85a027453c17d192e4/tidaltolabs_agent_core-1.0.0b6-py3-none-any.whl", hash = "sha256:c1c931e9448060d3c8f43153b9ed64f63802273dcd1255b3b6afe136bc06fa3a", size = 117130, upload-time = "2026-12-14T09:10:08.414Z" },
 ]
 
 [[package]]
 name = "tidaltolabs-agent-llm"
-version = "1.0.0b4"
+version = "1.0.0b6"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "httpx" },
     { name = "pyyaml" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/50/fb/1951748680720d64481dce2b20c297b5305a8d7325a20529896d336afa80/tidaltolabs_agent_llm-1.0.0b4.tar.gz", hash = "sha256:ab71d9cfda930aca1c3b867a910441d7fa1210bacdeab16ad7b8178188c18e95", size = 159375, upload-time = "2026-12-13T16:21:38.375Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/dd/ca/b3f1ce2fc460c17a4a4adcb5443e5b8134b59b3673dac846cfdfae69fcd5/tidaltolabs_agent_llm-1.0.0b6.tar.gz", hash = "sha256:6e8e7edf2c44e5a680e6c66ca623d2750d478f2356493eba7683fa5a6a6137f0", size = 198695, upload-time = "2026-12-14T09:06:16.033Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/31/6e/165b6c1f0b90328cec01ee52fa90ea79f8186f98f420e09253594ddb755c/tidaltolabs_agent_llm-1.0.0b4-py3-none-any.whl", hash = "sha256:b5266c2fa858d0a2895325da3b3ac99c31fbe056c8007f567688c195268fd0d4", size = 77066, upload-time = "2026-12-13T16:21:36.946Z" },
+    { url = "https://files.pythonhosted.org/packages/cf/44/511d93c81a83a2d23dfdbb03b34f7da0ab1b8f8e7cc088eb321310fb8a3a/tidaltolabs_agent_llm-1.0.0b6-py3-none-any.whl", hash = "sha256:d1da7f2213824a0503c3a9e4965dad4c735e816ddd57319917bac54d6dda35b4", size = 98129, upload-time = "2026-12-14T09:06:14.982Z" },
 ]
 
 [[package]]
 name = "tidaltolabs-agent-protocol"
-version = "1.0.0b4"
+version = "1.0.0b6"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "pydantic" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/f7/e6/6984e3d38e4af51d4ed6bf616c1e67b4dfca1244deccf31359180fcdb604/tidaltolabs_agent_protocol-1.0.0b4.tar.gz", hash = "sha256:4b0e91ebbd339a904113e304c73c8862988730c67d46c2d672d2a22a2bcf4183", size = 106550, upload-time = "2026-12-13T16:21:44.276Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/ff/69/84dff647e8a9f51937a25e3dd8b9b707af2e1a9c1bafab483fc1fe6407b8/tidaltolabs_agent_protocol-1.0.0b6.tar.gz", hash = "sha256:346252e41d289587aa6b61a464a139f70d429783f0d4b421e4f41c244f7130cd", size = 109085, upload-time = "2026-12-14T09:06:30.189Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/3d/44/7d72393abe11681dd007fe46c0ab0fe4f9ca9e5943f64ef894e76f9e0023/tidaltolabs_agent_protocol-1.0.0b4-py3-none-any.whl", hash = "sha256:d476d16b9ae06f339f95b70a504c236e3856cd0ad313b3e92d3a80e18c74a6e9", size = 29562, upload-time = "2026-12-13T16:21:43.166Z" },
+    { url = "https://files.pythonhosted.org/packages/dc/46/d963cd58d079ff2ed099d4f33229bda7d804f19133feaadf68eca386721e/tidaltolabs_agent_protocol-1.0.0b6-py3-none-any.whl", hash = "sha256:7cf404ee75e26b48c9f449b5289a1ed0fafa81bb2f7abb69591738e3c4da782c", size = 30509, upload-time = "2026-12-14T09:06:28.98Z" },
 ]
 
 [[package]]
@@ -1685,8 +1685,8 @@ requires-dist = [
     { name = "ruff", marker = "extra == 'dev'", specifier = ">=0.8" },
     { name = "sqlalchemy", extras = ["asyncio"], marker = "extra == 'dev'", specifier = ">=2.0,<3.0" },
     { name = "sqlalchemy", extras = ["asyncio"], marker = "extra == 'sqlalchemy'", specifier = ">=2.0,<3.0" },
-    { name = "tidaltolabs-agent-core", specifier = ">=1.0.0b4" },
-    { name = "tidaltolabs-agent-protocol", specifier = ">=1.0.0b4" },
+    { name = "tidaltolabs-agent-core", specifier = ">=1.0.0b6" },
+    { name = "tidaltolabs-agent-protocol", specifier = ">=1.0.0b6" },
 ]
 provides-extras = ["redis", "fastapi", "sqlalchemy", "dev"]
 
