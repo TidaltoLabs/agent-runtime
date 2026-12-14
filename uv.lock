@@ -1593,16 +1593,16 @@ wheels = [
 
 [[package]]
 name = "tidaltolabs-agent-core"
-version = "1.0.0b6"
+version = "1.0.0b7"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "httpx" },
     { name = "tidaltolabs-agent-llm" },
     { name = "tidaltolabs-agent-protocol" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/b3/68/460b01bca3464064c282db9cd5e5daefe3e0273674f1c00756139292197e/tidaltolabs_agent_core-1.0.0b6.tar.gz", hash = "sha256:73e125f388c6687d901ae441cf5df5e46b1f80c22144a1c963d793e206d6968f", size = 285178, upload-time = "2026-12-14T09:10:09.695Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/e9/7b/a2a7bf63bc36f5a91afb69a9d8d07ab94830e7831b71549dc50255c38bce/tidaltolabs_agent_core-1.0.0b7.tar.gz", hash = "sha256:62713ede795a56fb93feb0e4f41b552f6ab457dda9b1ad88cdb752934ceea9c7", size = 287854, upload-time = "2026-12-14T15:57:52.041Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/c7/91/a9140e458dba71859792e69c2db351f7f3563e55ab85a027453c17d192e4/tidaltolabs_agent_core-1.0.0b6-py3-none-any.whl", hash = "sha256:c1c931e9448060d3c8f43153b9ed64f63802273dcd1255b3b6afe136bc06fa3a", size = 117130, upload-time = "2026-12-14T09:10:08.414Z" },
+    { url = "https://files.pythonhosted.org/packages/7c/88/fab98a563a2230d7224a766346b94222988977317585cd4a135af633c68f/tidaltolabs_agent_core-1.0.0b7-py3-none-any.whl", hash = "sha256:477e447668276efefca48a062457526bb550b4989a53628d9e023be50417e6d4", size = 117786, upload-time = "2026-12-14T15:57:50.911Z" },
 ]
 
 [[package]]
@@ -1685,7 +1685,7 @@ requires-dist = [
     { name = "ruff", marker = "extra == 'dev'", specifier = ">=0.8" },
     { name = "sqlalchemy", extras = ["asyncio"], marker = "extra == 'dev'", specifier = ">=2.0,<3.0" },
     { name = "sqlalchemy", extras = ["asyncio"], marker = "extra == 'sqlalchemy'", specifier = ">=2.0,<3.0" },
-    { name = "tidaltolabs-agent-core", specifier = ">=1.0.0b6" },
+    { name = "tidaltolabs-agent-core", specifier = ">=1.0.0b7" },
     { name = "tidaltolabs-agent-protocol", specifier = ">=1.0.0b6" },
 ]
 provides-extras = ["redis", "fastapi", "sqlalchemy", "dev"]

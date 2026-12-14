@@ -34,7 +34,7 @@ classifiers = [
 ]
 dependencies = [
   "tidaltolabs-agent-protocol>=1.0.0b6",
-  "tidaltolabs-agent-core>=1.0.0b6",
+  "tidaltolabs-agent-core>=1.0.0b7",
 ]
 
 [project.optional-dependencies]

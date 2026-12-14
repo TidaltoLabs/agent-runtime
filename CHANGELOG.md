@@ -2,7 +2,7 @@
 
 所有重要变更都将记录在本文件中。格式遵循 Keep a Changelog。
 
-## [1.0.0-beta.7] - Unreleased
+## [1.0.0-beta.7] - 2026-12-14
 
 ### 新增与加固
 - **零内存大文件交付与原子双清理（`async_runner.py` / `artifacts.py`）**：
