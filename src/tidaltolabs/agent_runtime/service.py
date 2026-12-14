@@ -145,6 +145,13 @@ def _llm_messages_to_canonical(
     return out
 
 
+def _stringify_principal(principal: Any) -> str | None:
+    """将任意主体对象安全归一化为用于存储或审计的字符串标识。"""
+    if principal is None:
+        return None
+    return principal if isinstance(principal, str) else str(principal)
+
+
 class AgentSessionService:
     """一站式有状态会话运行门面，供 HTTP / WebSocket 服务薄层直接装配暴露端点。"""
 
@@ -233,7 +240,7 @@ class AgentSessionService:
         user_id: str | int,
         mode: str = "default",
         title: str = "新对话",
-        principal: str | None = None,
+        principal: Any = None,
     ) -> ConversationRecord:
         """若会话已存在则返回（严格校验归属禁止覆写他人会话），否则自动新建会话。"""
         if conversation_uid:
@@ -248,7 +255,7 @@ class AgentSessionService:
             user_id=user_id,
             mode=mode,
             title=title,
-            principal=principal,
+            principal=_stringify_principal(principal),
         )
 
     async def _load_recent_messages(
@@ -268,7 +275,7 @@ class AgentSessionService:
         username: str = "anonymous",
         mode: str = "default",
         conversation_uid: str | None = None,
-        principal: str | None = None,
+        principal: Any = None,
         hitl_resolution: HitlResolution | None = None,
         metadata: dict[str, Any] | None = None,
         run_id: str | None = None,
@@ -367,7 +374,7 @@ class AgentSessionService:
                 subagent_count = len(subagent_ids)
                 tool_call_count = sum(1 for s in snap.steps if not s.is_meta)
                 compacted = telem.get("compactedLayers") or []
-                tripped = telem.get("trippedScopes") or []
+                tripped = telem.get("breakerTrippedScopes") or []
                 guard_lat = telem.get("guardLatencyMs") or 0
                 raw_gs = telem.get("guardSource")
                 norm_gs = normalize_guard_source(raw_gs) if raw_gs is not None else None
@@ -378,7 +385,7 @@ class AgentSessionService:
                     run_id=assigned_run_id,
                     conversation_uid=conv.conversation_uid,
                     user_id=str(user_id),
-                    principal=str(principal) if principal is not None else None,
+                    principal=_stringify_principal(principal),
                     mode=mode,
                     status=audit_status,
                     finish_reason=snap.finish_reason,

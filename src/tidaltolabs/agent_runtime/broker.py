@@ -10,8 +10,9 @@ import time
 import uuid
 from collections import OrderedDict
 from collections.abc import AsyncIterator, Callable
+from dataclasses import dataclass
 from datetime import datetime, timezone
-from typing import Any, Literal, Protocol
+from typing import Any, Literal, Protocol, TypeVar
 
 from pydantic import BaseModel, ConfigDict, Field
 from pydantic.alias_generators import to_camel
@@ -43,6 +44,27 @@ def _utc_now() -> datetime:
 
 
 _SSE_SENTINEL = object()
+_IterItemT = TypeVar("_IterItemT")
+
+
+@contextlib.asynccontextmanager
+async def _closing_async_iter(it: AsyncIterator[_IterItemT]) -> AsyncIterator[AsyncIterator[_IterItemT]]:
+    """确保异步迭代器在提前退出或取消时确定性调用 aclose()。"""
+    try:
+        yield it
+    finally:
+        close_fn = getattr(it, "aclose", None)
+        if callable(close_fn):
+            await close_fn()
+
+
+@dataclass(slots=True)
+class _LocalRedisRunState:
+    """本机托管的 Redis 运行任务元状态（防止未启动即取消/停机漏写终态）。"""
+
+    meta: RunMeta
+    task: asyncio.Task[None] | None = None
+    started: bool = False
 
 
 async def frames_to_sse_with_heartbeat(
@@ -52,16 +74,18 @@ async def frames_to_sse_with_heartbeat(
 ) -> AsyncIterator[str]:
     """将异步事件帧迭代器包装为带空闲 `: ping` 心跳的 SSE 文本流（不取消上游迭代器）。"""
     if heartbeat_interval_seconds is None or heartbeat_interval_seconds <= 0:
-        async for frame in frames:
-            yield frame.to_sse()
+        async with _closing_async_iter(frames) as closed_frames:
+            async for frame in closed_frames:
+                yield frame.to_sse()
         return
 
     queue: asyncio.Queue[object] = asyncio.Queue()
 
     async def _pump() -> None:
         try:
-            async for frame in frames:
-                await queue.put(frame)
+            async with _closing_async_iter(frames) as closed_frames:
+                async for frame in closed_frames:
+                    await queue.put(frame)
             await queue.put(_SSE_SENTINEL)
         except BaseException as exc:
             await queue.put(exc)
@@ -223,32 +247,33 @@ class InMemoryRunBroker:
         rid = state.meta.run_id
         saw_terminal = False
         try:
-            async for raw_frame in runner_factory(rid):
-                if state.cancel_requested:
-                    break
-                if not state.meta.conversation_uid and isinstance(raw_frame.payload, RunStartedPayload):
-                    cid = raw_frame.payload.conversation_uid
-                    if cid:
-                        async with self._lock:
-                            state.meta.conversation_uid = cid
-                            self._active_by_conv.setdefault(cid, rid)
-                if raw_frame.event in _TERMINAL_EVENTS:
-                    await self._release_active_lock(state)
+            async with _closing_async_iter(runner_factory(rid)) as run_stream:
+                async for raw_frame in run_stream:
+                    if state.cancel_requested:
+                        break
+                    if not state.meta.conversation_uid and isinstance(raw_frame.payload, RunStartedPayload):
+                        cid = raw_frame.payload.conversation_uid
+                        if cid:
+                            async with self._lock:
+                                state.meta.conversation_uid = cid
+                                self._active_by_conv.setdefault(cid, rid)
+                    if raw_frame.event in _TERMINAL_EVENTS:
+                        await self._release_active_lock(state)
+                        await self.publish(rid, raw_frame)
+                        saw_terminal = True
+                        finish = (
+                            raw_frame.payload.finish_reason
+                            if isinstance(raw_frame.payload, DonePayload)
+                            else ""
+                        )
+                        final_status: RunStatus = (
+                            "failed"
+                            if raw_frame.event == "error"
+                            else ("cancelled" if finish == "cancelled" else "completed")
+                        )
+                        await self._finish_run(state, status=final_status)
+                        break
                     await self.publish(rid, raw_frame)
-                    saw_terminal = True
-                    finish = (
-                        raw_frame.payload.finish_reason
-                        if isinstance(raw_frame.payload, DonePayload)
-                        else ""
-                    )
-                    final_status: RunStatus = (
-                        "failed"
-                        if raw_frame.event == "error"
-                        else ("cancelled" if finish == "cancelled" else "completed")
-                    )
-                    await self._finish_run(state, status=final_status)
-                    break
-                await self.publish(rid, raw_frame)
 
             if state.cancel_requested and not saw_terminal:
                 await self._release_active_lock(state)
@@ -492,6 +517,8 @@ class RedisStreamBroker:
         self._using_fallback = False
         self._shutting_down = False
         self._local_tasks: dict[str, asyncio.Task[None]] = {}
+        self._local_runs: dict[str, _LocalRedisRunState] = {}
+        self._conv_by_run: dict[str, str] = {}
         self._local_wake: dict[str, set[asyncio.Event]] = {}
         self._cancel_cache: OrderedDict[str, tuple[float, bool]] = OrderedDict()
         self._cancel_cache_maxlen = 2048
@@ -628,7 +655,15 @@ class RedisStreamBroker:
             with contextlib.suppress(Exception):
                 await asyncio.shield(self._release_active_lock(conversation_uid, rid))
             raise
-        task = asyncio.create_task(self._drive_redis_run(meta, runner_factory), name=f"redis-run-{rid}")
+        if conversation_uid:
+            self._conv_by_run[rid] = conversation_uid
+        local_state = _LocalRedisRunState(meta=meta)
+        self._local_runs[rid] = local_state
+        task = asyncio.create_task(
+            self._drive_redis_run(meta, runner_factory, local_state=local_state),
+            name=f"redis-run-{rid}",
+        )
+        local_state.task = task
         self._local_tasks[rid] = task
         return rid
 
@@ -652,44 +687,54 @@ class RedisStreamBroker:
     def _xadd_kwargs(self) -> dict[str, Any]:
         return self._cached_xadd_kwargs
 
-    async def _drive_redis_run(self, meta: RunMeta, runner_factory: RunnerFactory) -> None:
+    async def _drive_redis_run(
+        self,
+        meta: RunMeta,
+        runner_factory: RunnerFactory,
+        *,
+        local_state: _LocalRedisRunState | None = None,
+    ) -> None:
+        if local_state is not None:
+            local_state.started = True
         rid = meta.run_id
         saw_terminal = False
         try:
-            async for raw_frame in runner_factory(rid):
-                if await self.is_cancelled(rid):
-                    break
-                if not meta.conversation_uid and isinstance(raw_frame.payload, RunStartedPayload):
-                    cid = raw_frame.payload.conversation_uid
-                    if cid and self._client is not None:
-                        meta.conversation_uid = cid
+            async with _closing_async_iter(runner_factory(rid)) as run_stream:
+                async for raw_frame in run_stream:
+                    if await self.is_cancelled(rid):
+                        break
+                    if not meta.conversation_uid and isinstance(raw_frame.payload, RunStartedPayload):
+                        cid = raw_frame.payload.conversation_uid
+                        if cid and self._client is not None:
+                            meta.conversation_uid = cid
+                            self._conv_by_run[rid] = cid
+                            await self._save_meta(meta)
+                            with contextlib.suppress(Exception):
+                                await self._client.set(self._k_active(cid), rid, nx=True, ex=self._active_ttl)
+
+                    if raw_frame.event in _TERMINAL_EVENTS:
+                        # 终态帧落流前先行原子释放会话防重入锁，避免客户端收到 done 立即续问误碰 409
+                        await self._release_active_lock(meta.conversation_uid, rid)
+                        seq = await self._publish_terminal_with_retry(rid, raw_frame)
+                        meta.last_seq = seq
+                        saw_terminal = True
+                        finish = (
+                            raw_frame.payload.finish_reason
+                            if isinstance(raw_frame.payload, DonePayload)
+                            else ""
+                        )
+                        final_status: RunStatus = (
+                            "failed"
+                            if raw_frame.event == "error"
+                            else ("cancelled" if finish == "cancelled" else "completed")
+                        )
+                        meta.status = final_status
+                        meta.updated_at = _utc_now()
                         await self._save_meta(meta)
-                        with contextlib.suppress(Exception):
-                            await self._client.set(self._k_active(cid), rid, nx=True, ex=self._active_ttl)
+                        break
 
-                if raw_frame.event in _TERMINAL_EVENTS:
-                    # 终态帧落流前先行原子释放会话防重入锁，避免客户端收到 done 立即续问误碰 409
-                    await self._release_active_lock(meta.conversation_uid, rid)
-                    seq = await self._publish_terminal_with_retry(rid, raw_frame)
+                    seq = await self.publish(rid, raw_frame)
                     meta.last_seq = seq
-                    saw_terminal = True
-                    finish = (
-                        raw_frame.payload.finish_reason
-                        if isinstance(raw_frame.payload, DonePayload)
-                        else ""
-                    )
-                    final_status: RunStatus = (
-                        "failed"
-                        if raw_frame.event == "error"
-                        else ("cancelled" if finish == "cancelled" else "completed")
-                    )
-                    meta.status = final_status
-                    meta.updated_at = _utc_now()
-                    await self._save_meta(meta)
-                    break
-
-                seq = await self.publish(rid, raw_frame)
-                meta.last_seq = seq
 
             if not saw_terminal:
                 cancelled = await self.is_cancelled(rid)
@@ -754,9 +799,31 @@ class RedisStreamBroker:
             await self._save_meta(meta)
         finally:
             self._local_tasks.pop(rid, None)
+            self._local_runs.pop(rid, None)
+            self._conv_by_run.pop(rid, None)
             self._cancel_cache.pop(rid, None)
             self._wake_subscribers(rid)
             await self._release_active_lock(meta.conversation_uid, rid)
+
+    async def _resolve_conv_for_publish(self, run_id: str, meta_key: str) -> str:
+        cached = self._conv_by_run.get(run_id)
+        if cached:
+            return cached
+        local = self._local_runs.get(run_id)
+        if local is not None and local.meta.conversation_uid:
+            self._conv_by_run[run_id] = local.meta.conversation_uid
+            return local.meta.conversation_uid
+        assert self._client is not None
+        hget_fn = getattr(self._client, "hget", None)
+        if callable(hget_fn):
+            with contextlib.suppress(Exception):
+                raw_conv = await hget_fn(meta_key, "conversation_uid")
+                if raw_conv:
+                    conv_uid = raw_conv.decode("utf-8") if isinstance(raw_conv, bytes) else str(raw_conv)
+                    if conv_uid:
+                        self._conv_by_run[run_id] = conv_uid
+                        return conv_uid
+        return ""
 
     async def publish(self, run_id: str, frame: SseEventFrame) -> int:
         if self._using_fallback or self._client is None:
@@ -773,6 +840,11 @@ class RedisStreamBroker:
         }
         xadd_kwargs = self._xadd_kwargs()
         now_iso = _utc_now().isoformat()
+        conv_uid = (
+            await self._resolve_conv_for_publish(run_id, meta_key)
+            if frame.event not in _TERMINAL_EVENTS
+            else ""
+        )
 
         pipe_fn = getattr(self._client, "pipeline", None)
         if callable(pipe_fn):
@@ -781,12 +853,16 @@ class RedisStreamBroker:
             pipe.expire(stream_key, self._stream_ttl)
             pipe.hset(meta_key, mapping={"run_id": run_id, "updated_at": now_iso})
             pipe.expire(meta_key, self._stream_ttl)
+            if conv_uid:
+                pipe.expire(self._k_active(conv_uid), self._active_ttl)
             await pipe.execute()
         else:
             await self._client.xadd(stream_key, xadd_fields, **xadd_kwargs)
             await self._client.expire(stream_key, self._stream_ttl)
             await self._client.hset(meta_key, mapping={"run_id": run_id, "updated_at": now_iso})
             await self._client.expire(meta_key, self._stream_ttl)
+            if conv_uid:
+                await self._client.expire(self._k_active(conv_uid), self._active_ttl)
 
         self._wake_subscribers(run_id)
         return seq
@@ -832,7 +908,18 @@ class RedisStreamBroker:
                 wake.clear()
                 start_id = "-" if last_redis_id == "-" else f"({last_redis_id}"
                 entries = await sub_client.xrange(stream_key, min=start_id, max="+")
-                if not entries and has_xread:
+                if not entries:
+                    cur_meta = await self.get_meta(run_id)
+                    if cur_meta is None or cur_meta.status != "running":
+                        tail_start = "-" if last_redis_id == "-" else f"({last_redis_id}"
+                        tail_entries = await sub_client.xrange(stream_key, min=tail_start, max="+")
+                        for entry_id, fields in tail_entries:
+                            decoded, _ = _decode_entry(entry_id, fields)
+                            if decoded is not None:
+                                yield decoded
+                        break
+
+                if not entries and has_xread and not wake.is_set():
                     xread_cursor = "0-0" if last_redis_id == "-" else last_redis_id
                     try:
                         xread_res = await sub_client.xread(
@@ -866,7 +953,7 @@ class RedisStreamBroker:
                                 yield decoded
                         break
 
-                    if not has_xread:
+                    if not has_xread and not wake.is_set():
                         with contextlib.suppress(asyncio.TimeoutError):
                             await asyncio.wait_for(wake.wait(), timeout=self._poll_interval)
         finally:
@@ -903,14 +990,44 @@ class RedisStreamBroker:
         self._wake_subscribers(run_id)
 
         # 协作式取消：先置标志并给予短宽限期优雅收尾，超时未退出再强杀协程
+        local_state = self._local_runs.get(run_id)
         local_task = self._local_tasks.get(run_id)
         if local_task and not local_task.done():
-            if self._cancel_grace_seconds > 0:
+            if self._cancel_grace_seconds > 0 and (local_state is None or local_state.started):
                 _, pending = await asyncio.wait({local_task}, timeout=self._cancel_grace_seconds)
                 if pending and not local_task.done():
                     local_task.cancel()
             else:
                 local_task.cancel()
+            await asyncio.gather(local_task, return_exceptions=True)
+
+        if local_state is not None and not local_state.started:
+            # 协程在进入 _drive_redis_run try 块前即被取消，补发终态帧并释放锁
+            await self._release_active_lock(meta.conversation_uid, run_id)
+            seq = meta.last_seq + 1
+            with contextlib.suppress(Exception):
+                seq = await self._publish_terminal_with_retry(
+                    run_id,
+                    SseEventFrame(
+                        event="error",
+                        seq=seq,
+                        payload=ErrorPayload(
+                            seq=seq,
+                            error_code="RUN_CANCELLED",
+                            message="运行已取消",
+                            retryable=False,
+                        ),
+                    ),
+                )
+            local_state.meta.last_seq = seq
+            local_state.meta.status = "cancelled"
+            local_state.meta.updated_at = _utc_now()
+            await self._save_meta(local_state.meta)
+            self._local_tasks.pop(run_id, None)
+            self._local_runs.pop(run_id, None)
+            self._conv_by_run.pop(run_id, None)
+            self._cancel_cache.pop(run_id, None)
+            self._wake_subscribers(run_id)
         return True
 
     async def is_cancelled(self, run_id: str) -> bool:
@@ -987,6 +1104,7 @@ class RedisStreamBroker:
 
         self._shutting_down = True
         try:
+            snapshot = list(self._local_runs.items())
             tasks = [t for t in self._local_tasks.values() if not t.done()]
             if tasks:
                 _, pending = await asyncio.wait(tasks, timeout=max(0.1, grace_seconds))
@@ -994,6 +1112,35 @@ class RedisStreamBroker:
                     t.cancel()
                 if pending:
                     await asyncio.gather(*pending, return_exceptions=True)
+
+            for rid, lst in snapshot:
+                if not lst.started and lst.meta.status == "running":
+                    await self._release_active_lock(lst.meta.conversation_uid, rid)
+                    seq = lst.meta.last_seq + 1
+                    with contextlib.suppress(Exception):
+                        seq = await self._publish_terminal_with_retry(
+                            rid,
+                            SseEventFrame(
+                                event="error",
+                                seq=seq,
+                                payload=ErrorPayload(
+                                    seq=seq,
+                                    error_code="RUN_INTERRUPTED",
+                                    message="服务停机导致运行中断",
+                                    retryable=True,
+                                ),
+                            ),
+                        )
+                    lst.meta.last_seq = seq
+                    lst.meta.status = "interrupted"
+                    lst.meta.error_message = "服务停机导致运行中断"
+                    lst.meta.updated_at = _utc_now()
+                    await self._save_meta(lst.meta)
+                    self._local_tasks.pop(rid, None)
+                    self._local_runs.pop(rid, None)
+                    self._conv_by_run.pop(rid, None)
+                    self._cancel_cache.pop(rid, None)
+                    self._wake_subscribers(rid)
         finally:
             self._shutting_down = False
 
@@ -1029,7 +1176,7 @@ class RedisDispatchPayloadStore:
             await self._fallback.stash(task_uid, payload, ttl_seconds=ttl_seconds)
             return
         ttl = max(1, int(ttl_seconds if ttl_seconds is not None else self._default_ttl_seconds))
-        encoded = json.dumps(dict(payload), ensure_ascii=False)
+        encoded = json.dumps(dict(payload), ensure_ascii=False, default=str)
         await self._client.set(self._key(task_uid), encoded, ex=ttl)
 
     async def pop(self, task_uid: str) -> dict[str, Any] | None:

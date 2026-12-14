@@ -774,21 +774,27 @@ class SqlAlchemyScheduleStore:
             "last_status": job.last_status,
             "last_error": job.last_error,
         }
-        async with self._engine.begin() as conn:
-            existing = (await conn.execute(select(tbl.c.job_uid).where(tbl.c.job_uid == job.job_uid))).first()
-            if existing is not None:
-                await conn.execute(update(tbl).where(tbl.c.job_uid == job.job_uid).values(**values))
-            else:
-                await conn.execute(
-                    tbl.insert().values(
-                        job_uid=job.job_uid,
-                        lease_owner=None,
-                        lease_expires_at=None,
-                        **values,
-                    )
-                )
-            fresh = (await conn.execute(select(tbl).where(tbl.c.job_uid == job.job_uid))).mappings().one()
-        return self._row_to_job(fresh)
+        for attempt in range(2):
+            try:
+                async with self._engine.begin() as conn:
+                    existing = (await conn.execute(select(tbl.c.job_uid).where(tbl.c.job_uid == job.job_uid))).first()
+                    if existing is not None:
+                        await conn.execute(update(tbl).where(tbl.c.job_uid == job.job_uid).values(**values))
+                    else:
+                        await conn.execute(
+                            tbl.insert().values(
+                                job_uid=job.job_uid,
+                                lease_owner=None,
+                                lease_expires_at=None,
+                                **values,
+                            )
+                        )
+                    fresh = (await conn.execute(select(tbl).where(tbl.c.job_uid == job.job_uid))).mappings().one()
+                return self._row_to_job(fresh)
+            except IntegrityError:
+                if attempt == 1:
+                    raise
+        raise AssertionError("unreachable")
 
     async def get_job(self, job_uid: str) -> ScheduledJobRecord | None:
         tbl = self._tables.scheduled_job

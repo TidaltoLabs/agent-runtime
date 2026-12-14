@@ -47,8 +47,9 @@ class HitlResolutionBody(BaseModel):
 
     request_id: str
     selected_option_id: str = ""
-    approved: bool = True
-    action: Literal["confirm", "revise", "cancel"] = "confirm"
+    selected_option_ids: list[str] = Field(default_factory=list)
+    approved: bool | None = None
+    action: Literal["confirm", "revise", "cancel"] | None = None
     custom_input: str | None = None
     payload: dict[str, Any] = Field(default_factory=dict)
 
@@ -116,39 +117,41 @@ def create_fastapi_router(
             return await resolved
         return resolved
 
+    def _http_error(status_code: int, code: str, message: str) -> HTTPException:
+        return HTTPException(
+            status_code=status_code,
+            detail={"code": code, "message": message},
+            headers={"X-Error-Code": code},
+        )
+
     async def _ensure_conversation_owner(conversation_uid: str, user: RequestUser) -> None:
         conv = await service.conversations.get_conversation(conversation_uid)
         if conv is not None and str(conv.user_id) != str(user.user_id):
-            raise HTTPException(status_code=403, detail="无权访问其他用户的会话资源。")
+            raise _http_error(403, "CONVERSATION_FORBIDDEN", "无权访问其他用户的会话资源。")
 
     def _raise_http_for_domain_error(exc: Exception) -> HTTPException:
         if isinstance(exc, RuntimeErrorBase):
-            return HTTPException(
-                status_code=exc.status_code,
-                detail={"code": exc.code, "message": exc.message},
-                headers={"X-Error-Code": exc.code},
-            )
+            return _http_error(exc.status_code, exc.code, exc.message)
         if isinstance(exc, CoreError):
-            err_code = str(getattr(exc, "error_code", None) or getattr(exc, "code", None) or type(exc).__name__)
-            return HTTPException(
-                status_code=exc.status_code,
-                detail={"code": err_code, "message": str(exc)},
-                headers={"X-Error-Code": err_code},
-            )
-        return HTTPException(
-            status_code=500,
-            detail={"code": "INTERNAL_ERROR", "message": str(exc)},
-            headers={"X-Error-Code": "INTERNAL_ERROR"},
-        )
+            err_code = str(exc.error_code or type(exc).__name__)
+            return _http_error(exc.status_code, err_code, str(exc))
+        return _http_error(500, "INTERNAL_ERROR", str(exc))
 
     def _to_hitl_resolution(body: HitlResolutionBody | None) -> HitlResolution | None:
         if body is None:
             return None
+        action: Literal["confirm", "revise", "cancel"] = (
+            body.action
+            if body.action is not None
+            else ("cancel" if body.approved is False else "confirm")
+        )
+        approved = (action != "cancel") if body.approved is None else body.approved
         return HitlResolution(
             request_id=body.request_id,
             selected_option_id=body.selected_option_id,
-            approved=body.approved,
-            action=body.action,
+            selected_option_ids=list(body.selected_option_ids),
+            approved=approved,
+            action=action,
             custom_input=body.custom_input,
             payload=dict(body.payload),
         )
@@ -269,9 +272,9 @@ def create_fastapi_router(
         """读取指定会话元信息、历史 CanonicalMessage（含 turnSnapshot）与当前活跃 run。"""
         conv = await service.conversations.get_conversation(conversation_uid)
         if conv is None:
-            raise HTTPException(status_code=404, detail=f"会话 {conversation_uid} 不存在。")
+            raise _http_error(404, "CONVERSATION_NOT_FOUND", f"会话 {conversation_uid} 不存在。")
         if str(conv.user_id) != str(user.user_id):
-            raise HTTPException(status_code=403, detail="无权访问其他用户的会话资源。")
+            raise _http_error(403, "CONVERSATION_FORBIDDEN", "无权访问其他用户的会话资源。")
         msgs = await service.conversations.get_messages(conversation_uid, after_seq=after_seq, limit=limit)
         active_run_id = await service.get_active_run_id(conversation_uid)
         return {
@@ -289,9 +292,9 @@ def create_fastapi_router(
         """更新当前用户指定会话的标题、分组、滚动摘要或扩展元数据。"""
         conv = await service.conversations.get_conversation(conversation_uid)
         if conv is None:
-            raise HTTPException(status_code=404, detail=f"会话 {conversation_uid} 不存在。")
+            raise _http_error(404, "CONVERSATION_NOT_FOUND", f"会话 {conversation_uid} 不存在。")
         if str(conv.user_id) != str(user.user_id):
-            raise HTTPException(status_code=403, detail="无权修改其他用户的会话资源。")
+            raise _http_error(403, "CONVERSATION_FORBIDDEN", "无权修改其他用户的会话资源。")
         updated = await service.conversations.update_conversation(
             conversation_uid,
             title=body.title,
@@ -300,7 +303,7 @@ def create_fastapi_router(
             metadata=body.metadata,
         )
         if updated is None:
-            raise HTTPException(status_code=404, detail=f"会话 {conversation_uid} 不存在。")
+            raise _http_error(404, "CONVERSATION_NOT_FOUND", f"会话 {conversation_uid} 不存在。")
         return updated.model_dump(by_alias=True, mode="json")
 
     @router.delete("/conversations/{conversation_uid}")
@@ -314,7 +317,7 @@ def create_fastapi_router(
         if active_run_id:
             meta = await service.get_run_meta(active_run_id)
             if meta is not None and str(meta.user_id) != str(user.user_id):
-                raise HTTPException(status_code=403, detail="无权终止其他用户的活跃运行。")
+                raise _http_error(403, "RUN_FORBIDDEN", "无权终止其他用户的活跃运行。")
             await service.cancel_run(active_run_id)
         deleted = await service.conversations.delete_conversation(conversation_uid)
         return {"deleted": deleted}
@@ -415,7 +418,7 @@ def create_fastapi_router(
             return {"activeRunId": None, "lastSeq": 0}
         meta = await service.get_run_meta(active_run_id)
         if meta is not None and str(meta.user_id) != str(user.user_id):
-            raise HTTPException(status_code=403, detail="无权访问其他用户的活跃运行。")
+            raise _http_error(403, "RUN_FORBIDDEN", "无权访问其他用户的活跃运行。")
         return {
             "activeRunId": active_run_id,
             "lastSeq": meta.last_seq if meta is not None else 0,
@@ -431,9 +434,9 @@ def create_fastapi_router(
         """建立 SSE 事件流或携带 `afterSeq` / `Last-Event-ID` 执行断点回放续流。"""
         meta = await service.get_run_meta(run_id)
         if meta is None:
-            raise HTTPException(status_code=404, detail=f"运行 {run_id} 不存在或已过期。")
+            raise _http_error(404, "RUN_NOT_FOUND", f"运行 {run_id} 不存在或已过期。")
         if str(meta.user_id) != str(user.user_id):
-            raise HTTPException(status_code=403, detail="无权订阅其他用户的运行流。")
+            raise _http_error(403, "RUN_FORBIDDEN", "无权订阅其他用户的运行流。")
 
         eff_after = after_seq
         if last_event_id is not None:
@@ -469,9 +472,9 @@ def create_fastapi_router(
         """请求中断正在运行的流式执行。"""
         meta = await service.get_run_meta(run_id)
         if meta is None:
-            raise HTTPException(status_code=404, detail=f"运行 {run_id} 不存在或已过期。")
+            raise _http_error(404, "RUN_NOT_FOUND", f"运行 {run_id} 不存在或已过期。")
         if str(meta.user_id) != str(user.user_id):
-            raise HTTPException(status_code=403, detail="无权取消其他用户的运行流。")
+            raise _http_error(403, "RUN_FORBIDDEN", "无权取消其他用户的运行流。")
         cancelled = await service.cancel_run(run_id)
         return {"cancelled": cancelled}
 
@@ -500,13 +503,13 @@ def create_fastapi_router(
             return {"cancelled": False}
         if task.owner_id is not None:
             if str(task.owner_id) != str(user.user_id):
-                raise HTTPException(status_code=403, detail="无权取消其他用户的异步任务。")
+                raise _http_error(403, "TASK_FORBIDDEN", "无权取消其他用户的异步任务。")
         elif task.conversation_uid:
             conv = await service.conversations.get_conversation(task.conversation_uid)
             if conv is None or str(conv.user_id) != str(user.user_id):
-                raise HTTPException(status_code=403, detail="无权取消归属缺失或非本人会话的异步任务。")
+                raise _http_error(403, "TASK_FORBIDDEN", "无权取消归属缺失或非本人会话的异步任务。")
         else:
-            raise HTTPException(status_code=403, detail="无归属者标识的无会话任务禁止匿名取消。")
+            raise _http_error(403, "TASK_FORBIDDEN", "无归属者标识的无会话任务禁止匿名取消。")
         cancelled = await service.jobs.cancel(task_uid)
         return {"cancelled": cancelled}
 
@@ -519,7 +522,7 @@ def create_fastapi_router(
         try:
             ref = await service.artifacts.get_ref(artifact_uid)
             if ref is None:
-                raise HTTPException(status_code=404, detail=f"产物 {artifact_uid} 不存在。")
+                raise _http_error(404, "ARTIFACT_NOT_FOUND", f"产物 {artifact_uid} 不存在。")
             stored_ref, chunk_iter = await service.artifacts.open_stream(
                 ref.storage_key,
                 expected_owner_id=str(user.user_id),
@@ -527,7 +530,7 @@ def create_fastapi_router(
         except ArtifactSecurityError as exc:
             raise _raise_http_for_domain_error(exc) from exc
         except FileNotFoundError as exc:
-            raise HTTPException(status_code=404, detail="产物文件内容缺失或已过期。") from exc
+            raise _http_error(404, "ARTIFACT_NOT_FOUND", "产物文件内容缺失或已过期。") from exc
 
         encoded_name = quote(stored_ref.filename, safe="")
         headers = {

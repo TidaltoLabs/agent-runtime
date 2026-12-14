@@ -81,8 +81,9 @@ def build_agent_tables(
 ) -> AgentTableBundle:
     """基于独立 MetaData 构建 7 张标准化 Agent 套表，绝不污染宿主业务的 DeclarativeBase。"""
     prefix = validate_table_prefix(table_prefix)
-    # 关键隔离：未显式传入时始终创建独立 MetaData，确保与业务库 ORM 元数据完全解耦
+    # 关键隔离：未显式传入时始终创建独立 MetaData；若传入外部 MetaData 且显式指定 schema 则透传给各表
     meta = metadata if metadata is not None else MetaData(schema=schema)
+    table_schema = schema if schema is not None else meta.schema
 
     schema_version = Table(
         f"{prefix}schema_version",
@@ -90,6 +91,7 @@ def build_agent_tables(
         Column("version", Integer, primary_key=True),
         Column("description", String(255), nullable=False),
         Column("applied_at", DateTime(timezone=True), nullable=False),
+        schema=table_schema,
     )
 
     conversation = Table(
@@ -108,6 +110,7 @@ def build_agent_tables(
         Column("updated_at", DateTime(timezone=True), nullable=False),
         Index(f"ix_{prefix}conv_user_updated", "user_id", "updated_at"),
         Index(f"ix_{prefix}conv_user_mode", "user_id", "mode"),
+        schema=table_schema,
     )
 
     message = Table(
@@ -130,6 +133,7 @@ def build_agent_tables(
             postgresql_where=text("task_uid IS NOT NULL"),
             sqlite_where=text("task_uid IS NOT NULL"),
         ),
+        schema=table_schema,
     )
 
     async_task = Table(
@@ -153,6 +157,7 @@ def build_agent_tables(
         Index(f"ix_{prefix}task_status", "status"),
         Index(f"ix_{prefix}task_owner_created", "owner_id", "created_at"),
         Index(f"ix_{prefix}task_worker_status", "worker_id", "status"),
+        schema=table_schema,
     )
 
     scheduled_job = Table(
@@ -177,6 +182,7 @@ def build_agent_tables(
         Column("lease_expires_at", DateTime(timezone=True), nullable=True),
         Index(f"ix_{prefix}sched_enabled_next", "enabled", "next_run_at"),
         Index(f"ix_{prefix}sched_owner_next", "owner_id", "next_run_at"),
+        schema=table_schema,
     )
 
     turn_audit = Table(
@@ -191,7 +197,7 @@ def build_agent_tables(
         Column("finish_reason", String(64), nullable=True),
         Column("reason_detail", Text, nullable=True),
         Column("phase", String(32), nullable=True),
-        Column("transition_count", Integer, nullable=False, default=0, server_default="0"),
+        Column("transition_count", Integer, nullable=False, default=0),
         Column("total_steps", Integer, nullable=False, default=0),
         Column("tool_call_count", Integer, nullable=False, default=0),
         Column("subagent_count", Integer, nullable=False, default=0),
@@ -216,6 +222,7 @@ def build_agent_tables(
         Column("created_at", DateTime(timezone=True), nullable=False),
         Index(f"ix_{prefix}turn_audit_user_created", "user_id", "created_at"),
         Index(f"ix_{prefix}turn_audit_conv_created", "conversation_uid", "created_at"),
+        schema=table_schema,
     )
 
     tool_audit = Table(
@@ -249,12 +256,13 @@ def build_agent_tables(
         Index(f"ix_{prefix}tool_audit_run_created", "run_id", "created_at"),
         Index(f"ix_{prefix}tool_audit_user_created", "user_id", "created_at"),
         Index(f"ix_{prefix}tool_audit_conv_created", "conversation_uid", "created_at"),
+        schema=table_schema,
     )
 
     return AgentTableBundle(
         metadata=meta,
         table_prefix=prefix,
-        schema=schema,
+        schema=table_schema,
         schema_version=schema_version,
         conversation=conversation,
         message=message,

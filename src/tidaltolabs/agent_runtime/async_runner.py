@@ -146,6 +146,10 @@ class AsyncJobManager:
             with contextlib.suppress(Exception):
                 if await self._broker.is_cancelled(run_id):
                     return True
+        with contextlib.suppress(Exception):
+            rec = await self._ledger.get_task(task_uid)
+            if rec is not None and rec.status == "cancelled":
+                return True
         return False
 
     @property
@@ -200,14 +204,14 @@ class AsyncJobManager:
                 ),
             )
 
-        if ctx.is_cancelled_fn is not None:
-            job_ctx = ctx
-        else:
+        orig_is_cancelled = ctx.is_cancelled_fn
 
-            async def _check_job_cancelled() -> bool:
-                return await self._is_job_cancelled(uid, run_id)
+        async def _check_job_cancelled() -> bool:
+            if orig_is_cancelled is not None and await orig_is_cancelled():
+                return True
+            return await self._is_job_cancelled(uid, run_id)
 
-            job_ctx = replace(ctx, is_cancelled_fn=_check_job_cancelled)
+        job_ctx = replace(ctx, is_cancelled_fn=_check_job_cancelled)
         self._pool.spawn(
             uid,
             self._run_job(uid, handler, title, payload, job_ctx, run_id=run_id),
@@ -294,6 +298,10 @@ class AsyncJobManager:
                 artifact=art_ref,
                 summary_payload=result.summary_payload,
             )
+            if completed.status != "succeeded":
+                with contextlib.suppress(Exception):
+                    await self._artifacts.delete(art_ref.storage_key)
+                return
 
             # 按 (conversation_uid, task_uid) 幂等向对话历史追加交付卡片
             if ctx.conversation_uid:

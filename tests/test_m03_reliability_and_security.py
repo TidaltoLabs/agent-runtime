@@ -1108,3 +1108,183 @@ async def test_m03_review_fixes_ownership_concurrency_and_incomplete_audit(tmp_p
     await svc.shutdown()
     await app.aclose()
     await router.aclose()
+
+
+async def test_b6_runtime_rc_fixes(tmp_path: Path) -> None:
+    """验证 b6 RC 运行时修补：HTTP 结构化错误、HITL 多选、脱敏、schema 透传、孤儿清理与取消竞态。"""
+    from fastapi.testclient import TestClient
+    from sqlalchemy import MetaData
+    from tidaltolabs.agent_protocol import DonePayload, ToolAuditRecord
+
+    from tidaltolabs.agent_runtime.audit import sanitize_tool_audit
+    from tidaltolabs.agent_runtime.broker import RedisDispatchPayloadStore
+    from tidaltolabs.agent_runtime.sqlalchemy import build_agent_tables
+
+    # 1. build_agent_tables 外部 MetaData + schema 显式透传，且无冗余 server_default
+    ext_meta = MetaData()
+    bundle = build_agent_tables(schema="agent_custom", metadata=ext_meta)
+    assert bundle.schema == "agent_custom"
+    assert all(tbl.schema == "agent_custom" for tbl in bundle.all_tables)
+    assert bundle.turn_audit.c.transition_count.server_default is None
+
+    # 2. sanitize_tool_audit 脱敏 error_code
+    cleaned_audit = sanitize_tool_audit(
+        ToolAuditRecord(
+            audit_uid="aud_1",
+            run_id="r1",
+            conversation_uid="c1",
+            user_id="u1",
+            mode="default",
+            step_id="s1",
+            phase="tool",
+            tool_name="sql",
+            pack="core",
+            risk_level="read",
+            status="error",
+            ok=False,
+            error_code="Bearer sk-secret-token-1234567890",
+        )
+    )
+    assert "sk-secret-token-1234567890" not in (cleaned_audit.error_code or "")
+
+    # 3. RedisDispatchPayloadStore.stash 支持 datetime（default=str）与 Redis 未启动即 cancel_run 清理锁
+    saved_kv: dict[str, tuple[str, int | None]] = {}
+
+    class _MiniRedis:
+        def __init__(self) -> None:
+            self.kv: dict[str, str] = {}
+            self.hashes: dict[str, dict[str, str]] = {}
+            self.streams: dict[str, list[tuple[str, dict[str, str]]]] = {}
+            self._seq = 0
+
+        async def set(self, key: str, value: str, *, nx: bool = False, ex: int | None = None) -> bool:
+            if nx and key in self.kv:
+                return False
+            self.kv[key] = value
+            saved_kv[key] = (value, ex)
+            return True
+
+        async def get(self, key: str) -> str | None:
+            return self.kv.get(key)
+
+        async def eval(self, _script: str, _n: int, key: str, expected: str) -> int:
+            if self.kv.get(key) == expected:
+                self.kv.pop(key, None)
+                return 1
+            return 0
+
+        async def hincrby(self, key: str, field: str, inc: int = 1) -> int:
+            b = self.hashes.setdefault(key, {})
+            cur = int(b.get(field, "0")) + inc
+            b[field] = str(cur)
+            return cur
+
+        async def hset(self, key: str, *, mapping: dict[str, str]) -> int:
+            self.hashes.setdefault(key, {}).update(mapping)
+            return len(mapping)
+
+        async def hgetall(self, key: str) -> dict[str, str]:
+            return dict(self.hashes.get(key, {}))
+
+        async def expire(self, _key: str, _ttl: int) -> bool:
+            return True
+
+        async def xadd(self, key: str, fields: dict[str, str], **_kwargs: Any) -> str:
+            self._seq += 1
+            eid = f"{self._seq}-0"
+            self.streams.setdefault(key, []).append((eid, dict(fields)))
+            return eid
+
+    mini_r = _MiniRedis()
+    p_store = RedisDispatchPayloadStore(redis_client=mini_r)
+    await p_store.stash("tsk_dt", {"ts": datetime(2026, 1, 1, tzinfo=timezone.utc)})
+    assert "2026-01-01" in saved_kv["agent:dispatch_payload:tsk_dt"][0]
+
+    rb = RedisStreamBroker(redis_client=mini_r)
+
+    async def _never_started(_rid: str) -> AsyncIterator[SseEventFrame]:
+        yield SseEventFrame(event="done", seq=1, payload=DonePayload(seq=1, finish_reason="stop"))
+
+    rid_early = await rb.start_run(conversation_uid="c_early", user_id="u1", runner_factory=_never_started)
+    # 立即在事件循环让 _drive_redis_run 运行前取消
+    cancelled_early = await rb.cancel_run(rid_early)
+    assert cancelled_early is True
+    early_meta = await rb.get_meta(rid_early)
+    assert early_meta is not None and early_meta.status == "cancelled"
+    assert not any(k.endswith(":active_run") for k in mini_r.kv)
+
+    # 4. AsyncJobManager 并发完成 CAS 未命中时删除孤儿产物
+    ledger = InMemoryTaskLedgerStore()
+    art_store = LocalFsArtifactStore(tmp_path / "orphan_art")
+    convs = InMemoryConversationStore()
+    mgr = AsyncJobManager(task_ledger=ledger, artifacts=art_store, conversations=convs, worker_id="w_cas")
+    cancelled_externally = asyncio.Event()
+
+    class _RaceHandler:
+        task_kind = "race"
+
+        async def run(
+            self,
+            t_uid: str,
+            _payload: dict[str, Any],
+            job_ctx: AgentContext,
+            _progress: Callable[[str, int, str], Awaitable[None]],
+        ) -> ArtifactResult:
+            # 模拟外部通过账本先把任务标为 cancelled
+            await ledger.fail_task(t_uid, error_message="external cancel", status="cancelled")
+            assert await job_ctx.is_cancelled() is True
+            cancelled_externally.set()
+            return ArtifactResult(filename="orphan.txt", mime_type="text/plain", content=b"orphan")
+
+    dummy_llm = _make_llm(lambda _req: httpx.Response(200))
+    ctx_job = AgentContext(
+        user_id="u1",
+        username="u1",
+        principal=None,
+        mode="default",
+        llm=dummy_llm,
+        conversation_uid="c_race",
+        run_id="r_race",
+    )
+    created_t = await mgr.submit(handler=_RaceHandler(), task_type="race", title="r", payload={}, ctx=ctx_job)
+    await mgr.wait_for(created_t.task_uid)
+    assert cancelled_externally.is_set()
+    # 孤儿产物不可遗留在目录中，也不会发送交付卡片
+    assert list((tmp_path / "orphan_art").rglob("orphan.txt")) == []
+    assert await convs.get_messages("c_race") == []
+    await mgr.shutdown(grace_seconds=0.05)
+
+    # 5. FastAPI 结构化 404 错误响应与 HitlResolutionBody 多选及可空字段归一化
+    app = AgentRuntimeApp(llm=dummy_llm)
+    app.register_mode(ModeSpec(name="default", system_prompt="sys"))
+    svc = AgentSessionService(
+        app=app,
+        conversations=convs,
+        broker=InMemoryRunBroker(),
+        task_ledger=ledger,
+        artifacts=art_store,
+    )
+    f_app = FastAPI()
+    f_app.include_router(
+        create_fastapi_router(
+            svc,
+            user_resolver=lambda req: RequestUser(user_id=req.headers.get("X-User", "u1"), username="u1"),
+        )
+    )
+    tc = TestClient(f_app)
+    r404 = tc.get("/conversations/nonexistent_conv")
+    assert r404.status_code == 404
+    assert r404.headers.get("X-Error-Code") == "CONVERSATION_NOT_FOUND"
+    assert r404.json()["detail"]["code"] == "CONVERSATION_NOT_FOUND"
+
+    # 测试 nullable action / approved / selectedOptionIds 解析不报 422
+    from tidaltolabs.agent_runtime.fastapi import HitlResolutionBody
+
+    parsed_body = HitlResolutionBody.model_validate(
+        {"requestId": "req1", "selectedOptionIds": ["a", "b"], "approved": False}
+    )
+    assert parsed_body.selected_option_ids == ["a", "b"] and parsed_body.action is None
+
+    await svc.shutdown()
+    await app.aclose()
+    await dummy_llm.aclose()

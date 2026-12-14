@@ -63,6 +63,9 @@ def sanitize_tool_audit(
     cleaned_meta: Any = san.sanitize_payload(dict(record.metadata))
     return record.model_copy(
         update={
+            "error_code": san.sanitize_text(record.error_code, max_len=128)
+            if record.error_code is not None
+            else None,
             "reject_reason": san.sanitize_text(record.reject_reason, max_len=2000)
             if record.reject_reason is not None
             else None,
