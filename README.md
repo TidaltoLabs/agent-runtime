@@ -1,120 +1,109 @@
-# TidaltoLabs Agent Runtime (`tidaltolabs-agent-runtime`)
+# tidaltolabs-agent-runtime
 
-> 服务驱动 Agent 的有状态运行时底座：跨 Worker SSE 断点续流经纪人、六大运行时端口、会话/任务/产物/审计存储契约、异步后台交付工作台、防重入定时调度器与 FastAPI 一键适配路由。
+[![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 
----
+`TidaltoLabs/agent-kit` 的 **L1 有状态会话运行时、生产级 FastAPI 网关与持久化服务套件**（PEP 420 原生命名空间包 `tidaltolabs.agent_runtime`，当前基准版本 `1.0.0b8`）。
+
+把纯无状态、框架无关的 `agent-core` 引擎接入真实分布式后端设施：基于 **Redis Streams**（支持懒解析与断线重连）的可断点续传 `RunStreamBroker`、`RedisDispatchPayloadStore`、`AsyncJobManager` 多实例后台任务池与启动僵尸恢复、`LocalFsArtifactStore` 流式文件读写、独立 `MetaData` 的 **7 张 SQLAlchemy Core 套表与自动化 Schema 迁移**、文本/载荷脱敏审计落库、`ScheduleRunner` 分布式定时调度以及一键挂载的 **16 个标准 FastAPI 端点**。
+
+## 生产运行时拓扑
+
+```mermaid
+flowchart TB
+    Web["前端 @tidaltolabs/agent-client"] --> API["create_fastapi_router (16 个 REST + SSE 端点)"]
+    API --> Svc["AgentSessionService"]
+    Svc --> Core["agent-core (AgentRuntimeApp / ReconcileLoopKernel)"]
+    Svc --> Broker["RedisStreamBroker (XADD / XREAD / afterSeq / PubSub Cancel)"]
+    Svc --> JobMgr["AsyncJobManager + BackgroundTaskPool"]
+    Svc --> DB["SqlAlchemyStoreSuite (7 张独立前缀套表)"]
+    JobMgr --> Art["LocalFsArtifactStore (save_file / open_stream / TTL)"]
+    Sched["ScheduleRunner (分布式 Cron 锁)"] --> Svc
+```
 
 ## 安装
 
-当前稳定线为 `0.5.0`，`v1.0.0-beta.1` 已作为 PEP 440 预发布版（`1.0.0b1`）上线 PyPI（依赖 `agent-protocol>=1.0.0b1` 与 `agent-core>=1.0.0b1`）：
+当前总仓统一预发布基准为 **`1.0.0b8`**（要求 Python `>=3.11`）：
 
 ```bash
-# 基础运行时（仅内存适配器 + 核心服务门面）
-pip install "tidaltolabs-agent-runtime==1.0.0b1"
+# uv（按需安装完整支持 extras: fastapi + redis + sqlalchemy）
+uv add --prerelease=allow "tidaltolabs-agent-runtime[fastapi,redis,sqlalchemy]==1.0.0b8"
 
-# 启用 Redis Streams 跨 Worker 断点续流
-pip install "tidaltolabs-agent-runtime[redis]==1.0.0b1"
-
-# 启用 FastAPI 标准 REST / SSE 路由器
-pip install "tidaltolabs-agent-runtime[fastapi]==1.0.0b1"
-
-# 启用 SQLAlchemy 2.0 标准化 7 表持久化套表与独立版本迁移
-pip install "tidaltolabs-agent-runtime[sqlalchemy]==1.0.0b1"
+# 如需数据库驱动（PostgreSQL/SQLite）或额外插件，请按宿主实际选型另行安装（如 asyncpg、aiosqlite）
 ```
 
-## 架构职责清单
-
-| 模块 | 核心对象 | 职责说明 |
-| --- | --- | --- |
-| `broker` | `RunStreamBroker`、`InMemoryRunBroker`、`RedisStreamBroker` | 基于单调 `seq` 托管后台执行与 SSE 帧缓存；支持 `?afterSeq=` 历史回放、`XREAD BLOCK`、`subscribe_sse` `: ping` 心跳保活、终态前置解锁及降级模式 |
-| `raw_broker` | `RedisRawStreamBroker`、`RawRunnerFactory`、`format_raw_sse_frame`、`parse_raw_sse_frame` | 协议无关的原生 SSE 跨 Worker 断点续流经纪人 |
-| `stores` | `ConversationStore`、`TaskLedgerStore`、`InMemory*Store` | 会话历史、滚动摘要持久化，以及按 `(conversation_uid, task_uid)` 幂等回写异步交付卡片 |
-| `artifacts` | `ArtifactStore`、`InMemoryArtifactStore`、`LocalFsArtifactStore` | 隔离产物读写、流式大文件 `save_file`/`open_stream`、路径穿越拦截与 TTL 过期清理 |
-| `async_runner` | `AsyncJobManager`、`BackgroundTaskPool` | 衔接 `agent-core` 的 `AsyncExecutionHandler`，统一进度上报、产物归档、卡片回写与停机中断自愈 |
-| `scheduler` | `ScheduleStore`、`ScheduleRunner`、`compute_next_cron_run` | 基于分布式互斥锁（`acquire_due_lock`）防重入触发，支持固定间隔与标准 5 段 `cron_expr` + 时区调度 |
-| `service` | `AgentSessionService` | 高层运行门面：加载历史与滚动摘要、防重入启动 Run、透传步级回调、持久化同构 `turnSnapshot`（含 `phase` 与 `transitions`）、沉淀双审计日志与输出 SSE 心跳流 |
-| `audit` | `AuditStore`、`InMemoryAuditStore`、`sanitize_turn_audit`、`sanitize_tool_audit` | 标准化单轮遥测审计（`TurnAuditRecord`）与工具/越权拦截审计（`ToolAuditRecord`），内置凭据脱敏 |
-| `sqlalchemy` | `SqlAlchemyStoreSuite`、`upgrade_agent_schema`、`make_alembic_include_object` | 7 张标准化 SQLAlchemy 套表、独立版本账本与宿主 Alembic 零冲突守卫 |
-| `fastapi` | `create_fastapi_router`、`RequestUser` | 可选依赖适配器，直接暴露与前端 `@tidaltolabs/agent-client@1.0.0-beta.1` 对齐的全套 REST/SSE 路由 |
-
-## FastAPI 快速挂载与步级回调示例
+## 快速上手
 
 ```python
 from fastapi import FastAPI
+from sqlalchemy.ext.asyncio import create_async_engine
 from tidaltolabs.agent_core import AgentRuntimeApp, ModeSpec
 from tidaltolabs.agent_llm import LlmRouter
 from tidaltolabs.agent_runtime import (
     AgentSessionService,
-    InMemoryArtifactStore,
-    InMemoryConversationStore,
-    InMemoryTaskLedgerStore,
+    LocalFsArtifactStore,
+    RedisDispatchPayloadStore,
     RedisStreamBroker,
 )
 from tidaltolabs.agent_runtime.fastapi import RequestUser, create_fastapi_router
+from tidaltolabs.agent_runtime.sqlalchemy import SqlAlchemyStoreSuite
 
-app = AgentRuntimeApp(llm=LlmRouter.from_file("llm.yaml"))
-app.register_mode(ModeSpec(name="default", system_prompt="你是服务端智能助手。"))
+# 1. 初始化 SQLAlchemy 7 表仓储套件（独立 MetaData，绝不污染宿主表）
+engine = create_async_engine("sqlite+aiosqlite:///./agent_runtime.db")
+stores = SqlAlchemyStoreSuite.from_engine(engine, table_prefix="agent_")
+
+# 2. 推荐生产配置：Redis 断点续传 Broker + 跨 Pod 异步分发载荷存储
+#    支持传 redis_provider（惰性求值），避免导入期 Redis 未就绪误降级！
+redis_client = None  # 启动期 lifespan 注入实际 redis.asyncio.Redis
+broker = RedisStreamBroker(redis_provider=lambda: redis_client, auto_fallback=True)
+dispatch_store = RedisDispatchPayloadStore(redis_client=redis_client)
+
+llm = LlmRouter.from_dict(...)
+core_app = AgentRuntimeApp(llm=llm, dispatch_payload_store=dispatch_store)
+core_app.register_mode(ModeSpec(name="default", system_prompt="你是企业级智能助手。"))
 
 service = AgentSessionService(
-    app=app,
-    broker=RedisStreamBroker(redis_url="redis://127.0.0.1:6379/0"),
-    conversations=InMemoryConversationStore(),
-    task_ledger=InMemoryTaskLedgerStore(),
-    artifacts=InMemoryArtifactStore(),
+    app=core_app,
+    broker=broker,
+    conversations=stores.conversations,
+    task_ledger=stores.tasks,
+    artifacts=LocalFsArtifactStore("./artifacts"),
+    audits=stores.audits,
 )
 
-web = FastAPI()
-web.include_router(
-    create_fastapi_router(
-        service,
-        user_resolver=lambda req: RequestUser(user_id=req.headers.get("x-user-id", "anonymous")),
-    ),
+# 3. 挂载 16 个标准 REST/SSE 路由到宿主 FastAPI
+api = FastAPI()
+
+async def resolve_user(request) -> RequestUser:
+    return RequestUser(user_id=request.headers.get("X-User-Id", "u_demo"))
+
+api.include_router(
+    create_fastapi_router(service, user_resolver=resolve_user, allow_anonymous=False),
     prefix="/api/agent",
 )
 ```
 
-> 对齐 `@tidaltolabs/agent-client@1.0.0-beta.1` 全套端点：`POST /runs`、`POST /runs/stream`、`GET/POST /conversations`、`GET/PATCH/DELETE /conversations/{conversation_uid}`、`GET /conversations/{conversation_uid}/active-run`、`GET /runs/{run_id}/stream?afterSeq=0`、`POST /runs/{run_id}/cancel`、`GET /tasks`、`POST /tasks/{task_uid}/cancel`、`GET /artifacts/{artifact_uid}`、`GET /capabilities`、`GET /audits/turns`、`GET /audits/tools`。
+## 核心特性（`1.0.0b8` 基准）
 
-## 与上下游包的接缝契约（`v1.0.0-beta.1`）
+- **惰性重连 `RedisStreamBroker`（已移除旧 `RedisRawStreamBroker`）**：`redis_provider` / `sub_redis_provider` 与 `ttl_provider` 支持运行期按需动态求值；支持 `RunMeta.metadata` 透传（供订阅前做 Mode 权限校验）及 `cancel_run(..., user_id=...)` 属主校验。
+- **真文件直传 `LocalFsArtifactStore.save_file` & `open_stream`**：大导出文件无需整包读入内存字节流，零拷贝/分片流式下发并严格拦截路径穿越与属主越权（`ArtifactSecurityError`）。
+- **独立 `MetaData` 7 表 Suite（v1）与 Alembic 护栏**：`agent_schema_version` / `conversation` / `message` / `async_task` / `scheduled_job` / `turn_audit` / `tool_audit`，内置多 Pod 防重复交付部分唯一索引与 `make_alembic_include_object()` 防宿主机 Alembic `autogenerate --purge` 误删表。
 
-| 对接方向 | 接缝边界与不变量 |
-| --- | --- |
-| `agent-runtime` → `agent-core` | `AgentSessionService.start_turn()` 支持传入 `is_cancelled`（自动与 `broker.is_cancelled` 联合）、`before_step` 与 `on_step_persisted`，透传给 `app.run_turn()` 驱动水平触发内核 |
-| `agent-core` / `agent-protocol` → `agent-runtime` | `_flush_assistant()` 在消费 `content_reset` 时清空暂存文本，并在终态提取 `done.telemetry` 中的 `phase: TurnPhase` 与 `transitions: list[TransitionRecord]` 写入持久化 `TurnSnapshot`（存放在助手消息 `metadata.turnSnapshot`） |
-| `agent-runtime` → `agent-web-core` | REST/SSE 路由输出标准 18 类 SSE v1 帧与完整 `TurnSnapshot`，由 `@tidaltolabs/agent-client` / `@tidaltolabs/agent-state` 归约与水合 |
+## 文档导航
 
-## SQLAlchemy 标准化套表与业务 Alembic 零冲突示例
+| 文档 | 内容摘要 | 适用读者 |
+|---|---|---|
+| [使用指南](docs/guide.md) | 生产多 Pod Redis 部署、Lazy Provider 避坑、SQLAlchemy 7 表迁移与 Alembic 隔离、异步任务与定时调度 | 后端平台与运维架构师 |
+| [完整 API 与参数参考](docs/api-reference.md) | `AgentSessionService`、`RedisStreamBroker`、16 个 FastAPI 路由规范、7 表定义与所有 Store Protocol 签名 | 服务端集成与扩展开发 |
+| [跨仓对接契约](docs/integration.md) | 与 `agent-core`、`agent-protocol`、`@tidaltolabs/agent-client` 前后端 SSE 断点续传全链路契约 | 全栈前后端研发 |
 
-当项目自身已经使用 SQLAlchemy + Alembic 维护业务表时，Agent 套表使用独立的 `MetaData` 与 `{prefix}schema_version` 版本账本，双方互不干扰：
-
-```python
-from sqlalchemy.ext.asyncio import create_async_engine
-from tidaltolabs.agent_runtime.sqlalchemy import (
-    SqlAlchemyStoreSuite,
-    make_alembic_include_object,
-)
-
-engine = create_async_engine("postgresql+asyncpg://...")
-suite = SqlAlchemyStoreSuite.from_engine(engine, table_prefix="agent_")
-await suite.upgrade_schema()  # 自动 pg_advisory_xact_lock，初始化 7 张表（含 turn_audit / tool_audit）
-
-# 在宿主业务项目的 alembic/env.py 中只需加一行 include_object：
-context.configure(
-    connection=connection,
-    target_metadata=BizBase.metadata,
-    include_object=make_alembic_include_object(table_prefix="agent_"),
-)
-```
-
-## 优雅停机与自愈规范
-
-- 进程退出前务必调用 `await service.shutdown(grace_seconds=5.0)`：先等待后台异步任务收口并标注未完成任务为 `interrupted`，再关闭 `RunStreamBroker`。
-- 进程重启时建议执行 `await service.jobs.recover_interrupted_on_startup()`，清理异常退出遗留的卡死任务状态。
-
-## 校验
+## 本地验证
 
 ```bash
-uv run --extra dev ruff check .
-uv run --extra dev mypy src tests
-uv run --extra dev pytest --cov=tidaltolabs.agent_runtime --cov-report=term-missing --cov-fail-under=85 -q
+uv run --extra dev --extra fastapi --extra redis --extra sqlalchemy ruff check .
+uv run --extra dev --extra fastapi --extra redis --extra sqlalchemy mypy src tests
+uv run --extra dev --extra fastapi --extra redis --extra sqlalchemy pytest --cov=tidaltolabs.agent_runtime --cov-fail-under=85 -q
 ```
+
+## 开源协议
+
+[Apache-2.0](LICENSE)
