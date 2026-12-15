@@ -637,6 +637,7 @@ class AgentSessionService:
             user_id=user_id,
             runner_factory=_runner,
             run_id=run_id,
+            metadata=dict(metadata or {}),
         )
         try:
             # 已持有 Broker 会话互斥锁，安全读取最新滚动摘要与历史消息后再落库当前 user 消息
@@ -675,9 +676,9 @@ class AgentSessionService:
         async for chunk in self.broker.subscribe_sse(run_id, after_seq=after_seq):
             yield chunk
 
-    async def cancel_run(self, run_id: str) -> bool:
-        """取消正在进行的流式运行。"""
-        return await self.broker.cancel_run(run_id)
+    async def cancel_run(self, run_id: str, *, user_id: str | int | None = None) -> bool:
+        """取消正在进行的流式运行（可选校验属主，归属不匹配时抛出 RunAccessError）。"""
+        return await self.broker.cancel_run(run_id, user_id=user_id)
 
     async def get_run_meta(self, run_id: str) -> RunMeta | None:
         """查询运行元数据。"""

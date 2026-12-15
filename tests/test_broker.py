@@ -305,3 +305,131 @@ async def test_v03_subscribe_sse_heartbeat_xread_and_deferred_conv_uid() -> None
     assert any("event: done" in c for c in chunks)
     assert pub_redis.xread_calls >= 1
     assert await broker.get_active_run_id("conv_lazy") is None
+
+
+async def test_m21_lazy_provider_no_lockin_metadata_ttl_and_owner_cancel() -> None:
+    """验证 M21：延迟生效不锁死、瞬态恢复、metadata/ttl_provider 与 RunAccessError(403)。"""
+    from tidaltolabs.agent_runtime import InMemoryRunBroker, RunAccessError
+
+    class _TrackedFakeRedis(_FakeAsyncRedis):
+        def __init__(self) -> None:
+            super().__init__()
+            self.ttls: dict[str, int] = {}
+            self.fail_next_set = False
+
+        async def expire(self, key: str, ttl: int) -> bool:
+            self.ttls[key] = ttl
+            return await super().expire(key, ttl)
+
+        async def set(self, key: str, value: str, *, nx: bool = False, ex: int | None = None) -> bool:
+            if self.fail_next_set:
+                self.fail_next_set = False
+                raise ConnectionError("transient redis drop")
+            return await super().set(key, value, nx=nx, ex=ex)
+
+    state_box: dict[str, Any] = {"redis": None, "ttl": 777}
+    fake_redis = _TrackedFakeRedis()
+
+    async def async_provider() -> Any:
+        return state_box["redis"]
+
+    broker = RedisStreamBroker(
+        redis_provider=async_provider,
+        sub_redis_provider=async_provider,
+        ttl_provider=lambda: int(state_box["ttl"]),
+        auto_fallback=True,
+    )
+    # 构造期绝不急切求值锁死降级态
+    assert broker.is_using_fallback is False
+
+    # 1. 导入期暂未初始化 Redis -> 临时降级内存；随后 Redis 就绪，已起飞 run 不断流，新 run 自动切回 Redis
+    async def runner_mem(run_id: str) -> AsyncIterator[SseEventFrame]:
+        _ = run_id
+        yield SseEventFrame(event="content_delta", seq=1, payload=ContentDeltaPayload(seq=1, delta="mem"))
+
+    rid_mem = await broker.start_run(
+        conversation_uid="conv_fb_1",
+        user_id="u1",
+        runner_factory=runner_mem,
+        metadata={"mode": "data", "origin": "import-time"},
+    )
+    assert broker.is_using_fallback is True
+    mem_meta = await broker.get_meta(rid_mem)
+    assert mem_meta is not None and mem_meta.metadata == {"mode": "data", "origin": "import-time"}
+
+    # Redis 初始化上线
+    state_box["redis"] = fake_redis
+    # 旧半途降级 run 依然能正常订阅完结（不丢失）
+    mem_frames = [f async for f in broker.subscribe(rid_mem)]
+    assert [f.event for f in mem_frames] == ["content_delta", "done"]
+
+    # 新 run 自动切回 Redis，不再永久锁死在 fallback
+    slow_gate = asyncio.Event()
+
+    async def runner_redis(run_id: str) -> AsyncIterator[SseEventFrame]:
+        _ = run_id
+        yield SseEventFrame(event="content_delta", seq=1, payload=ContentDeltaPayload(seq=1, delta="redis-ok"))
+        await slow_gate.wait()
+        yield SseEventFrame(event="done", seq=2, payload=DonePayload(seq=2, finish_reason="stop"))
+
+    rid_rd = await broker.start_run(
+        conversation_uid="conv_rd_1",
+        user_id="1001",
+        runner_factory=runner_redis,
+        metadata={"mode": "ops", "user_message": "巡检"},
+    )
+    assert broker.is_using_fallback is False
+    rd_meta = await broker.get_meta(rid_rd)
+    assert rd_meta is not None
+    assert rd_meta.metadata == {"mode": "ops", "user_message": "巡检"}
+    assert fake_redis.ttls.get(f"agent:run:{rid_rd}:meta") == 777
+
+    # 损坏旧 Hash JSON 也应兼容回退 {}
+    await fake_redis.hset(f"agent:run:{rid_rd}:meta", mapping={"metadata": "{broken-json"})
+    corrupt_meta = await broker.get_meta(rid_rd)
+    assert corrupt_meta is not None and corrupt_meta.metadata == {}
+
+    # 跨用户取消抛出 RunAccessError(403)，本人取消成功，不存在返回 False
+    with pytest.raises(RunAccessError) as exc_info:
+        await broker.cancel_run(rid_rd, user_id="9999")
+    assert exc_info.value.status_code == 403 and exc_info.value.code == "RUN_FORBIDDEN"
+
+    assert await broker.cancel_run(rid_rd, user_id="1001") is True
+    assert await broker.cancel_run("non_existent_run", user_id="1001") is False
+    slow_gate.set()
+
+    # 瞬时 set() 异常后降级单次，下一次 Redis 恢复即可重新切回 Redis
+    fake_redis.fail_next_set = True
+    rid_drop = await broker.start_run(conversation_uid="conv_drop", user_id="u2", runner_factory=runner_mem)
+    assert broker.is_using_fallback is True
+    drop_frames = [f async for f in broker.subscribe(rid_drop)]
+    assert [f.event for f in drop_frames] == ["content_delta", "done"]
+
+    rid_back = await broker.start_run(conversation_uid="conv_back", user_id="u2", runner_factory=runner_mem)
+    assert broker.is_using_fallback is False
+    back_frames = [f async for f in broker.subscribe(rid_back)]
+    assert [f.event for f in back_frames] == ["content_delta", "done"]
+    await broker.shutdown()
+
+    # 验证 InMemoryRunBroker 同样遵守 RunAccessError 属主校验与 metadata 透传
+    mem_broker = InMemoryRunBroker()
+    gate_m = asyncio.Event()
+
+    async def runner_only(run_id: str) -> AsyncIterator[SseEventFrame]:
+        _ = run_id
+        yield SseEventFrame(event="content_delta", seq=1, payload=ContentDeltaPayload(seq=1, delta="h"))
+        await gate_m.wait()
+
+    m_rid = await mem_broker.start_run(
+        conversation_uid="mc1",
+        user_id="owner_a",
+        runner_factory=runner_only,
+        metadata={"tag": "demo"},
+    )
+    m_meta = await mem_broker.get_meta(m_rid)
+    assert m_meta is not None and m_meta.metadata == {"tag": "demo"}
+    with pytest.raises(RunAccessError):
+        await mem_broker.cancel_run(m_rid, user_id="other_b")
+    assert await mem_broker.cancel_run(m_rid, user_id="owner_a") is True
+    gate_m.set()
+    await mem_broker.shutdown()

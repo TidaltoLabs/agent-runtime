@@ -2,6 +2,15 @@
 
 所有重要变更都将记录在本文件中。格式遵循 Keep a Changelog。
 
+## [1.0.0-beta.8] - 2026-12-15
+
+### 新增与修复
+- **分布式 Broker 懒解析与不锁死降级（`broker.py`）**：
+  - `RedisStreamBroker` 不再在 `__init__` 期急切求值 `redis_provider()`/`sub_redis_provider()` 或永久锁死 `_using_fallback`；支持同步与异步 `redis_provider` 运行期按需解析与断线恢复，并按客户端对象惰性缓存 `xadd` 参数与维护半途降级 `run_id` 追踪；
+  - `RunMeta` 新增通用 `metadata: dict[str, Any]` 字段并在 Redis Hash 持久化（兼容缺省与损坏 JSON 的旧 Hash），`AgentSessionService.start_turn` 透传请求 `metadata`；
+  - `RedisStreamBroker` 新增动态 `ttl_provider` / `active_ttl_provider`；
+  - 新增 `RunAccessError(403)` 异常，为 `RunStreamBroker.cancel_run(run_id, *, user_id=...)`、`AgentSessionService.cancel_run` 与 FastAPI 路由补齐可选属主校验。
+
 ## [1.0.0-beta.7] - 2026-12-14
 
 ### 新增与加固

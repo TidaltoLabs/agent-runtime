@@ -19,6 +19,7 @@ from tidaltolabs.agent_core import CoreError, HitlResolution
 from tidaltolabs.agent_runtime.errors import (
     ArtifactSecurityError,
     ConversationAccessError,
+    RunAccessError,
     RunBusyError,
     RunNotFoundError,
     RuntimeErrorBase,
@@ -315,10 +316,10 @@ def create_fastapi_router(
         await _ensure_conversation_owner(conversation_uid, user)
         active_run_id = await service.get_active_run_id(conversation_uid)
         if active_run_id:
-            meta = await service.get_run_meta(active_run_id)
-            if meta is not None and str(meta.user_id) != str(user.user_id):
-                raise _http_error(403, "RUN_FORBIDDEN", "无权终止其他用户的活跃运行。")
-            await service.cancel_run(active_run_id)
+            try:
+                await service.cancel_run(active_run_id, user_id=user.user_id)
+            except RunAccessError as exc:
+                raise _http_error(403, "RUN_FORBIDDEN", exc.message) from exc
         deleted = await service.conversations.delete_conversation(conversation_uid)
         return {"deleted": deleted}
 
@@ -473,9 +474,10 @@ def create_fastapi_router(
         meta = await service.get_run_meta(run_id)
         if meta is None:
             raise _http_error(404, "RUN_NOT_FOUND", f"运行 {run_id} 不存在或已过期。")
-        if str(meta.user_id) != str(user.user_id):
-            raise _http_error(403, "RUN_FORBIDDEN", "无权取消其他用户的运行流。")
-        cancelled = await service.cancel_run(run_id)
+        try:
+            cancelled = await service.cancel_run(run_id, user_id=user.user_id)
+        except RunAccessError as exc:
+            raise _http_error(403, "RUN_FORBIDDEN", exc.message) from exc
         return {"cancelled": cancelled}
 
     @router.get("/tasks")

@@ -53,3 +53,10 @@ class ConversationAccessError(RuntimeErrorBase):
 
     def __init__(self, message: str = "无权访问或修改其他用户的会话资源。") -> None:
         super().__init__("CONVERSATION_ACCESS_DENIED", message, status_code=403)
+
+
+class RunAccessError(RuntimeErrorBase):
+    """运行流归属校验失败或试图越权取消/访问他人运行记录。"""
+
+    def __init__(self, message: str = "无权访问或取消其他用户的运行记录。") -> None:
+        super().__init__("RUN_FORBIDDEN", message, status_code=403)

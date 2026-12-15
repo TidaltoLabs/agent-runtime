@@ -28,6 +28,7 @@ from tidaltolabs.agent_runtime.broker import (
 from tidaltolabs.agent_runtime.errors import (
     ArtifactSecurityError,
     ConversationAccessError,
+    RunAccessError,
     RunBusyError,
     RunNotFoundError,
     RuntimeErrorBase,
@@ -51,7 +52,7 @@ from tidaltolabs.agent_runtime.stores import (
     TaskLedgerStore,
 )
 
-__version__ = "1.0.0b7"
+__version__ = "1.0.0b8"
 
 __all__ = [
     "__version__",
@@ -74,6 +75,7 @@ __all__ = [
     "LocalFsArtifactStore",
     "RedisDispatchPayloadStore",
     "RedisStreamBroker",
+    "RunAccessError",
     "RunBusyError",
     "RunMeta",
     "RunNotFoundError",
