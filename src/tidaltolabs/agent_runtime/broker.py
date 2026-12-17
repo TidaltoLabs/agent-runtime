@@ -13,7 +13,7 @@ from collections import OrderedDict
 from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from typing import Any, Literal, Protocol, TypeVar
+from typing import Any, Literal, Protocol, TypeVar, cast
 
 from pydantic import BaseModel, ConfigDict, Field
 from pydantic.alias_generators import to_camel
@@ -34,8 +34,7 @@ _TERMINAL_EVENTS = frozenset({"done", "error"})
 
 # 仅当 active_run 等于当前 run_id 时才删除锁键，防止误删后续新 run 持有的锁
 _LUA_CLEAR_ACTIVE_RUN = (
-    "if redis.call('GET', KEYS[1]) == ARGV[1] then "
-    "return redis.call('DEL', KEYS[1]) else return 0 end"
+    "if redis.call('GET', KEYS[1]) == ARGV[1] then return redis.call('DEL', KEYS[1]) else return 0 end"
 )
 _LUA_GETDEL = "local v = redis.call('GET', KEYS[1]); if v then redis.call('DEL', KEYS[1]) end; return v"
 # 原子递增 last_seq、拼接首键 seq 并 XADD 落流与刷新 TTL，消除并发发布乱序丢帧
@@ -170,6 +169,8 @@ class RunStreamBroker(Protocol):
 
     def subscribe(self, run_id: str, *, after_seq: int = 0) -> AsyncIterator[SseEventFrame]: ...
 
+    def subscribe_frames(self, run_id: str, *, after_seq: int = 0) -> AsyncIterator[SseEventFrame]: ...
+
     def subscribe_sse(
         self,
         run_id: str,
@@ -217,8 +218,7 @@ class InMemoryRunBroker:
         expired_ids = [
             rid
             for rid, st in self._runs.items()
-            if st.meta.status != "running"
-            and (now - st.meta.updated_at).total_seconds() >= self._retention_seconds
+            if st.meta.status != "running" and (now - st.meta.updated_at).total_seconds() >= self._retention_seconds
         ]
         for rid in expired_ids:
             st = self._runs.pop(rid, None)
@@ -288,11 +288,7 @@ class InMemoryRunBroker:
                         await self._release_active_lock(state)
                         await self.publish(rid, raw_frame)
                         saw_terminal = True
-                        finish = (
-                            raw_frame.payload.finish_reason
-                            if isinstance(raw_frame.payload, DonePayload)
-                            else ""
-                        )
+                        finish = raw_frame.payload.finish_reason if isinstance(raw_frame.payload, DonePayload) else ""
                         final_status: RunStatus = (
                             "failed"
                             if raw_frame.event == "error"
@@ -411,6 +407,12 @@ class InMemoryRunBroker:
 
             if done_after_batch and cursor >= len(state.frames):
                 break
+
+    async def subscribe_frames(self, run_id: str, *, after_seq: int = 0) -> AsyncIterator[SseEventFrame]:
+        """订阅强类型 `SseEventFrame` 流（`subscribe` 的语义化对称别名）。"""
+        async with contextlib.aclosing(cast(Any, self.subscribe(run_id, after_seq=after_seq))) as stream:
+            async for frame in stream:
+                yield frame
 
     async def subscribe_sse(
         self,
@@ -899,11 +901,7 @@ class RedisStreamBroker:
                         seq = await self._publish_terminal_with_retry(rid, raw_frame)
                         meta.last_seq = seq
                         saw_terminal = True
-                        finish = (
-                            raw_frame.payload.finish_reason
-                            if isinstance(raw_frame.payload, DonePayload)
-                            else ""
-                        )
+                        finish = raw_frame.payload.finish_reason if isinstance(raw_frame.payload, DonePayload) else ""
                         final_status: RunStatus = (
                             "failed"
                             if raw_frame.event == "error"
@@ -1188,6 +1186,12 @@ class RedisStreamBroker:
                 cur_waiters.discard(wake)
                 if not cur_waiters:
                     self._local_wake.pop(run_id, None)
+
+    async def subscribe_frames(self, run_id: str, *, after_seq: int = 0) -> AsyncIterator[SseEventFrame]:
+        """订阅强类型 `SseEventFrame` 流（`subscribe` 的语义化对称别名）。"""
+        async with contextlib.aclosing(cast(Any, self.subscribe(run_id, after_seq=after_seq))) as stream:
+            async for frame in stream:
+                yield frame
 
     async def subscribe_sse(
         self,

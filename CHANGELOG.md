@@ -2,6 +2,20 @@
 
 所有重要变更都将记录在本文件中。格式遵循 Keep a Changelog。
 
+## [1.0.0-beta.10] - 2026-12-17
+
+### A08 正交微内核与自有表同构 P0 修复（全 3 包统一升版 `1.0.0b10`）
+- **`tidaltolabs-agent-runtime` 四轴正交无表微内核**：
+  - 拆分出纯执行核 `TurnRunner`（`run_turn` / `stream_turn` / `prepare_turn` / `stream_prepared_turn` -> `TurnRunOutcome`），支持零 `RunStreamBroker`、零 DB、零 Web 框架直驱运行，适用于 IM 事件网关等常驻非 HTTP 宿主；`TurnLifecycleCoordinator` 重构为 `TurnRunner + RunStreamBroker` 组合壳；
+  - 抽离可插拔窄端口 `TurnContextLoader` / `CanonicalHistoryLoader`（透传自定义历史断点、预算覆写）、`ToolResultPairingPort`（HITL 暂停 `repair_paused_siblings` 与恢复原地 `upsert_tool_result` 配对）、`EmptyReplyFallbackPort`（严格排除取消场景并支持排除 `tool_calls` 中间独白行）与 `FrameConsumer`；
+  - 新增 `EventToFrameMapper`（`agent-core` SSE 帧标准映射）与 `RunStreamBroker.subscribe_frames()` 强类型订阅接口；修复 `TurnRunner` 阶段切换清空残留 `blocked tool_call_id` 集合至 `{"call_llm", "reconcile", "route", "act_tools"}` 并统一 `paused_sibling_placeholder` 默认提示。
+- **`tidaltolabs-agent-runtime-sqlalchemy` 存量表 P0 四项闭环**：
+  - `EmbeddedJsonAuditStore` 新增 `base_where`、`primary_key_column`（精准按主键更新，杜绝同 `run_id` 多行误覆写）、`by_alias` 开关与 `before_write_json` 钩子；
+  - 全系列适配器依据列 `timezone` 属性自动适配 naive / aware UTC `datetime`（兼容 `asyncpg` + `TIMESTAMP WITHOUT TIME ZONE`）；
+  - `TableMappingSpec` 与 `EmbeddedJsonAuditStore` 新增声明式 `ParentJoinSpec` 外键父子表关联与 fail-closed 租户属主隔离；
+  - `MappedSqlTaskLedgerStore` 补齐 `started_at`/`finished_at`/`expires_at` 与方法级 `owner_id` 校验，并新增 `CompositeAuditStore` 门面通过契约套件验证。
+- **`tidaltolabs-agent-runtime-fastapi`**：随全仓锁步升版至 `1.0.0b10` 并对齐 `tidaltolabs-agent-runtime>=1.0.0b10`。
+
 ## [1.0.0-beta.9] - 2026-12-17
 
 ### 架构拆分与无表微内核

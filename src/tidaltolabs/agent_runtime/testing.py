@@ -10,12 +10,14 @@ from tidaltolabs.agent_protocol import (
     CanonicalMessage,
     TextBlock,
     ToolAuditRecord,
+    ToolCallBlock,
+    ToolResultBlock,
     TurnAuditRecord,
 )
 
 from tidaltolabs.agent_runtime.audit import AuditStore
 from tidaltolabs.agent_runtime.hitl_store import HitlDraft, HitlDraftStore
-from tidaltolabs.agent_runtime.ports import TaskLedgerPort, TurnHistoryPort
+from tidaltolabs.agent_runtime.ports import TaskLedgerPort, ToolResultPairingPort, TurnHistoryPort
 from tidaltolabs.agent_runtime.stores import ConversationStore
 
 
@@ -192,10 +194,53 @@ async def verify_hitl_draft_store_contract(
     assert await store.consume(did, user_id=user_id, conversation_uid="conv_1", mode="data") is None
 
 
+async def verify_tool_result_pairing_contract(
+    history: TurnHistoryPort,
+    pairing: ToolResultPairingPort,
+    *,
+    conversation_uid: str | None = None,
+) -> None:
+    """校验 C7 HITL 暂停兄弟占位补齐与恢复原地覆写契约。"""
+    cid = conversation_uid or f"conv_pair_{uuid.uuid4().hex[:8]}"
+    asst_msg = CanonicalMessage(
+        id=f"asst_{uuid.uuid4().hex[:6]}",
+        role="assistant",
+        blocks=[
+            ToolCallBlock(call_id="call_paused", name="dangerous_op", arguments={}),
+            ToolCallBlock(call_id="call_sibling", name="read_op", arguments={}),
+        ],
+    )
+    await history.append_messages(cid, [asst_msg])
+
+    repaired = await pairing.repair_paused_siblings(
+        cid,
+        paused_call_id="call_paused",
+        placeholder_content="占位暂未执行",
+    )
+    assert repaired >= 1, "repair_paused_siblings 必须为同批兄弟 call_sibling 补齐占位"
+
+    await pairing.upsert_tool_result(
+        cid,
+        call_id="call_sibling",
+        name="read_op",
+        content="真实结果",
+        is_error=False,
+    )
+    recent = await history.get_recent_messages(cid, limit=10)
+    sibling_texts = [
+        blk.content
+        for m in recent
+        for blk in m.blocks
+        if isinstance(blk, ToolResultBlock) and blk.call_id == "call_sibling"
+    ]
+    assert sibling_texts == ["真实结果"], "upsert_tool_result 必须原地覆写占位而不产生重复工具行"
+
+
 __all__ = [
     "verify_audit_store_contract",
     "verify_conversation_store_contract",
     "verify_hitl_draft_store_contract",
     "verify_history_port_contract",
     "verify_task_ledger_contract",
+    "verify_tool_result_pairing_contract",
 ]

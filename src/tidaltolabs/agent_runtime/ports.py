@@ -1,10 +1,13 @@
-"""Agent Runtime 无表微内核细粒度端口协议（支持任意自有表/存储契合接入）。"""
+"""Agent Runtime 无表微内核细粒度端口协议与正交执行数据契约（支持任意自有表与非 HTTP 宿主）。"""
 
 from __future__ import annotations
 
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
+from dataclasses import dataclass, field
+from datetime import datetime
 from typing import Any, Protocol, runtime_checkable
 
+from tidaltolabs.agent_core import HitlResolution, TurnInput
 from tidaltolabs.agent_protocol import (
     ArtifactRef,
     AsyncTaskRecord,
@@ -15,6 +18,7 @@ from tidaltolabs.agent_protocol import (
     ToolAuditStatus,
     TurnAuditRecord,
     TurnAuditStatus,
+    TurnSnapshot,
 )
 
 
@@ -35,6 +39,102 @@ class TurnHistoryPort(Protocol):
         conversation_uid: str,
         messages: list[CanonicalMessage],
     ) -> int: ...
+
+
+@dataclass(slots=True)
+class TurnLoadRequest:
+    """正交上下文装载请求（供 TurnContextLoader 构建单轮执行上下文）。"""
+
+    conversation_uid: str
+    message: str
+    user_id: str | int
+    username: str = "anonymous"
+    mode: str = "default"
+    principal: Any = None
+    hitl_resolution: HitlResolution | None = None
+    metadata: dict[str, Any] = field(default_factory=dict)
+    run_id: str | None = None
+    context_summary_override: str | None = None
+    persist_user_message: bool = True
+
+
+@dataclass(slots=True)
+class PreparedTurn:
+    """上下文装载完成后的单轮执行输入与元数据载体。"""
+
+    turn_input: TurnInput
+    user_message: CanonicalMessage | None = None
+    system_prefix_override: str | None = None
+    user_persisted: bool = False
+    metadata: dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass(slots=True)
+class TurnRunOutcome:
+    """直驱执行入口（`TurnRunner.run_turn`）产出的强类型轮次汇总结果。"""
+
+    run_id: str
+    conversation_uid: str
+    snapshot: TurnSnapshot
+    audit: TurnAuditRecord
+    final_text: str
+    finish_reason: str | None = None
+    pending_hitl: Any = None
+    reused_fallback_reply: bool = False
+    cancelled: bool = False
+
+
+@runtime_checkable
+class TurnContextLoader(Protocol):
+    """可插拔上下文装载端口（支持自定义会话断点、裁剪规则与动态预算计算）。"""
+
+    async def load_turn(self, request: TurnLoadRequest) -> PreparedTurn: ...
+
+
+@runtime_checkable
+class ToolResultPairingPort(Protocol):
+    """HITL 暂停/恢复场景下的 C7 `assistant(tool_calls)` <-> `role='tool'` 配对维护端口。"""
+
+    async def repair_paused_siblings(
+        self,
+        conversation_uid: str,
+        *,
+        paused_call_id: str | None = None,
+        placeholder_content: str = "（该工具调用因人工确认暂停暂未执行。）",
+    ) -> int:
+        """为同批尚未落库结果的兄弟 `tool_call_id` 补齐占位 `role='tool'` 行，返回补齐行数。"""
+        ...
+
+    async def upsert_tool_result(
+        self,
+        conversation_uid: str,
+        *,
+        call_id: str,
+        name: str,
+        content: str,
+        is_error: bool = False,
+    ) -> bool | None:
+        """在 HITL 恢复或工具完成时原地覆写占位（或幂等落库）。
+
+        返回 `False` 时微内核会回退调用 `TurnHistoryPort.append_messages` 追加写入；
+        返回 `True` 或 `None` 表示已完成持久化解耦，不再重复追加。
+        """
+        ...
+
+
+@runtime_checkable
+class EmptyReplyFallbackPort(Protocol):
+    """空正文收敛兜底查询端口（必须过滤带 `tool_calls` 的中间独白行）。"""
+
+    async def find_last_plain_assistant_reply(
+        self,
+        conversation_uid: str,
+        *,
+        since: datetime | None = None,
+        exclude_texts: Sequence[str] = (),
+    ) -> str | None:
+        """查找本轮最近一条无 `tool_calls` 的纯正文助手消息；未命中返回 `None`。"""
+        ...
 
 
 @runtime_checkable
@@ -159,6 +259,11 @@ FrameTransform = Callable[
     SseEventFrame | None | Awaitable[SseEventFrame | None],
 ]
 
+FrameConsumer = Callable[
+    [SseEventFrame],
+    Awaitable[None] | None,
+]
+
 TaskEventListener = Callable[
     [str, SseEventFrame],
     Awaitable[None],
@@ -170,9 +275,16 @@ __all__ = [
     "AuditSink",
     "CredentialProvider",
     "DeliveryMessagePort",
+    "EmptyReplyFallbackPort",
+    "FrameConsumer",
     "FrameTransform",
+    "PreparedTurn",
     "SummaryPort",
     "TaskEventListener",
     "TaskLedgerPort",
+    "ToolResultPairingPort",
+    "TurnContextLoader",
     "TurnHistoryPort",
+    "TurnLoadRequest",
+    "TurnRunOutcome",
 ]

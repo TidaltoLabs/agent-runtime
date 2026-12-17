@@ -48,15 +48,31 @@ from tidaltolabs.agent_runtime.hitl_store import (
     InMemoryHitlDraftStore,
     RedisHitlDraftStore,
 )
+from tidaltolabs.agent_runtime.mapper import (
+    EventToFrameMapper,
+    map_finish_reason,
+    to_protocol_chart,
+    to_protocol_table,
+    to_protocol_task_card,
+    to_protocol_usage,
+)
 from tidaltolabs.agent_runtime.ports import (
     CredentialProvider,
     DeliveryMessagePort,
+    EmptyReplyFallbackPort,
+    FrameConsumer,
     FrameTransform,
+    PreparedTurn,
     SummaryPort,
     TaskEventListener,
     TaskLedgerPort,
+    ToolResultPairingPort,
+    TurnContextLoader,
     TurnHistoryPort,
+    TurnLoadRequest,
+    TurnRunOutcome,
 )
+from tidaltolabs.agent_runtime.runner import CanonicalHistoryLoader, TurnRunner
 from tidaltolabs.agent_runtime.scheduler import (
     InMemoryScheduleStore,
     JobTriggerFn,
@@ -76,7 +92,7 @@ from tidaltolabs.agent_runtime.stores import (
     TaskLedgerStore,
 )
 
-__version__ = "1.0.0b9"
+__version__ = "1.0.0b10"
 
 __all__ = [
     "__version__",
@@ -88,12 +104,16 @@ __all__ = [
     "AuditSink",
     "AuditStore",
     "BackgroundTaskPool",
+    "CanonicalHistoryLoader",
     "ConversationAccessError",
     "ConversationAdminPort",
     "ConversationRecord",
     "ConversationStore",
     "CredentialProvider",
     "DeliveryMessagePort",
+    "EmptyReplyFallbackPort",
+    "EventToFrameMapper",
+    "FrameConsumer",
     "FrameTransform",
     "HitlDraft",
     "HitlDraftStore",
@@ -106,6 +126,7 @@ __all__ = [
     "InMemoryTaskLedgerStore",
     "JobTriggerFn",
     "LocalFsArtifactStore",
+    "PreparedTurn",
     "RedisDispatchPayloadStore",
     "RedisHitlDraftStore",
     "RedisStreamBroker",
@@ -126,16 +147,26 @@ __all__ = [
     "TaskEventListener",
     "TaskLedgerPort",
     "TaskLedgerStore",
+    "ToolResultPairingPort",
+    "TurnContextLoader",
     "TurnHistoryPort",
     "TurnLifecycleCoordinator",
+    "TurnLoadRequest",
+    "TurnRunOutcome",
+    "TurnRunner",
     "build_scoped_object_key",
     "canonical_to_history_dicts",
     "compute_next_cron_run",
     "frames_to_sse_with_heartbeat",
     "llm_messages_to_canonical",
+    "map_finish_reason",
     "sanitize_tool_audit",
     "sanitize_turn_audit",
     "stringify_principal",
+    "to_protocol_chart",
+    "to_protocol_table",
+    "to_protocol_task_card",
+    "to_protocol_usage",
     "validate_cron_expr",
     "validate_object_key",
 ]

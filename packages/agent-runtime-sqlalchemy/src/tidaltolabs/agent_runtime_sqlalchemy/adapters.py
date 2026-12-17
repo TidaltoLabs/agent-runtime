@@ -8,7 +8,7 @@ import weakref
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
-from typing import Any, cast
+from typing import Any, Protocol, cast
 
 from sqlalchemy import ColumnElement, CursorResult, RowMapping, Table, and_, delete, func, select, update
 from tidaltolabs.agent_core import TextSanitizer
@@ -53,6 +53,21 @@ def _as_utc_req(value: Any) -> datetime:
     return _as_utc(value) or _utc_now()
 
 
+def _adapt_dt_for_column(
+    col: Any,
+    dt: datetime | None,
+    *,
+    naive_utc: bool | None = None,
+) -> datetime | None:
+    """按目标 SQLAlchemy 列的 `timezone` 声明自动适配 naive / aware UTC 时间。"""
+    if dt is None:
+        return None
+    aware = dt.replace(tzinfo=timezone.utc) if dt.tzinfo is None else dt.astimezone(timezone.utc)
+    has_tz = bool(getattr(getattr(col, "type", None), "timezone", False))
+    use_naive = (not has_tz) if naive_utc is None else bool(naive_utc)
+    return aware.replace(tzinfo=None) if use_naive else aware
+
+
 def _resolve_sa_table(table_or_model: Any) -> Table:
     if isinstance(table_or_model, Table):
         return table_or_model
@@ -60,6 +75,45 @@ def _resolve_sa_table(table_or_model: Any) -> Table:
     if isinstance(raw_tbl, Table):
         return raw_tbl
     raise TypeError(f"无法从 {table_or_model!r} 解析 SQLAlchemy Table 对象。")
+
+
+@dataclass(frozen=True, slots=True)
+class ParentJoinSpec:
+    """声明式父子外键关联规格（支持仅存 `conversation_id` FK 而无冗余字符串键的存量表）。"""
+
+    parent_table: Any
+    fk_column: str
+    parent_pk_column: str = "id"
+    conversation_uid_column: str = "conversation_uid"
+    user_id_column: str | None = None
+    owner_codec: Callable[[Any], Any] | None = None
+
+    @property
+    def sa_table(self) -> Table:
+        """解析并返回父表的 SQLAlchemy Table 对象。"""
+        return _resolve_sa_table(self.parent_table)
+
+    def encode_owner(self, value: Any) -> Any:
+        """使用属主编码器转换 `user_id` / `owner_id` 值；未配置时原样返回。"""
+        if value is None:
+            return None
+        return self.owner_codec(value) if self.owner_codec is not None else value
+
+
+async def _resolve_parent_pk(
+    db: DbExecutor,
+    pj: ParentJoinSpec,
+    conversation_uid: str,
+    *,
+    user_id: str | int | None = None,
+) -> Any | None:
+    """根据外部业务会话 UID（可选叠加属主校验）查询父表主键，用于子表插入自动回填外键。"""
+    ptbl = pj.sa_table
+    conds: list[ColumnElement[bool]] = [ptbl.c[pj.conversation_uid_column] == conversation_uid]
+    if user_id is not None and pj.user_id_column and pj.user_id_column in ptbl.c:
+        conds.append(ptbl.c[pj.user_id_column] == pj.encode_owner(user_id))
+    stmt = select(ptbl.c[pj.parent_pk_column]).where(and_(*conds)).limit(1)
+    return (await db.execute(stmt)).scalar_one_or_none()
 
 
 @dataclass(frozen=True, slots=True)
@@ -75,6 +129,8 @@ class TableMappingSpec:
     base_where: Sequence[ColumnElement[bool]] = ()
     fixed_values: Mapping[str, Any] = field(default_factory=dict)
     legacy_guard_source_aliases: Mapping[str, str] = field(default_factory=dict)
+    naive_utc: bool | None = None
+    parent_join: ParentJoinSpec | None = None
 
     @property
     def sa_table(self) -> Table:
@@ -108,6 +164,14 @@ class TableMappingSpec:
         if value is None:
             return None
         return self.owner_codec(value) if self.owner_codec is not None else value
+
+    def encode_datetime(self, logical: str, dt: datetime | None) -> datetime | None:
+        """按映射目标列的 `timezone` 声明编码 datetime（无列时默认返回 aware UTC）。"""
+        if dt is None:
+            return None
+        if not self.has_col(logical):
+            return _adapt_dt_for_column(None, dt, naive_utc=False if self.naive_utc is None else self.naive_utc)
+        return _adapt_dt_for_column(self.col(logical), dt, naive_utc=self.naive_utc)
 
     def encode_status(self, status: str) -> str:
         return self.status_to_db.get(status, status)
@@ -198,7 +262,7 @@ class MappedSqlConversationStore:
                 if m.has_col("metadata") and metadata is not None:
                     upd_values[m.col_name("metadata")] = dict(metadata)
                 if m.has_col("updated_at"):
-                    upd_values[m.col_name("updated_at")] = now
+                    upd_values[m.col_name("updated_at")] = m.encode_datetime("updated_at", now)
                 if upd_values:
                     await db.execute(
                         update(tbl)
@@ -218,8 +282,8 @@ class MappedSqlConversationStore:
                 m.put_optional(ins_values, "rolling_summary", None)
                 m.put_optional(ins_values, "message_count", 0)
                 m.put_optional(ins_values, "metadata", dict(metadata or {}))
-                m.put_optional(ins_values, "created_at", now)
-                m.put_optional(ins_values, "updated_at", now)
+                m.put_optional(ins_values, "created_at", m.encode_datetime("created_at", now))
+                m.put_optional(ins_values, "updated_at", m.encode_datetime("updated_at", now))
                 await db.execute(tbl.insert().values(**ins_values))
             fresh = (await db.execute(stmt)).mappings().one()
             return self._row_to_record(fresh)
@@ -285,7 +349,7 @@ class MappedSqlConversationStore:
                 return None
             values: dict[str, Any] = {}
             if m.has_col("updated_at"):
-                values[m.col_name("updated_at")] = _utc_now()
+                values[m.col_name("updated_at")] = m.encode_datetime("updated_at", _utc_now())
             if title is not None and m.has_col("title"):
                 values[m.col_name("title")] = title
             if group_name is not None and m.has_col("group_name"):
@@ -331,7 +395,7 @@ class MappedSqlConversationStore:
 
 
 class MappedSqlTaskLedgerStore:
-    """模式 A 异步任务账本适配器（实现 TaskLedgerPort，支持扁平产物列或 JSON artifact 列）。"""
+    """模式 A 异步任务账本适配器（实现 TaskLedgerPort，支持扁平产物列、外键 JOIN、时间戳与属主校验）。"""
 
     _TERMINAL_LOGICAL: frozenset[str] = frozenset({"succeeded", "failed", "cancelled", "interrupted", "expired"})
 
@@ -353,6 +417,7 @@ class MappedSqlTaskLedgerStore:
             artifact = ArtifactRef.model_validate(m.get_val(row, "artifact"))
         elif m.has_col("storage_key") and m.get_val(row, "storage_key"):
             uid = str(m.get_val(row, "task_uid"))
+            flat_exp = _as_utc(m.get_val(row, "expires_at")) if m.has_col("expires_at") else None
             artifact = ArtifactRef(
                 artifact_uid=uid,
                 filename=str(m.get_val(row, "file_name") or f"{uid}.bin") if m.has_col("file_name") else f"{uid}.bin",
@@ -363,19 +428,21 @@ class MappedSqlTaskLedgerStore:
                 ),
                 size_bytes=int(m.get_val(row, "file_size_bytes") or 0) if m.has_col("file_size_bytes") else 0,
                 storage_key=str(m.get_val(row, "storage_key")),
+                expires_at=flat_exp,
             )
 
+        conv_raw = m.get_val(row, "conversation_uid") if m.has_col("conversation_uid") else None
+        if conv_raw is None and "_parent_conv_uid" in row:
+            conv_raw = row["_parent_conv_uid"]
         owner_raw = m.get_val(row, "owner_id") if m.has_col("owner_id") else None
+        if owner_raw is None and "_parent_user_id" in row:
+            owner_raw = row["_parent_user_id"]
         return AsyncTaskRecord(
             task_uid=str(m.get_val(row, "task_uid")),
             task_type=str(m.get_val(row, "task_type")),
             title=str(m.get_val(row, "title") or ""),
             status=cast(TaskStatus, logical_status),
-            conversation_uid=(
-                str(m.get_val(row, "conversation_uid"))
-                if m.has_col("conversation_uid") and m.get_val(row, "conversation_uid") is not None
-                else None
-            ),
+            conversation_uid=str(conv_raw) if conv_raw is not None else None,
             owner_id=str(owner_raw) if owner_raw is not None and str(owner_raw) != "" else None,
             worker_id=(
                 str(m.get_val(row, "worker_id"))
@@ -402,6 +469,55 @@ class MappedSqlTaskLedgerStore:
         all_clauses = [*self._m.base_where, *clauses]
         return and_(*all_clauses) if len(all_clauses) > 1 else all_clauses[0]
 
+    def _has_parent_owner_col(self) -> bool:
+        pj = self._m.parent_join
+        return (
+            pj is not None
+            and pj.fk_column in self._m.sa_table.c
+            and pj.user_id_column is not None
+            and bool(pj.user_id_column)
+            and pj.user_id_column in pj.sa_table.c
+        )
+
+    def _owner_unverifiable(self, owner_id: str | int | None) -> bool:
+        return owner_id is not None and not self._m.has_col("owner_id") and not self._has_parent_owner_col()
+
+    def _owner_filter_clauses(
+        self,
+        owner_id: str | int | None,
+        *,
+        for_update: bool = False,
+    ) -> list[ColumnElement[bool]]:
+        m = self._m
+        if owner_id is None:
+            return []
+        if m.has_col("owner_id"):
+            return [m.col("owner_id") == m.encode_owner(owner_id)]
+        if self._has_parent_owner_col():
+            pj = m.parent_join
+            assert pj is not None and pj.user_id_column is not None
+            ptbl = pj.sa_table
+            encoded_owner = pj.encode_owner(owner_id)
+            if for_update:
+                subq = select(ptbl.c[pj.parent_pk_column]).where(ptbl.c[pj.user_id_column] == encoded_owner)
+                return [m.sa_table.c[pj.fk_column].in_(subq)]
+            return [ptbl.c[pj.user_id_column] == encoded_owner]
+        return []
+
+    def _select_stmt(self) -> Any:
+        m = self._m
+        tbl = m.sa_table
+        pj = m.parent_join
+        if pj is not None and pj.fk_column in tbl.c:
+            ptbl = pj.sa_table
+            cols: list[Any] = [tbl, ptbl.c[pj.conversation_uid_column].label("_parent_conv_uid")]
+            if pj.user_id_column and pj.user_id_column in ptbl.c:
+                cols.append(ptbl.c[pj.user_id_column].label("_parent_user_id"))
+            return select(*cols).select_from(
+                tbl.outerjoin(ptbl, tbl.c[pj.fk_column] == ptbl.c[pj.parent_pk_column])
+            )
+        return select(tbl)
+
     async def create_task(self, record: AsyncTaskRecord) -> AsyncTaskRecord:
         m = self._m
         tbl = m.sa_table
@@ -425,24 +541,53 @@ class MappedSqlTaskLedgerStore:
             "artifact",
             record.artifact.model_dump(by_alias=True, mode="json") if record.artifact else None,
         )
-        m.put_optional(values, "created_at", _as_utc(record.created_at) or now)
-        m.put_optional(values, "updated_at", _as_utc(record.updated_at) or now)
+        m.put_optional(values, "created_at", m.encode_datetime("created_at", _as_utc(record.created_at) or now))
+        m.put_optional(values, "updated_at", m.encode_datetime("updated_at", _as_utc(record.updated_at) or now))
+        if record.status == "running":
+            m.put_optional(values, "started_at", m.encode_datetime("started_at", now))
+        if record.artifact is not None and record.artifact.expires_at is not None:
+            m.put_optional(values, "expires_at", m.encode_datetime("expires_at", record.artifact.expires_at))
 
         async def _op(db: DbExecutor) -> AsyncTaskRecord:
+            pj = m.parent_join
+            if pj is not None and pj.fk_column in tbl.c and pj.fk_column not in values:
+                if record.conversation_uid:
+                    fk_val = await _resolve_parent_pk(
+                        db,
+                        pj,
+                        record.conversation_uid,
+                        user_id=record.owner_id if record.owner_id not in (None, "") else None,
+                    )
+                    if fk_val is not None:
+                        values[pj.fk_column] = fk_val
+                    elif tbl.c[pj.fk_column].nullable is False:
+                        raise KeyError(f"无法为任务解析父会话外键 {record.conversation_uid!r}")
+                elif tbl.c[pj.fk_column].nullable is False:
+                    raise KeyError("任务缺少 conversation_uid，无法解析非空父会话外键")
             await db.execute(tbl.insert().values(**values))
             fresh = (
-                await db.execute(select(tbl).where(self._where_with_base(m.col("task_uid") == record.task_uid)))
+                await db.execute(self._select_stmt().where(self._where_with_base(m.col("task_uid") == record.task_uid)))
             ).mappings().one()
             return self._row_to_task(fresh)
 
         return await self._sp.run_write(_op)
 
-    async def get_task(self, task_uid: str) -> AsyncTaskRecord | None:
+    async def get_task(
+        self,
+        task_uid: str,
+        *,
+        owner_id: str | int | None = None,
+    ) -> AsyncTaskRecord | None:
         m = self._m
-        tbl = m.sa_table
+        if self._owner_unverifiable(owner_id):
+            return None
+        conds: list[ColumnElement[bool]] = [
+            m.col("task_uid") == task_uid,
+            *self._owner_filter_clauses(owner_id, for_update=False),
+        ]
         async with self._sp.read_session() as db:
             row = (
-                await db.execute(select(tbl).where(self._where_with_base(m.col("task_uid") == task_uid)))
+                await db.execute(self._select_stmt().where(self._where_with_base(*conds)))
             ).mappings().first()
         return self._row_to_task(row) if row is not None else None
 
@@ -456,14 +601,19 @@ class MappedSqlTaskLedgerStore:
     ) -> list[AsyncTaskRecord]:
         m = self._m
         tbl = m.sa_table
+        pj = m.parent_join
+        if self._owner_unverifiable(owner_id):
+            return []
         conds: list[ColumnElement[bool]] = []
-        if conversation_uid is not None and m.has_col("conversation_uid"):
-            conds.append(m.col("conversation_uid") == conversation_uid)
-        if owner_id is not None and m.has_col("owner_id"):
-            conds.append(m.col("owner_id") == m.encode_owner(owner_id))
+        if conversation_uid is not None:
+            if m.has_col("conversation_uid"):
+                conds.append(m.col("conversation_uid") == conversation_uid)
+            elif pj is not None and pj.fk_column in tbl.c:
+                conds.append(pj.sa_table.c[pj.conversation_uid_column] == conversation_uid)
+        conds.extend(self._owner_filter_clauses(owner_id, for_update=False))
         if status is not None:
             conds.append(m.col("status") == m.encode_status(status))
-        stmt = select(tbl)
+        stmt = self._select_stmt()
         all_conds = [*m.base_where, *conds]
         if all_conds:
             stmt = stmt.where(and_(*all_conds))
@@ -482,21 +632,32 @@ class MappedSqlTaskLedgerStore:
         stage: str | None = None,
         progress_pct: int | None = None,
         summary_payload: dict[str, Any] | None = None,
+        owner_id: str | int | None = None,
     ) -> AsyncTaskRecord:
         m = self._m
         tbl = m.sa_table
+        if self._owner_unverifiable(owner_id):
+            raise KeyError(f"任务不存在或无权操作: {task_uid}")
+        owner_select_conds = self._owner_filter_clauses(owner_id, for_update=False)
+        owner_update_conds = self._owner_filter_clauses(owner_id, for_update=True)
 
         async def _op(db: DbExecutor) -> AsyncTaskRecord:
-            stmt = select(tbl).where(self._where_with_base(m.col("task_uid") == task_uid))
+            stmt = self._select_stmt().where(self._where_with_base(m.col("task_uid") == task_uid, *owner_select_conds))
             existing = (await db.execute(stmt)).mappings().first()
             if existing is None:
-                raise KeyError(f"任务不存在: {task_uid}")
+                raise KeyError(f"任务不存在或无权操作: {task_uid}")
             current = self._row_to_task(existing)
             if current.status in self._TERMINAL_LOGICAL:
                 return current
+            now = _utc_now()
             values: dict[str, Any] = {}
             if status is not None:
                 values[m.col_name("status")] = m.encode_status(status)
+                if status == "running" and m.has_col("started_at"):
+                    values[m.col_name("started_at")] = func.coalesce(
+                        m.col("started_at"),
+                        m.encode_datetime("started_at", now),
+                    )
             if stage is not None and m.has_col("stage"):
                 values[m.col_name("stage")] = stage
             if progress_pct is not None and m.has_col("progress_pct"):
@@ -506,7 +667,7 @@ class MappedSqlTaskLedgerStore:
                 merged.update(summary_payload)
                 values[m.col_name("summary_payload")] = merged
             if m.has_col("updated_at"):
-                values[m.col_name("updated_at")] = _utc_now()
+                values[m.col_name("updated_at")] = m.encode_datetime("updated_at", now)
             if values:
                 await db.execute(
                     update(tbl)
@@ -514,6 +675,7 @@ class MappedSqlTaskLedgerStore:
                         self._where_with_base(
                             m.col("task_uid") == task_uid,
                             m.col("status").in_(self._active_db_statuses()),
+                            *owner_update_conds,
                         )
                     )
                     .values(**values)
@@ -529,18 +691,24 @@ class MappedSqlTaskLedgerStore:
         *,
         artifact: ArtifactRef | None = None,
         summary_payload: dict[str, Any] | None = None,
+        owner_id: str | int | None = None,
     ) -> AsyncTaskRecord:
         m = self._m
         tbl = m.sa_table
+        if self._owner_unverifiable(owner_id):
+            raise KeyError(f"任务不存在或无权操作: {task_uid}")
+        owner_select_conds = self._owner_filter_clauses(owner_id, for_update=False)
+        owner_update_conds = self._owner_filter_clauses(owner_id, for_update=True)
 
         async def _op(db: DbExecutor) -> AsyncTaskRecord:
-            stmt = select(tbl).where(self._where_with_base(m.col("task_uid") == task_uid))
+            stmt = self._select_stmt().where(self._where_with_base(m.col("task_uid") == task_uid, *owner_select_conds))
             existing = (await db.execute(stmt)).mappings().first()
             if existing is None:
-                raise KeyError(f"任务不存在: {task_uid}")
+                raise KeyError(f"任务不存在或无权操作: {task_uid}")
             current = self._row_to_task(existing)
             if current.status in self._TERMINAL_LOGICAL:
                 return current
+            now = _utc_now()
             values: dict[str, Any] = {m.col_name("status"): m.encode_status("succeeded")}
             if m.has_col("progress_pct"):
                 values[m.col_name("progress_pct")] = 100
@@ -557,18 +725,23 @@ class MappedSqlTaskLedgerStore:
                     values[m.col_name("file_mime")] = artifact.mime_type
                 if m.has_col("file_size_bytes"):
                     values[m.col_name("file_size_bytes")] = artifact.size_bytes
+                if m.has_col("expires_at") and artifact.expires_at is not None:
+                    values[m.col_name("expires_at")] = m.encode_datetime("expires_at", artifact.expires_at)
             if summary_payload and m.has_col("summary_payload"):
                 merged = dict(current.summary_payload)
                 merged.update(summary_payload)
                 values[m.col_name("summary_payload")] = merged
+            if m.has_col("finished_at"):
+                values[m.col_name("finished_at")] = m.encode_datetime("finished_at", now)
             if m.has_col("updated_at"):
-                values[m.col_name("updated_at")] = _utc_now()
+                values[m.col_name("updated_at")] = m.encode_datetime("updated_at", now)
             await db.execute(
                 update(tbl)
                 .where(
                     self._where_with_base(
                         m.col("task_uid") == task_uid,
                         m.col("status").in_(self._active_db_statuses()),
+                        *owner_update_conds,
                     )
                 )
                 .values(**values)
@@ -584,31 +757,40 @@ class MappedSqlTaskLedgerStore:
         *,
         error_message: str,
         status: TaskStatus = "failed",
+        owner_id: str | int | None = None,
     ) -> AsyncTaskRecord:
         m = self._m
         tbl = m.sa_table
+        if self._owner_unverifiable(owner_id):
+            raise KeyError(f"任务不存在或无权操作: {task_uid}")
+        owner_select_conds = self._owner_filter_clauses(owner_id, for_update=False)
+        owner_update_conds = self._owner_filter_clauses(owner_id, for_update=True)
 
         async def _op(db: DbExecutor) -> AsyncTaskRecord:
-            stmt = select(tbl).where(self._where_with_base(m.col("task_uid") == task_uid))
+            stmt = self._select_stmt().where(self._where_with_base(m.col("task_uid") == task_uid, *owner_select_conds))
             existing = (await db.execute(stmt)).mappings().first()
             if existing is None:
-                raise KeyError(f"任务不存在: {task_uid}")
+                raise KeyError(f"任务不存在或无权操作: {task_uid}")
             current = self._row_to_task(existing)
             if current.status in self._TERMINAL_LOGICAL:
                 return current
+            now = _utc_now()
             values: dict[str, Any] = {m.col_name("status"): m.encode_status(status)}
             if status == "interrupted" and m.has_col("stage") and m.encode_status("interrupted") == "failed":
                 values[m.col_name("stage")] = "interrupted"
             if m.has_col("error_message"):
                 values[m.col_name("error_message")] = error_message
+            if m.has_col("finished_at"):
+                values[m.col_name("finished_at")] = m.encode_datetime("finished_at", now)
             if m.has_col("updated_at"):
-                values[m.col_name("updated_at")] = _utc_now()
+                values[m.col_name("updated_at")] = m.encode_datetime("updated_at", now)
             await db.execute(
                 update(tbl)
                 .where(
                     self._where_with_base(
                         m.col("task_uid") == task_uid,
                         m.col("status").in_(self._active_db_statuses()),
+                        *owner_update_conds,
                     )
                 )
                 .values(**values)
@@ -621,6 +803,7 @@ class MappedSqlTaskLedgerStore:
     async def mark_interrupted_running_tasks(self, *, worker_id: str | None = None) -> int:
         m = self._m
         tbl = m.sa_table
+        now = _utc_now()
         conds: list[ColumnElement[bool]] = [m.col("status").in_(self._active_db_statuses())]
         if worker_id is not None and m.has_col("worker_id"):
             conds.append(m.col("worker_id") == worker_id)
@@ -629,8 +812,10 @@ class MappedSqlTaskLedgerStore:
             values[m.col_name("error_message")] = func.coalesce(
                 m.col("error_message"), "服务重启或主动停止导致任务中断"
             )
+        if m.has_col("finished_at"):
+            values[m.col_name("finished_at")] = m.encode_datetime("finished_at", now)
         if m.has_col("updated_at"):
-            values[m.col_name("updated_at")] = _utc_now()
+            values[m.col_name("updated_at")] = m.encode_datetime("updated_at", now)
 
         async def _op(db: DbExecutor) -> int:
             res = cast(
@@ -643,7 +828,7 @@ class MappedSqlTaskLedgerStore:
 
 
 class MappedSqlToolAuditStore:
-    """模式 A 工具调用审计适配器（面向已有工具审计表的宿主）。"""
+    """模式 A 工具调用审计适配器（支持单表直存与 ParentJoinSpec 父表外键关联）。"""
 
     def __init__(
         self,
@@ -659,12 +844,16 @@ class MappedSqlToolAuditStore:
     def _row_to_tool(self, row: RowMapping) -> ToolAuditRecord:
         m = self._m
         raw_status = m.get_val(row, "status") or ("ok" if m.get_val(row, "ok", True) else "error")
+        conv_uid = m.get_val(row, "conversation_uid") if m.has_col("conversation_uid") else None
+        if conv_uid is None and "_parent_conv_uid" in row:
+            conv_uid = row["_parent_conv_uid"]
+        user_val = m.get_val(row, "user_id") if m.has_col("user_id") else row.get("_parent_user_id", "")
         return ToolAuditRecord(
             audit_uid=str(m.get_val(row, "audit_uid") or f"aud_{uuid.uuid4().hex[:10]}"),
             run_id=str(m.get_val(row, "run_id")),
-            conversation_uid=str(m.get_val(row, "conversation_uid") or ""),
+            conversation_uid=str(conv_uid or ""),
             message_uid=m.opt_str(row, "message_uid"),
-            user_id=str(m.get_val(row, "user_id")),
+            user_id=str(user_val or ""),
             mode=str(m.get_val(row, "mode") or "default"),
             step_id=str(m.get_val(row, "step_id") or "") if m.has_col("step_id") else "",
             parent_step_id=m.opt_str(row, "parent_step_id"),
@@ -694,10 +883,10 @@ class MappedSqlToolAuditStore:
         values: dict[str, Any] = {
             **m.fixed_values,
             m.col_name("run_id"): cleaned.run_id,
-            m.col_name("user_id"): m.encode_owner(cleaned.user_id),
             m.col_name("mode"): cleaned.mode,
             m.col_name("tool_name"): cleaned.tool_name,
         }
+        m.put_optional(values, "user_id", m.encode_owner(cleaned.user_id))
         optional_fields: dict[str, Any] = {
             "audit_uid": cleaned.audit_uid,
             "conversation_uid": cleaned.conversation_uid,
@@ -719,12 +908,27 @@ class MappedSqlToolAuditStore:
             "args_summary": dict(cleaned.args_summary),
             "result_summary": dict(cleaned.result_summary),
             "metadata": dict(cleaned.metadata),
-            "created_at": _as_utc_req(cleaned.created_at),
+            "created_at": m.encode_datetime("created_at", _as_utc_req(cleaned.created_at)),
         }
         for logical, val in optional_fields.items():
             m.put_optional(values, logical, val)
 
         async def _op(db: DbExecutor) -> ToolAuditRecord:
+            pj = m.parent_join
+            if pj is not None and pj.fk_column in tbl.c and pj.fk_column not in values:
+                if cleaned.conversation_uid:
+                    fk_val = await _resolve_parent_pk(
+                        db,
+                        pj,
+                        cleaned.conversation_uid,
+                        user_id=cleaned.user_id or None,
+                    )
+                    if fk_val is not None:
+                        values[pj.fk_column] = fk_val
+                    elif tbl.c[pj.fk_column].nullable is False:
+                        raise KeyError(f"无法为工具审计解析父会话外键: {cleaned.conversation_uid!r}")
+                elif tbl.c[pj.fk_column].nullable is False:
+                    raise KeyError("工具审计缺少 conversation_uid，无法解析非空父会话外键")
             await db.execute(tbl.insert().values(**values))
             return cleaned
 
@@ -743,18 +947,41 @@ class MappedSqlToolAuditStore:
     ) -> list[ToolAuditRecord]:
         m = self._m
         tbl = m.sa_table
+        pj = m.parent_join
+        use_join = pj is not None and pj.fk_column in tbl.c
+
+        if use_join:
+            assert pj is not None
+            ptbl = pj.sa_table
+            cols: list[Any] = [tbl, ptbl.c[pj.conversation_uid_column].label("_parent_conv_uid")]
+            if pj.user_id_column and pj.user_id_column in ptbl.c:
+                cols.append(ptbl.c[pj.user_id_column].label("_parent_user_id"))
+            stmt = select(*cols).select_from(
+                tbl.outerjoin(ptbl, tbl.c[pj.fk_column] == ptbl.c[pj.parent_pk_column])
+            )
+        else:
+            ptbl = tbl
+            stmt = select(tbl)
+
         conds: list[ColumnElement[bool]] = [*m.base_where]
-        if user_id is not None and m.has_col("user_id"):
-            conds.append(m.col("user_id") == m.encode_owner(user_id))
-        if conversation_uid is not None and m.has_col("conversation_uid"):
-            conds.append(m.col("conversation_uid") == conversation_uid)
+        if user_id is not None:
+            if m.has_col("user_id"):
+                conds.append(m.col("user_id") == m.encode_owner(user_id))
+            elif use_join and pj is not None and pj.user_id_column and pj.user_id_column in ptbl.c:
+                conds.append(ptbl.c[pj.user_id_column] == pj.encode_owner(user_id))
+            else:
+                return []
+        if conversation_uid is not None:
+            if m.has_col("conversation_uid"):
+                conds.append(m.col("conversation_uid") == conversation_uid)
+            elif use_join and pj is not None:
+                conds.append(ptbl.c[pj.conversation_uid_column] == conversation_uid)
         if run_id is not None and m.has_col("run_id"):
             conds.append(m.col("run_id") == run_id)
         if mode is not None and m.has_col("mode"):
             conds.append(m.col("mode") == mode)
         if status is not None and m.has_col("status"):
             conds.append(m.col("status") == str(status))
-        stmt = select(tbl)
         if conds:
             stmt = stmt.where(and_(*conds))
         if m.has_col("created_at"):
@@ -766,7 +993,7 @@ class MappedSqlToolAuditStore:
 
 
 class EmbeddedJsonAuditStore:
-    """模式 B：将 TurnAuditRecord 内嵌写入/读出宿主既有表的 JSONB 列（如 message.evidence['turn_audit']）。"""
+    """模式 B：将 TurnAuditRecord 内嵌写入/读出宿主既有表的 JSONB 列（支持主键、`base_where` 与外键关联）。"""
 
     def __init__(
         self,
@@ -780,6 +1007,12 @@ class EmbeddedJsonAuditStore:
         user_id_column: str | None = None,
         mode_column: str | None = "mode",
         created_at_column: str | None = "created_at",
+        primary_key_column: str = "id",
+        base_where: Sequence[ColumnElement[bool]] = (),
+        by_alias: bool = True,
+        before_write_json: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
+        parent_join: ParentJoinSpec | None = None,
+        naive_utc: bool | None = None,
         owner_codec: Callable[[Any], Any] | None = None,
         legacy_guard_source_aliases: Mapping[str, str] | None = None,
         sanitizer: TextSanitizer | None = None,
@@ -794,10 +1027,22 @@ class EmbeddedJsonAuditStore:
         self._user_col = user_id_column
         self._mode_col = mode_column
         self._created_col = created_at_column
+        self._pk_col = primary_key_column
+        self._base_where = tuple(base_where)
+        self._by_alias = bool(by_alias)
+        self._before_write_json = before_write_json
+        self._parent_join = parent_join
+        self._naive_utc = naive_utc
         self._owner_codec = owner_codec
         self._legacy_aliases = dict(legacy_guard_source_aliases or {})
         self._sanitizer = sanitizer or TextSanitizer()
         self._post_sanitizer = post_sanitizer
+
+    def adapt_datetime(self, col_name: str, dt: datetime | None) -> datetime | None:
+        """按目标列 `timezone` 属性适配 datetime（列不存在且未显式指定 `naive_utc` 时默认返回 aware UTC）。"""
+        if col_name not in self._tbl.c:
+            return _adapt_dt_for_column(None, dt, naive_utc=False if self._naive_utc is None else self._naive_utc)
+        return _adapt_dt_for_column(self._tbl.c[col_name], dt, naive_utc=self._naive_utc)
 
     def _coerce_guard_source(self, raw: Any) -> Any:
         norm = normalize_guard_source(raw)
@@ -823,26 +1068,45 @@ class EmbeddedJsonAuditStore:
         raw_phase = data.get("phase")
         if raw_phase is not None and not (isinstance(raw_phase, str) and is_turn_phase(raw_phase)):
             data["phase"] = None
+        if "_parent_conv_uid" in row and row["_parent_conv_uid"] is not None:
+            existing_conv = data.get("conversation_uid") or data.get("conversationUid") or data.get("conversationId")
+            if not str(existing_conv or "").strip():
+                data.pop("conversationId", None)
+                data.pop("conversationUid", None)
+                data["conversation_uid"] = str(row["_parent_conv_uid"])
         return TurnAuditRecord.model_validate(data)
 
     async def record_turn_audit(self, record: TurnAuditRecord) -> TurnAuditRecord:
         cleaned = sanitize_turn_audit(record, self._sanitizer, post_sanitizer=self._post_sanitizer)
-        dumped = cleaned.model_dump(by_alias=True, mode="json")
+        dumped = cleaned.model_dump(by_alias=self._by_alias, mode="json")
         tbl = self._tbl
 
         async def _op(db: DbExecutor) -> TurnAuditRecord:
-            row = (
-                await db.execute(select(tbl).where(tbl.c[self._run_id_col] == cleaned.run_id))
-            ).mappings().first()
+            conds: list[ColumnElement[bool]] = [tbl.c[self._run_id_col] == cleaned.run_id, *self._base_where]
+            sel = select(tbl).where(and_(*conds))
+            order_cols: list[Any] = []
+            if self._created_col and self._created_col in tbl.c:
+                order_cols.append(tbl.c[self._created_col].desc())
+            if self._pk_col in tbl.c:
+                order_cols.append(tbl.c[self._pk_col].desc())
+            if order_cols:
+                sel = sel.order_by(*order_cols)
+            row = (await db.execute(sel.limit(1))).mappings().first()
             if row is not None:
                 bag = dict(row[self._json_col] or {})
                 if self._nested_key:
                     bag[self._nested_key] = dumped
                 else:
                     bag.update(dumped)
+                if self._before_write_json is not None:
+                    bag = dict(self._before_write_json(bag))
+                if self._pk_col in tbl.c and self._pk_col in row:
+                    upd_where: ColumnElement[bool] = tbl.c[self._pk_col] == row[self._pk_col]
+                else:
+                    upd_where = and_(*conds)
                 await db.execute(
                     update(tbl)
-                    .where(tbl.c[self._run_id_col] == cleaned.run_id)
+                    .where(upd_where)
                     .values(**{self._json_col: bag})
                 )
             return cleaned
@@ -860,19 +1124,48 @@ class EmbeddedJsonAuditStore:
         offset: int = 0,
     ) -> list[TurnAuditRecord]:
         tbl = self._tbl
-        conds: list[ColumnElement[bool]] = []
-        if user_id is not None and self._user_col and self._user_col in tbl.c:
-            val = self._owner_codec(user_id) if self._owner_codec else user_id
-            conds.append(tbl.c[self._user_col] == val)
-        if conversation_uid is not None and self._conv_col and self._conv_col in tbl.c:
-            conds.append(tbl.c[self._conv_col] == conversation_uid)
+        pj = self._parent_join
+        use_join = pj is not None and pj.fk_column in tbl.c
+
+        if use_join:
+            assert pj is not None
+            ptbl = pj.sa_table
+            stmt = select(tbl, ptbl.c[pj.conversation_uid_column].label("_parent_conv_uid")).select_from(
+                tbl.outerjoin(ptbl, tbl.c[pj.fk_column] == ptbl.c[pj.parent_pk_column])
+            )
+        else:
+            ptbl = tbl
+            stmt = select(tbl)
+
+        conds: list[ColumnElement[bool]] = [*self._base_where]
+        sql_filtered_user = False
+        sql_filtered_conv = False
+        if user_id is not None:
+            if self._user_col and self._user_col in tbl.c:
+                val = self._owner_codec(user_id) if self._owner_codec else user_id
+                conds.append(tbl.c[self._user_col] == val)
+                sql_filtered_user = True
+            elif use_join and pj is not None and pj.user_id_column and pj.user_id_column in ptbl.c:
+                conds.append(ptbl.c[pj.user_id_column] == pj.encode_owner(user_id))
+                sql_filtered_user = True
+        if conversation_uid is not None:
+            if self._conv_col and self._conv_col in tbl.c:
+                conds.append(tbl.c[self._conv_col] == conversation_uid)
+                sql_filtered_conv = True
+            elif use_join and pj is not None:
+                conds.append(ptbl.c[pj.conversation_uid_column] == conversation_uid)
+                sql_filtered_conv = True
         if mode is not None and self._mode_col and self._mode_col in tbl.c:
             conds.append(tbl.c[self._mode_col] == mode)
-        stmt = select(tbl)
         if conds:
             stmt = stmt.where(and_(*conds))
+        order_cols: list[Any] = []
         if self._created_col and self._created_col in tbl.c:
-            stmt = stmt.order_by(tbl.c[self._created_col].desc())
+            order_cols.append(tbl.c[self._created_col].desc())
+        if self._pk_col in tbl.c:
+            order_cols.append(tbl.c[self._pk_col].desc())
+        if order_cols:
+            stmt = stmt.order_by(*order_cols)
         async with self._sp.read_session() as db:
             rows = (await db.execute(stmt.limit(max(limit + offset, 500)))).mappings().all()
 
@@ -881,9 +1174,9 @@ class EmbeddedJsonAuditStore:
             rec = self._decode_payload(row)
             if rec is None:
                 continue
-            if user_id is not None and str(rec.user_id) != str(user_id):
+            if user_id is not None and not sql_filtered_user and str(rec.user_id) != str(user_id):
                 continue
-            if conversation_uid is not None and rec.conversation_uid != conversation_uid:
+            if conversation_uid is not None and not sql_filtered_conv and rec.conversation_uid != conversation_uid:
                 continue
             if mode is not None and rec.mode != mode:
                 continue
@@ -891,6 +1184,100 @@ class EmbeddedJsonAuditStore:
                 continue
             results.append(rec)
         return results[offset : offset + limit]
+
+
+class _TurnAuditSubStore(Protocol):
+    async def record_turn_audit(self, record: TurnAuditRecord) -> TurnAuditRecord: ...
+
+    async def list_turn_audits(
+        self,
+        *,
+        user_id: str | int | None = None,
+        conversation_uid: str | None = None,
+        mode: str | None = None,
+        status: TurnAuditStatus | str | None = None,
+        limit: int = 50,
+        offset: int = 0,
+    ) -> list[TurnAuditRecord]: ...
+
+
+class _ToolAuditSubStore(Protocol):
+    async def record_tool_audit(self, record: ToolAuditRecord) -> ToolAuditRecord: ...
+
+    async def list_tool_audits(
+        self,
+        *,
+        user_id: str | int | None = None,
+        conversation_uid: str | None = None,
+        run_id: str | None = None,
+        mode: str | None = None,
+        status: ToolAuditStatus | str | None = None,
+        limit: int = 50,
+        offset: int = 0,
+    ) -> list[ToolAuditRecord]: ...
+
+
+class CompositeAuditStore:
+    """组合审计门面：将 TurnAudit（如 EmbeddedJsonAuditStore）与 ToolAudit 合成为标准 AuditStore。"""
+
+    def __init__(
+        self,
+        *,
+        turn_store: _TurnAuditSubStore,
+        tool_store: _ToolAuditSubStore,
+    ) -> None:
+        self._turn_store = turn_store
+        self._tool_store = tool_store
+
+    async def record_turn_audit(self, record: TurnAuditRecord) -> TurnAuditRecord:
+        """委托底层轮次审计适配器写入单条轮次审计记录。"""
+        return await self._turn_store.record_turn_audit(record)
+
+    async def record_tool_audit(self, record: ToolAuditRecord) -> ToolAuditRecord:
+        """委托底层工具审计适配器写入单条工具审计记录。"""
+        return await self._tool_store.record_tool_audit(record)
+
+    async def list_turn_audits(
+        self,
+        *,
+        user_id: str | int | None = None,
+        conversation_uid: str | None = None,
+        mode: str | None = None,
+        status: TurnAuditStatus | str | None = None,
+        limit: int = 50,
+        offset: int = 0,
+    ) -> list[TurnAuditRecord]:
+        """委托底层轮次审计适配器分页查询轮次审计列表。"""
+        return await self._turn_store.list_turn_audits(
+            user_id=user_id,
+            conversation_uid=conversation_uid,
+            mode=mode,
+            status=status,
+            limit=limit,
+            offset=offset,
+        )
+
+    async def list_tool_audits(
+        self,
+        *,
+        user_id: str | int | None = None,
+        conversation_uid: str | None = None,
+        run_id: str | None = None,
+        mode: str | None = None,
+        status: ToolAuditStatus | str | None = None,
+        limit: int = 50,
+        offset: int = 0,
+    ) -> list[ToolAuditRecord]:
+        """委托底层工具审计适配器分页查询工具审计列表。"""
+        return await self._tool_store.list_tool_audits(
+            user_id=user_id,
+            conversation_uid=conversation_uid,
+            run_id=run_id,
+            mode=mode,
+            status=status,
+            limit=limit,
+            offset=offset,
+        )
 
 
 class MessageCodecAdapter:
@@ -907,6 +1294,7 @@ class MessageCodecAdapter:
         seq_column: str = "seq",
         active_where: Sequence[ColumnElement[bool]] = (),
         conversation_key_codec: Callable[[str], Any] | None = None,
+        naive_utc: bool | None = None,
     ) -> None:
         self._sp = coerce_session_provider(session_provider)
         self._tbl = _resolve_sa_table(table)
@@ -916,7 +1304,14 @@ class MessageCodecAdapter:
         self._seq_col = seq_column
         self._active_where = tuple(active_where)
         self._conv_key_codec = conversation_key_codec
+        self._naive_utc = naive_utc
         self._locks: weakref.WeakValueDictionary[str, asyncio.Lock] = weakref.WeakValueDictionary()
+
+    def adapt_datetime(self, col_name: str, dt: datetime | None) -> datetime | None:
+        """按目标消息表列的 `timezone` 声明自动适配 naive / aware UTC 时间（缺省列按 aware UTC 处理）。"""
+        if col_name not in self._tbl.c:
+            return _adapt_dt_for_column(None, dt, naive_utc=False if self._naive_utc is None else self._naive_utc)
+        return _adapt_dt_for_column(self._tbl.c[col_name], dt, naive_utc=self._naive_utc)
 
     def _conv_lock(self, conversation_uid: str) -> asyncio.Lock:
         lock = self._locks.get(conversation_uid)
@@ -1013,10 +1408,12 @@ class MessageCodecAdapter:
 
 
 __all__ = [
+    "CompositeAuditStore",
     "EmbeddedJsonAuditStore",
     "MappedSqlConversationStore",
     "MappedSqlTaskLedgerStore",
     "MappedSqlToolAuditStore",
     "MessageCodecAdapter",
+    "ParentJoinSpec",
     "TableMappingSpec",
 ]

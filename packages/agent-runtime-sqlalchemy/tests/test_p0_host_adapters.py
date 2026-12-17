@@ -1,0 +1,534 @@
+"""存量表 4 处 P0 硬伤修复、ParentJoinSpec、CompositeAuditStore 与契约测试。"""
+
+from __future__ import annotations
+
+from datetime import datetime, timedelta, timezone
+from typing import Any
+
+import pytest
+from sqlalchemy import JSON, BigInteger, Column, DateTime, ForeignKey, Integer, MetaData, String, Table, select
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
+from tidaltolabs.agent_protocol import (
+    ArtifactRef,
+    AsyncTaskRecord,
+    ToolAuditRecord,
+    TurnAuditRecord,
+)
+from tidaltolabs.agent_runtime.testing import verify_audit_store_contract
+
+from tidaltolabs.agent_runtime_sqlalchemy import (
+    CompositeAuditStore,
+    EmbeddedJsonAuditStore,
+    MappedSqlTaskLedgerStore,
+    MappedSqlToolAuditStore,
+    ParentJoinSpec,
+    TableMappingSpec,
+)
+
+
+def _build_legacy_pg_like_schema(md: MetaData) -> tuple[Table, Table, Table, Table]:
+    """构建模拟存量业务库表（含 DateTime(timezone=False)、BigInt FK、role=user/assistant 同 run_id 多行）。"""
+    t_conv = Table(
+        "t_ai_conversation",
+        md,
+        Column("id", Integer, primary_key=True, autoincrement=True),
+        Column("conversation_uid", String(64), nullable=False, unique=True),
+        Column("user_id", BigInteger, nullable=False),
+    )
+    t_msg = Table(
+        "t_ai_message",
+        md,
+        Column("id", Integer, primary_key=True, autoincrement=True),
+        Column("conversation_id", Integer, ForeignKey("t_ai_conversation.id"), nullable=False),
+        Column("run_id", String(64), nullable=False),
+        Column("role", String(16), nullable=False),
+        Column("evidence", JSON, nullable=True),
+        Column("created_at", DateTime(timezone=False), nullable=False),
+    )
+    t_tool = Table(
+        "t_ai_tool_audit",
+        md,
+        Column("id", Integer, primary_key=True, autoincrement=True),
+        Column("conversation_id", Integer, ForeignKey("t_ai_conversation.id"), nullable=False),
+        Column("audit_uid", String(64), nullable=False),
+        Column("run_id", String(64), nullable=False),
+        Column("mode", String(32), nullable=False),
+        Column("tool_name", String(64), nullable=False),
+        Column("ok", Integer, nullable=False),
+        Column("status", String(32), nullable=False),
+        Column("created_at", DateTime(timezone=False), nullable=False),
+    )
+    t_task = Table(
+        "t_ai_async_task",
+        md,
+        Column("id", Integer, primary_key=True, autoincrement=True),
+        Column("task_uid", String(64), nullable=False, unique=True),
+        Column("task_type", String(64), nullable=False),
+        Column("title", String(128), nullable=False),
+        Column("status", String(32), nullable=False),
+        Column("owner_id", BigInteger, nullable=False),
+        Column("conversation_id", Integer, ForeignKey("t_ai_conversation.id"), nullable=True),
+        Column("stage", String(64), nullable=True),
+        Column("progress_pct", Integer, nullable=False, default=0),
+        Column("storage_key", String(256), nullable=True),
+        Column("file_name", String(128), nullable=True),
+        Column("file_mime", String(64), nullable=True),
+        Column("file_size_bytes", Integer, nullable=True),
+        Column("error_message", String(256), nullable=True),
+        Column("started_at", DateTime(timezone=False), nullable=True),
+        Column("finished_at", DateTime(timezone=False), nullable=True),
+        Column("expires_at", DateTime(timezone=False), nullable=True),
+        Column("created_at", DateTime(timezone=False), nullable=False),
+        Column("updated_at", DateTime(timezone=False), nullable=False),
+    )
+    return t_conv, t_msg, t_tool, t_task
+
+
+async def test_embedded_json_multi_row_safety_parent_join_and_composite_contract() -> None:
+    """验证 EmbeddedJsonAuditStore 同 run_id 多行零误覆写、ParentJoinSpec JOIN、by_alias 与 CompositeAuditStore。"""
+    md = MetaData()
+    t_conv, t_msg, t_tool, _t_task = _build_legacy_pg_like_schema(md)
+
+    engine = create_async_engine("sqlite+aiosqlite:///:memory:")
+    async with engine.begin() as conn:
+        await conn.run_sync(md.create_all)
+
+    sf = async_sessionmaker(engine, expire_on_commit=False, class_=AsyncSession)
+    pj_msg = ParentJoinSpec(
+        parent_table=t_conv,
+        fk_column="conversation_id",
+        parent_pk_column="id",
+        conversation_uid_column="conversation_uid",
+        user_id_column="user_id",
+        owner_codec=int,
+    )
+
+    now_naive = datetime.now(timezone.utc).replace(tzinfo=None)
+    async with sf() as session:
+        async with session.begin():
+            await session.execute(t_conv.insert().values(id=10, conversation_uid="conv_u1", user_id=1001))
+            await session.execute(t_conv.insert().values(id=20, conversation_uid="conv_u2", user_id=1002))
+            # 同一 run_id 存在 user 与 assistant 两行；user 在前，assistant 已有 charts 不能被抹掉
+            await session.execute(
+                t_msg.insert().values(
+                    id=1,
+                    conversation_id=10,
+                    run_id="run_same",
+                    role="user",
+                    evidence={"question": "hi"},
+                    created_at=now_naive,
+                )
+            )
+            await session.execute(
+                t_msg.insert().values(
+                    id=2,
+                    conversation_id=10,
+                    run_id="run_same",
+                    role="assistant",
+                    evidence={"charts": [{"id": "c1"}]},
+                    created_at=now_naive,
+                )
+            )
+
+    cropped_seen: list[dict[str, Any]] = []
+
+    def _crop(bag: dict[str, Any]) -> dict[str, Any]:
+        cropped_seen.append(dict(bag))
+        bag["cropped"] = True
+        return bag
+
+    turn_store = EmbeddedJsonAuditStore(
+        sf,
+        table=t_msg,
+        json_column="evidence",
+        nested_key="turn_audit",
+        conversation_uid_column=None,
+        base_where=[t_msg.c.role == "assistant"],
+        primary_key_column="id",
+        by_alias=False,
+        before_write_json=_crop,
+        parent_join=pj_msg,
+    )
+    tool_store = MappedSqlToolAuditStore(
+        sf,
+        TableMappingSpec(
+            table=t_tool,
+            owner_codec=int,
+            parent_join=pj_msg,
+        ),
+    )
+    composite = CompositeAuditStore(turn_store=turn_store, tool_store=tool_store)
+
+    # 1. 写入同一 run_id 的 TurnAuditRecord：只能命中 id=2 assistant 行且保留 charts，绝不污染 id=1 user 行
+    await composite.record_turn_audit(
+        TurnAuditRecord(
+            run_id="run_same",
+            conversation_uid="conv_u1",
+            user_id="1001",
+            mode="ops",
+            status="succeeded",
+            finish_reason="stop",
+            phase="done",
+            total_steps=2,
+        )
+    )
+    async with sf() as session:
+        user_ev = (await session.execute(select(t_msg.c.evidence).where(t_msg.c.id == 1))).scalar_one()
+        asst_ev = (await session.execute(select(t_msg.c.evidence).where(t_msg.c.id == 2))).scalar_one()
+    assert user_ev == {"question": "hi"}
+    assert asst_ev["charts"] == [{"id": "c1"}]
+    assert asst_ev["cropped"] is True
+    # by_alias=False 使用 snake_case 键名
+    assert "run_id" in asst_ev["turn_audit"] and "runId" not in asst_ev["turn_audit"]
+    assert len(cropped_seen) == 1
+
+    # 2. 通过 ParentJoinSpec SQL JOIN 进行租户与会话隔离查询
+    u1_turns = await composite.list_turn_audits(user_id=1001, conversation_uid="conv_u1")
+    u2_turns = await composite.list_turn_audits(user_id=1002, conversation_uid="conv_u1")
+    assert len(u1_turns) == 1 and u1_turns[0].run_id == "run_same"
+    assert u2_turns == []
+
+    # 3. MappedSqlToolAuditStore 通过 ParentJoinSpec 自动回填 conversation_id FK 并查询
+    await composite.record_tool_audit(
+        ToolAuditRecord(
+            audit_uid="aud_pj_1",
+            run_id="run_same",
+            conversation_uid="conv_u1",
+            user_id="1001",
+            mode="ops",
+            step_id="s1",
+            phase="act_tools",
+            tool_name="sql_query",
+            status="ok",
+            ok=True,
+        )
+    )
+    tools_u1 = await composite.list_tool_audits(user_id=1001, conversation_uid="conv_u1")
+    tools_u2 = await composite.list_tool_audits(user_id=1002, conversation_uid="conv_u1")
+    assert len(tools_u1) == 1 and tools_u1[0].conversation_uid == "conv_u1"
+    assert tools_u2 == []
+
+    # 4. 预先插入一条会话与 assistant 消息后验证 CompositeAuditStore 的写入与读取闭环
+    async with sf() as session:
+        async with session.begin():
+            await session.execute(t_conv.insert().values(id=30, conversation_uid="conv_contract_test", user_id=2001))
+            await session.execute(
+                t_msg.insert().values(
+                    id=3,
+                    conversation_id=30,
+                    run_id="run_contract_test",
+                    role="assistant",
+                    evidence={},
+                    created_at=now_naive,
+                )
+            )
+    await composite.record_turn_audit(
+        TurnAuditRecord(
+            run_id="run_contract_test",
+            conversation_uid="conv_contract_test",
+            user_id="2001",
+            mode="default",
+        )
+    )
+    assert len(await composite.list_turn_audits(user_id=2001, conversation_uid="conv_contract_test")) == 1
+    await engine.dispose()
+
+
+async def test_naive_datetime_task_ledger_timestamps_and_owner_isolation() -> None:
+    """验证 DateTime(timezone=False) 自动 naive UTC 适配、TaskLedger 生命周期时间戳及方法级 owner_id 校验。"""
+    md = MetaData()
+    t_conv, _t_msg, _t_tool, t_task = _build_legacy_pg_like_schema(md)
+
+    engine = create_async_engine("sqlite+aiosqlite:///:memory:")
+    async with engine.begin() as conn:
+        await conn.run_sync(md.create_all)
+
+    sf = async_sessionmaker(engine, expire_on_commit=False, class_=AsyncSession)
+    pj = ParentJoinSpec(
+        parent_table=t_conv,
+        fk_column="conversation_id",
+        parent_pk_column="id",
+        conversation_uid_column="conversation_uid",
+        user_id_column="user_id",
+        owner_codec=int,
+    )
+    async with sf() as session:
+        async with session.begin():
+            await session.execute(t_conv.insert().values(id=1, conversation_uid="conv_tsk_1", user_id=42))
+
+    spec = TableMappingSpec(table=t_task, owner_codec=int, parent_join=pj)
+    ledger = MappedSqlTaskLedgerStore(sf, spec)
+
+    rec = AsyncTaskRecord(
+        task_uid="tsk_p0_1",
+        task_type="export_excel",
+        title="导出明细",
+        status="queued",
+        conversation_uid="conv_tsk_1",
+        owner_id="42",
+    )
+    created = await ledger.create_task(rec)
+    assert created.conversation_uid == "conv_tsk_1"
+
+    # 测试 get_task / update_task_progress / complete_task 的 owner_id 属主校验
+    assert await ledger.get_task("tsk_p0_1", owner_id=42) is not None
+    assert await ledger.get_task("tsk_p0_1", owner_id=999) is None
+
+    with pytest.raises(KeyError):
+        await ledger.update_task_progress("tsk_p0_1", progress_pct=10, owner_id=999)
+
+    await ledger.update_task_progress("tsk_p0_1", status="running", progress_pct=35, owner_id=42)
+    exp_at = datetime.now(timezone.utc) + timedelta(days=3)
+    done = await ledger.complete_task(
+        "tsk_p0_1",
+        artifact=ArtifactRef(
+            artifact_uid="art_1",
+            filename="out.xlsx",
+            mime_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            size_bytes=1024,
+            storage_key="k/out.xlsx",
+            expires_at=exp_at,
+        ),
+        owner_id=42,
+    )
+    assert done.status == "succeeded"
+    assert done.artifact is not None and done.artifact.expires_at is not None
+
+    # 验证底层 DateTime(timezone=False) 行中实际写入的是 naive datetime 且 started_at/finished_at/expires_at 均已落库
+    async with sf() as session:
+        row = (await session.execute(select(t_task).where(t_task.c.task_uid == "tsk_p0_1"))).mappings().one()
+    assert row["started_at"] is not None and row["started_at"].tzinfo is None
+    assert row["finished_at"] is not None and row["finished_at"].tzinfo is None
+    assert row["expires_at"] is not None and row["expires_at"].tzinfo is None
+    assert row["created_at"].tzinfo is None
+    assert row["updated_at"].tzinfo is None
+
+    # 测试 fail_task 更新 finished_at 与 owner_id 隔离
+    rec2 = AsyncTaskRecord(
+        task_uid="tsk_p0_2",
+        task_type="export_pdf",
+        title="导出PDF",
+        status="running",
+        conversation_uid="conv_tsk_1",
+        owner_id="42",
+    )
+    await ledger.create_task(rec2)
+    with pytest.raises(KeyError):
+        await ledger.fail_task("tsk_p0_2", error_message="err", owner_id=999)
+    await ledger.fail_task("tsk_p0_2", error_message="渲染失败", owner_id=42)
+    async with sf() as session:
+        row2 = (await session.execute(select(t_task).where(t_task.c.task_uid == "tsk_p0_2"))).mappings().one()
+    assert row2["started_at"] is not None
+    assert row2["finished_at"] is not None
+
+    # 验证 CompositeAuditStore 通过 verify_audit_store_contract（搭配标准 SqlAlchemyStoreSuite turn_store）
+    from tidaltolabs.agent_runtime_sqlalchemy import SqlAlchemyStoreSuite
+
+    suite = SqlAlchemyStoreSuite.from_engine(engine, table_prefix="cmp_")
+    await suite.upgrade_schema()
+    comp = CompositeAuditStore(turn_store=suite.audits, tool_store=suite.audits)
+    await verify_audit_store_contract(comp, user_id="u_cmp")
+
+    await engine.dispose()
+
+
+async def test_parent_join_owner_isolation_fail_closed_and_non_nullable_fk_guards() -> None:
+    """验证无子表 owner_id 时通过 ParentJoinSpec 过滤/fail-closed、跨租户 FK 拒写及空 conversation_uid 回填。"""
+    md = MetaData()
+    t_conv = Table(
+        "conv_p",
+        md,
+        Column("id", Integer, primary_key=True, autoincrement=True),
+        Column("conversation_uid", String(64), nullable=False, unique=True),
+        Column("user_id", BigInteger, nullable=False),
+    )
+    t_conv_no_user = Table(
+        "conv_no_user",
+        md,
+        Column("id", Integer, primary_key=True, autoincrement=True),
+        Column("conversation_uid", String(64), nullable=False, unique=True),
+    )
+    # 任务子表无 owner_id 列，仅通过 conversation_id NOT NULL 关联父表
+    t_task_child = Table(
+        "task_child",
+        md,
+        Column("id", Integer, primary_key=True, autoincrement=True),
+        Column("task_uid", String(64), nullable=False, unique=True),
+        Column("task_type", String(32), nullable=False),
+        Column("title", String(128), nullable=False),
+        Column("status", String(32), nullable=False),
+        Column("conversation_id", Integer, ForeignKey("conv_p.id"), nullable=False),
+        Column("progress_pct", Integer, nullable=False, default=0),
+        Column("created_at", DateTime(timezone=False), nullable=False),
+        Column("updated_at", DateTime(timezone=False), nullable=False),
+    )
+    t_tool_plain = Table(
+        "tool_plain",
+        md,
+        Column("id", Integer, primary_key=True, autoincrement=True),
+        Column("conversation_id", Integer, ForeignKey("conv_no_user.id"), nullable=False),
+        Column("audit_uid", String(64), nullable=False),
+        Column("run_id", String(64), nullable=False),
+        Column("mode", String(32), nullable=False),
+        Column("tool_name", String(64), nullable=False),
+        Column("ok", Integer, nullable=False),
+        Column("status", String(32), nullable=False),
+        Column("created_at", DateTime(timezone=False), nullable=False),
+    )
+    t_msg_empty_conv = Table(
+        "msg_empty_conv",
+        md,
+        Column("id", Integer, primary_key=True, autoincrement=True),
+        Column("conversation_id", Integer, ForeignKey("conv_p.id"), nullable=False),
+        Column("run_id", String(64), nullable=False),
+        Column("evidence", JSON, nullable=True),
+        Column("created_at", DateTime(timezone=False), nullable=False),
+    )
+
+    engine = create_async_engine("sqlite+aiosqlite:///:memory:")
+    async with engine.begin() as conn:
+        await conn.run_sync(md.create_all)
+    sf = async_sessionmaker(engine, expire_on_commit=False, class_=AsyncSession)
+    async with sf() as session:
+        async with session.begin():
+            await session.execute(t_conv.insert().values(id=1, conversation_uid="c_u1", user_id=101))
+            await session.execute(t_conv.insert().values(id=2, conversation_uid="c_u2", user_id=202))
+            await session.execute(t_conv_no_user.insert().values(id=1, conversation_uid="c_nouser"))
+            await session.execute(
+                t_msg_empty_conv.insert().values(
+                    id=1,
+                    conversation_id=1,
+                    run_id="r_empty_conv",
+                    evidence={
+                        "turn_audit": {
+                            "runId": "r_empty_conv",
+                            "conversationUid": "",
+                            "userId": "101",
+                            "mode": "default",
+                        }
+                    },
+                    created_at=datetime.now(timezone.utc).replace(tzinfo=None),
+                )
+            )
+
+    # 1. 子表无 owner_id 时通过 ParentJoinSpec(user_id_column="user_id") 完成读写属主隔离与回填
+    pj_user = ParentJoinSpec(
+        parent_table=t_conv,
+        fk_column="conversation_id",
+        parent_pk_column="id",
+        conversation_uid_column="conversation_uid",
+        user_id_column="user_id",
+        owner_codec=int,
+    )
+    ledger_pj = MappedSqlTaskLedgerStore(sf, TableMappingSpec(table=t_task_child, parent_join=pj_user))
+
+    # 1a. 非空 FK 下 conversation_uid 为空或 owner_id 与父表归属不匹配均直接抛出 KeyError
+    with pytest.raises(KeyError):
+        await ledger_pj.create_task(
+            AsyncTaskRecord(
+                task_uid="t_missing_conv",
+                task_type="pdf",
+                title="x",
+                status="queued",
+                conversation_uid=None,
+            )
+        )
+    with pytest.raises(KeyError):
+        await ledger_pj.create_task(
+            AsyncTaskRecord(
+                task_uid="t_cross_tenant",
+                task_type="pdf",
+                title="x",
+                status="queued",
+                conversation_uid="c_u1",
+                owner_id="202",
+            )
+        )
+
+    created = await ledger_pj.create_task(
+        AsyncTaskRecord(
+            task_uid="t_pj_ok",
+            task_type="pdf",
+            title="导出",
+            status="queued",
+            conversation_uid="c_u1",
+            owner_id="101",
+        )
+    )
+    assert created.owner_id == "101"
+    assert await ledger_pj.get_task("t_pj_ok", owner_id=101) is not None
+    assert await ledger_pj.get_task("t_pj_ok", owner_id=202) is None
+    assert len(await ledger_pj.list_tasks(owner_id=101)) == 1
+    assert await ledger_pj.list_tasks(owner_id=202) == []
+
+    with pytest.raises(KeyError):
+        await ledger_pj.update_task_progress("t_pj_ok", status="running", progress_pct=20, owner_id=202)
+    with pytest.raises(KeyError):
+        await ledger_pj.complete_task("t_pj_ok", owner_id=202)
+    with pytest.raises(KeyError):
+        await ledger_pj.fail_task("t_pj_ok", error_message="denied", owner_id=202)
+    await ledger_pj.update_task_progress("t_pj_ok", status="running", progress_pct=50, owner_id=101)
+    done = await ledger_pj.complete_task("t_pj_ok", owner_id=101)
+    assert done.status == "succeeded" and done.owner_id == "101"
+
+    # 2. 子表与父表均无 owner/user_id 列时必须 fail-closed
+    pj_no_user = ParentJoinSpec(
+        parent_table=t_conv_no_user,
+        fk_column="conversation_id",
+        parent_pk_column="id",
+        conversation_uid_column="conversation_uid",
+    )
+    ledger_unverifiable = MappedSqlTaskLedgerStore(sf, TableMappingSpec(table=t_task_child, parent_join=pj_no_user))
+    assert await ledger_unverifiable.get_task("t_pj_ok", owner_id=101) is None
+    assert await ledger_unverifiable.list_tasks(owner_id=101) == []
+    with pytest.raises(KeyError):
+        await ledger_unverifiable.update_task_progress("t_pj_ok", progress_pct=60, owner_id=101)
+    with pytest.raises(KeyError):
+        await ledger_unverifiable.complete_task("t_pj_ok", owner_id=101)
+    with pytest.raises(KeyError):
+        await ledger_unverifiable.fail_task("t_pj_ok", error_message="err", owner_id=101)
+
+    tool_unverifiable = MappedSqlToolAuditStore(sf, TableMappingSpec(table=t_tool_plain, parent_join=pj_no_user))
+    with pytest.raises(KeyError):
+        await tool_unverifiable.record_tool_audit(
+            ToolAuditRecord(
+                audit_uid="aud_no_conv",
+                run_id="r1",
+                conversation_uid="",
+                user_id="101",
+                mode="default",
+                phase="act_tools",
+                tool_name="sql",
+                status="ok",
+                ok=True,
+            )
+        )
+    await tool_unverifiable.record_tool_audit(
+        ToolAuditRecord(
+            audit_uid="aud_ok",
+            run_id="r1",
+            conversation_uid="c_nouser",
+            user_id="101",
+            mode="default",
+            phase="act_tools",
+            tool_name="sql",
+            status="ok",
+            ok=True,
+        )
+    )
+    assert await tool_unverifiable.list_tool_audits(user_id=101) == []
+    assert len(await tool_unverifiable.list_tool_audits(conversation_uid="c_nouser")) == 1
+
+    # 3. EmbeddedJsonAuditStore 在 JSON 含空 conversation_uid 时仍能从父表回填，且缺省列 adapt_datetime 返回 aware UTC
+    emb = EmbeddedJsonAuditStore(
+        sf,
+        table=t_msg_empty_conv,
+        conversation_uid_column=None,
+        parent_join=pj_user,
+    )
+    turns = await emb.list_turn_audits(user_id=101)
+    assert len(turns) == 1 and turns[0].conversation_uid == "c_u1"
+    missing_col_dt = emb.adapt_datetime("not_exists_col", datetime(2026, 1, 1, 12, 0, 0))
+    assert missing_col_dt is not None and missing_col_dt.tzinfo == timezone.utc
+
+    await engine.dispose()

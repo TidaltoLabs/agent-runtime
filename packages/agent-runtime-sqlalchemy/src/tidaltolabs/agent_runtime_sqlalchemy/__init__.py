@@ -1,11 +1,13 @@
 """Agent Runtime SQLAlchemy 2.0 持久化契合包（三模式自有表同构适配 + 可裁剪规范套表 + Alembic 守卫）。"""
 
 from tidaltolabs.agent_runtime_sqlalchemy.adapters import (
+    CompositeAuditStore,
     EmbeddedJsonAuditStore,
     MappedSqlConversationStore,
     MappedSqlTaskLedgerStore,
     MappedSqlToolAuditStore,
     MessageCodecAdapter,
+    ParentJoinSpec,
     TableMappingSpec,
 )
 from tidaltolabs.agent_runtime_sqlalchemy.alembic_guard import (
@@ -42,7 +44,7 @@ from tidaltolabs.agent_runtime_sqlalchemy.tables import (
     validate_table_prefix,
 )
 
-__version__ = "1.0.0b9"
+__version__ = "1.0.0b10"
 
 __all__ = [
     "__version__",
@@ -51,6 +53,7 @@ __all__ = [
     "AgentTableBundle",
     "AlembicIncludeObject",
     "BoundSessionProvider",
+    "CompositeAuditStore",
     "DbExecutor",
     "EmbeddedJsonAuditStore",
     "EngineSessionProvider",
@@ -58,6 +61,7 @@ __all__ = [
     "MappedSqlTaskLedgerStore",
     "MappedSqlToolAuditStore",
     "MessageCodecAdapter",
+    "ParentJoinSpec",
     "SessionFactoryProvider",
     "SessionProvider",
     "SqlAlchemyAuditStore",
