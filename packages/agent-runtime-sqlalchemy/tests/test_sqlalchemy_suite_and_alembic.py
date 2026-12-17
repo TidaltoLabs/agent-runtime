@@ -27,14 +27,14 @@ from tidaltolabs.agent_protocol import (
     ToolAuditRecord,
     TurnAuditRecord,
 )
-
 from tidaltolabs.agent_runtime import (
     AgentSessionService,
     InMemoryArtifactStore,
     InMemoryRunBroker,
     ScheduledJobRecord,
 )
-from tidaltolabs.agent_runtime.sqlalchemy import (
+
+from tidaltolabs.agent_runtime_sqlalchemy import (
     AGENT_SCHEMA_LATEST_VERSION,
     AGENT_TABLE_SUFFIXES,
     SqlAlchemyStoreSuite,

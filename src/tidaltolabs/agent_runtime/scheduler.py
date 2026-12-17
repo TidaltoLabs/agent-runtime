@@ -97,34 +97,105 @@ def compute_next_cron_run(
     after: datetime,
     tz_name: str = "UTC",
 ) -> datetime:
-    """计算 5 段标准 Cron（分 时 日 月 周，支持指定时区）在 `after` 之后的下一次 UTC 触发时间。"""
+    """计算 5 段标准 Cron（分 时 日 月 周，支持指定时区）在 `after` 之后的下一次 UTC 触发时间（字段跳进算法）。"""
     mins, hours, doms, months, dows, dom_wildcard, dow_wildcard = _parse_and_validate_cron(
         cron_expr, tz_name
     )
+    sorted_mins = sorted(mins)
+    sorted_hours = sorted(hours)
+    sorted_months = sorted(months)
+    min_hour = sorted_hours[0]
+    min_min = sorted_mins[0]
 
     tz = ZoneInfo(tz_name)
     aware_after = after.replace(tzinfo=timezone.utc) if after.tzinfo is None else after
-    cur = aware_after.astimezone(tz).replace(second=0, microsecond=0) + timedelta(minutes=1)
+    local_cur = aware_after.astimezone(tz).replace(second=0, microsecond=0) + timedelta(minutes=1)
+    max_year = local_cur.year + 5
 
-    # 最多向后推演 4 年（覆盖闰年 2 月 29 日场景）
-    limit_minutes = 4 * 366 * 24 * 60
-    for _ in range(limit_minutes):
-        # Python weekday() 为 周一=0..周日=6，转为标准 Cron 周日=0、周一=1..周六=6
-        cron_dow = (cur.weekday() + 1) % 7
-        if cur.month in months and cur.hour in hours and cur.minute in mins:
-            dom_match = cur.day in doms
-            dow_match = cron_dow in dows
-            if dom_wildcard and dow_wildcard:
-                day_ok = True
-            elif dom_wildcard:
-                day_ok = dow_match
-            elif dow_wildcard:
-                day_ok = dom_match
+    # 基于 月 -> 日 -> 时 -> 分 字段跳进推演，最多数十次迭代覆盖闰年 2 月 29 日
+    year, month, day = local_cur.year, local_cur.month, local_cur.day
+    hour, minute = local_cur.hour, local_cur.minute
+    while year <= max_year:
+        if month not in months:
+            next_months = [m for m in sorted_months if m > month]
+            if next_months:
+                month = next_months[0]
             else:
-                day_ok = dom_match or dow_match
-            if day_ok:
-                return cur.astimezone(timezone.utc)
-        cur += timedelta(minutes=1)
+                year += 1
+                month = sorted_months[0]
+            day, hour, minute = 1, min_hour, min_min
+            continue
+
+        try:
+            cur_date = datetime(year, month, day, tzinfo=tz).date()
+        except ValueError:
+            # 当月无该日（如 2 月 30 日），跳进至下月 1 日
+            if month == 12:
+                year += 1
+                month = 1
+            else:
+                month += 1
+            day, hour, minute = 1, min_hour, min_min
+            continue
+
+        cron_dow = (cur_date.weekday() + 1) % 7
+        dom_match = day in doms
+        dow_match = cron_dow in dows
+        if dom_wildcard and dow_wildcard:
+            day_ok = True
+        elif dom_wildcard:
+            day_ok = dow_match
+        elif dow_wildcard:
+            day_ok = dom_match
+        else:
+            day_ok = dom_match or dow_match
+
+        if not day_ok:
+            next_date = cur_date + timedelta(days=1)
+            year, month, day = next_date.year, next_date.month, next_date.day
+            hour, minute = min_hour, min_min
+            continue
+
+        if hour not in hours:
+            next_hours = [h for h in sorted_hours if h > hour]
+            if next_hours:
+                hour = next_hours[0]
+                minute = min_min
+            else:
+                next_date = cur_date + timedelta(days=1)
+                year, month, day = next_date.year, next_date.month, next_date.day
+                hour, minute = min_hour, min_min
+            continue
+
+        if minute not in mins:
+            next_mins = [m for m in sorted_mins if m > minute]
+            if next_mins:
+                minute = next_mins[0]
+            else:
+                next_hours = [h for h in sorted_hours if h > hour]
+                if next_hours:
+                    hour = next_hours[0]
+                    minute = min_min
+                else:
+                    next_date = cur_date + timedelta(days=1)
+                    year, month, day = next_date.year, next_date.month, next_date.day
+                    hour, minute = min_hour, min_min
+            continue
+
+        candidate = datetime(year, month, day, hour, minute, tzinfo=tz)
+        # 跳过夏令时回拨/缺失导致的异常本地时间（非合法往返时间点）
+        utc_dt = candidate.astimezone(timezone.utc)
+        if utc_dt > aware_after:
+            return utc_dt
+        minute += 1
+        if minute >= 60:
+            minute = 0
+            hour += 1
+            if hour >= 24:
+                next_date = cur_date + timedelta(days=1)
+                year, month, day = next_date.year, next_date.month, next_date.day
+                hour = 0
+
     raise ValueError(f"无法在 4 年窗口内推导出下一次 Cron 触发时间: {cron_expr!r}")
 
 

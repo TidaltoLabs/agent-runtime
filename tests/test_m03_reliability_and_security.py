@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import json
-import logging
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable
 from datetime import datetime, timedelta, timezone
@@ -13,12 +12,6 @@ from typing import Any
 
 import httpx
 import pytest
-from alembic.autogenerate import compare_metadata
-from alembic.runtime.migration import MigrationContext
-from fastapi import FastAPI, Request
-from sqlalchemy import Integer, String, create_engine, inspect
-from sqlalchemy.ext.asyncio import create_async_engine
-from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 from tidaltolabs.agent_core import (
     AgentContext,
     AgentRuntimeApp,
@@ -49,7 +42,6 @@ from tidaltolabs.agent_protocol import (
 
 from tidaltolabs.agent_runtime import (
     AgentSessionService,
-    ArtifactSecurityError,
     AsyncJobManager,
     ConversationAccessError,
     InMemoryArtifactStore,
@@ -65,15 +57,7 @@ from tidaltolabs.agent_runtime import (
     compute_next_cron_run,
     validate_cron_expr,
 )
-from tidaltolabs.agent_runtime.fastapi import RequestUser, create_fastapi_router
 from tidaltolabs.agent_runtime.service import _canonical_to_history_dicts
-from tidaltolabs.agent_runtime.sqlalchemy import (
-    AGENT_SCHEMA_LATEST_VERSION,
-    SqlAlchemyStoreSuite,
-    make_alembic_include_object,
-    render_agent_schema_sql,
-    upgrade_agent_schema,
-)
 
 
 def _sse_response(chunks: list[dict[str, object]]) -> httpx.Response:
@@ -122,22 +106,6 @@ async def test_recent_messages_and_owner_override_protection() -> None:
 
     with pytest.raises(ConversationAccessError):
         await mem.create_conversation("c_long", user_id="u2")
-
-    engine = create_async_engine("sqlite+aiosqlite:///:memory:")
-    suite = SqlAlchemyStoreSuite.from_engine(engine)
-    await suite.upgrade_schema()
-    await suite.conversations.create_conversation("sa_long", user_id="u1")
-    await suite.conversations.append_messages("sa_long", msgs)
-
-    sa_recent = await suite.conversations.get_recent_messages("sa_long", limit=40)
-    assert [m.id for m in sa_recent] == [f"m_{i}" for i in range(61, 101)]
-    sa_prev = await suite.conversations.get_recent_messages("sa_long", limit=20, before_seq=61)
-    assert [m.id for m in sa_prev] == [f"m_{i}" for i in range(41, 61)]
-
-    with pytest.raises(ConversationAccessError):
-        await suite.conversations.create_conversation("sa_long", user_id="u2")
-
-    await engine.dispose()
 
 
 def test_canonical_to_history_dicts_preserves_structured_tool_blocks() -> None:
@@ -373,284 +341,8 @@ async def test_inmemory_broker_ttl_eviction() -> None:
 
 
 # =====================================================================
-# 2. 集成测试：Schema v1->v2 迁移、FastAPI 权限矩阵与大文件流式下载
-# =====================================================================
-
-
-class _HostBizBase(DeclarativeBase):
-    pass
-
-
-class _HostBizOrder(_HostBizBase):
-    __tablename__ = "biz_invoices"
-    id: Mapped[int] = mapped_column(Integer, primary_key=True)
-    code: Mapped[str] = mapped_column(String(32))
-
-
-async def test_sqlalchemy_v1_baseline_schema_and_alembic_guard(tmp_path: Path) -> None:
-    """验证压平后的 1.0 基线 Schema（v1）幂等建表、唯一部分索引、无冗余索引及 Alembic 零冲突。"""
-    db_path = tmp_path / "flat_v1.db"
-    sync_engine = create_engine(f"sqlite:///{db_path}")
-    _HostBizBase.metadata.create_all(sync_engine)
-    sync_engine.dispose()
-
-    async_engine = create_async_engine(f"sqlite+aiosqlite:///{db_path}")
-    suite = SqlAlchemyStoreSuite.from_engine(async_engine)
-    assert await suite.get_schema_version() == 0
-    upgraded_ver = await upgrade_agent_schema(async_engine)
-    assert upgraded_ver == AGENT_SCHEMA_LATEST_VERSION == 1
-    assert await upgrade_agent_schema(async_engine) == 1
-
-    async with async_engine.connect() as aconn:
-
-        def _inspect_v1(sc: Any) -> dict[str, Any]:
-            ins = inspect(sc)
-            return {
-                "task_cols": {c["name"] for c in ins.get_columns("agent_async_task")},
-                "audit_cols": {c["name"] for c in ins.get_columns("agent_turn_audit")},
-                "msg_idxs": {str(ix.get("name")) for ix in ins.get_indexes("agent_message")},
-                "sched_idxs": {str(ix.get("name")) for ix in ins.get_indexes("agent_scheduled_job")},
-            }
-
-        meta_info = await aconn.run_sync(_inspect_v1)
-        assert {"owner_id", "worker_id"}.issubset(meta_info["task_cols"])
-        assert {"phase", "transition_count"}.issubset(meta_info["audit_cols"])
-        assert "uq_agent_msg_conv_task" in meta_info["msg_idxs"]
-        assert "ix_agent_msg_conv_task" not in meta_info["msg_idxs"]
-        assert "ix_agent_sched_owner_next" in meta_info["sched_idxs"]
-
-    # Alembic 守卫对 1.0 基线表与部分唯一索引零误报
-    verify_sync = create_engine(f"sqlite:///{db_path}")
-    with verify_sync.connect() as sconn:
-        mc = MigrationContext.configure(
-            sconn,
-            opts={"target_metadata": _HostBizBase.metadata, "include_object": make_alembic_include_object()},
-        )
-        assert compare_metadata(mc, _HostBizBase.metadata) == []
-    verify_sync.dispose()
-
-    # 离线 DDL 导出覆盖 postgresql / sqlite / mysql
-    assert "uq_agent_msg_conv_task" in render_agent_schema_sql(dialect_name="postgresql")
-    assert "CREATE TABLE agent_turn_audit" in render_agent_schema_sql(dialect_name="mysql")
-
-    # SqlAlchemyAuditStore 写入并读回 phase & transition_count
-    await suite.audits.record_turn_audit(
-        TurnAuditRecord(
-            run_id="r_v1",
-            conversation_uid="c_v1",
-            user_id="u1",
-            status="refused",
-            phase="route",
-            transition_count=2,
-        )
-    )
-    fetched = await suite.audits.list_turn_audits(user_id="u1")
-    assert len(fetched) == 1 and fetched[0].phase == "route" and fetched[0].transition_count == 2
-
-    await async_engine.dispose()
-
-
-async def test_fastapi_multitenant_security_streaming_last_event_id_and_capabilities(
-    tmp_path: Path,
-    caplog: pytest.LogCaptureFixture,
-) -> None:
-    """验证 FastAPI 权限矩阵、无会话任务隔离、匿名告警、流式下载、Last-Event-ID 与删除取消活跃 Run。"""
-    llm = _make_llm(
-        lambda _req: _sse_response(
-            [
-                {"choices": [{"delta": {"content": "hello "}}]},
-                {"choices": [{"delta": {"content": "world"}, "finish_reason": "stop"}]},
-            ]
-        )
-    )
-    app = AgentRuntimeApp(llm=llm)
-    app.register_mode(ModeSpec(name="default", system_prompt="sys"))
-
-    fs_artifacts = LocalFsArtifactStore(tmp_path / "art_root")
-    ledger = InMemoryTaskLedgerStore()
-    svc = AgentSessionService(
-        app=app,
-        broker=InMemoryRunBroker(),
-        conversations=InMemoryConversationStore(),
-        task_ledger=ledger,
-        artifacts=fs_artifacts,
-    )
-
-    with pytest.raises(ValueError, match="user_resolver"):
-        create_fastapi_router(svc, allow_anonymous=False)
-
-    with caplog.at_level(logging.WARNING, logger="tidaltolabs.agent_runtime.fastapi"):
-        _ = create_fastapi_router(svc)
-    assert any("user_resolver" in rec.message for rec in caplog.records)
-
-    def _resolver(req: Request) -> RequestUser:
-        uid = req.headers.get("x-user-id", "alice")
-        return RequestUser(user_id=uid, username=uid)
-
-    web = FastAPI()
-    web.include_router(create_fastapi_router(svc, user_resolver=_resolver))
-
-    # 创建无会话但有主的任务 + 无会话无主任务 + 有主大文件产物 + 无主产物
-    await ledger.create_task(
-        AsyncTaskRecord(task_uid="t_orphan_alice", task_type="job", title="A无会话", status="running", owner_id="alice")
-    )
-    await ledger.create_task(
-        AsyncTaskRecord(task_uid="t_ownerless", task_type="job", title="无主", status="running")
-    )
-    big_bytes = b"A" * 200_000
-    owned_art = await fs_artifacts.save(
-        "art_stream_ok", "big.bin", "application/octet-stream", big_bytes, owner_id="alice"
-    )
-    ownerless_art = await fs_artifacts.save(
-        "art_ownerless", "anon.bin", "application/octet-stream", b"secret"
-    )
-
-    # fail_closed：有用户身份探测时禁止读取无主产物
-    with pytest.raises(ArtifactSecurityError):
-        await fs_artifacts.read_bytes(ownerless_art.storage_key, expected_owner_id="bob")
-
-    h_alice = {"x-user-id": "alice"}
-    h_bob = {"x-user-id": "bob"}
-    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=web), base_url="http://test") as client:
-        # 创建会话 + 防越权覆盖
-        c_res = await client.post("/conversations", headers=h_alice, json={"conversationUid": "c_alice", "title": "A"})
-        assert c_res.status_code == 200
-        assert (
-            await client.post("/conversations", headers=h_bob, json={"conversationUid": "c_alice", "title": "偷"})
-        ).status_code == 403
-
-        # /capabilities 使用公开 API 正常返回
-        caps_res = await client.get("/capabilities", headers=h_alice)
-        assert caps_res.status_code == 200 and caps_res.json()["modes"][0]["name"] == "default"
-
-        # /tasks SQL/Store 下推包含无会话自有任务，不含他人/无主任务
-        alice_tasks = (await client.get("/tasks", headers=h_alice)).json()
-        assert [t["taskUid"] for t in alice_tasks] == ["t_orphan_alice"]
-        bob_tasks = (await client.get("/tasks", headers=h_bob)).json()
-        assert bob_tasks == []
-
-        # 无会话任务取消权限校验
-        assert (await client.post("/tasks/t_orphan_alice/cancel", headers=h_bob)).status_code == 403
-        assert (await client.post("/tasks/t_ownerless/cancel", headers=h_bob)).status_code == 403
-        assert (await client.post("/tasks/t_orphan_alice/cancel", headers=h_alice)).json() == {"cancelled": True}
-
-        # 流式大文件下载 & 无主产物 fail_closed 拦截
-        dl_res = await client.get(f"/artifacts/{owned_art.artifact_uid}", headers=h_alice)
-        assert dl_res.status_code == 200 and len(dl_res.content) == len(big_bytes)
-        assert dl_res.headers.get("content-length") == str(len(big_bytes))
-        assert (await client.get(f"/artifacts/{ownerless_art.artifact_uid}", headers=h_bob)).status_code == 403
-
-        # 409 并发冲突不污染历史消息 + Last-Event-ID 断点续流
-        gate = asyncio.Event()
-
-        async def _slow_before(_step: int, _ctx: AgentContext) -> list[Any]:
-            await gate.wait()
-            return []
-
-        cid_e2e, rid_e2e = await svc.start_turn(
-            message="第一条唯一消息", user_id="alice", conversation_uid="c_busy_clean", before_step=_slow_before
-        )
-        await asyncio.sleep(0.01)
-        r_409 = await client.post(
-            "/runs", headers=h_alice, json={"message": "被409拦截的脏消息", "conversationUid": cid_e2e}
-        )
-        assert r_409.status_code == 409
-        assert r_409.headers.get("X-Error-Code") == "RUN_BUSY"
-        assert r_409.json()["detail"]["code"] == "RUN_BUSY"
-        gate.set()
-        full_sse = await client.get(f"/runs/{rid_e2e}/stream", headers=h_alice)
-        assert full_sse.status_code == 200
-        resumed_hdr = await client.get(
-            f"/runs/{rid_e2e}/stream", headers={**h_alice, "Last-Event-ID": "2"}
-        )
-        assert resumed_hdr.status_code == 200 and resumed_hdr.text.count("event:") < full_sse.text.count("event:")
-
-        conv_msgs = await svc.conversations.get_messages(cid_e2e)
-        user_texts = [m.plain_text() for m in conv_msgs if m.role == "user"]
-        assert user_texts == ["第一条唯一消息"]
-
-        # DELETE /conversations/{uid} 同步取消活跃 Run
-        gate2 = asyncio.Event()
-
-        async def _hold_before(_step: int, _ctx: AgentContext) -> list[Any]:
-            await gate2.wait()
-            return []
-
-        _, rid_del = await svc.start_turn(
-            message="删除前挂起",
-            user_id="alice",
-            conversation_uid="c_del_cancel",
-            before_step=_hold_before,
-        )
-        del_resp = await client.delete("/conversations/c_del_cancel", headers=h_alice)
-        assert del_resp.status_code == 200 and del_resp.json()["deleted"] is True
-        await asyncio.sleep(0.02)
-        del_meta = await svc.get_run_meta(rid_del)
-        assert del_meta is not None and del_meta.status == "cancelled"
-
-        # CoreError HTTP 状态码映射（模拟拦截 CoreError(403)）
-        orig_create = svc.conversations.create_conversation
-
-        async def _raise_core(*args: Any, **kwargs: Any) -> Any:
-            _ = (args, kwargs)
-            raise CoreError("QUOTA_FORBIDDEN", "配额拒绝", status_code=403)
-
-        svc.conversations.create_conversation = _raise_core  # type: ignore[method-assign]
-        try:
-            r_core_403 = await client.post("/runs", headers=h_alice, json={"message": "hi"})
-            assert r_core_403.status_code == 403
-            assert r_core_403.headers.get("X-Error-Code") == "QUOTA_FORBIDDEN"
-            assert r_core_403.json()["detail"]["code"] == "QUOTA_FORBIDDEN"
-        finally:
-            svc.conversations.create_conversation = orig_create  # type: ignore[method-assign]
-
-    await svc.shutdown()
-    await llm.aclose()
-
-
-# =====================================================================
 # 3. 故障注入：并发写库、双 Pod 隔离、AsyncJobManager 队列、Broker 边界
 # =====================================================================
-
-
-async def test_concurrent_sqlalchemy_append_and_idempotent_delivery(tmp_path: Path) -> None:
-    """并发同会话 append_messages 与重复 append_delivery_message_atomic 零 IntegrityError（含双 Pod 独立连接竞争）。"""
-    db_file = tmp_path / "dual_pod_conc.db"
-    eng_a = create_async_engine(f"sqlite+aiosqlite:///{db_file}")
-    eng_b = create_async_engine(f"sqlite+aiosqlite:///{db_file}")
-    suite_a = SqlAlchemyStoreSuite.from_engine(eng_a)
-    suite_b = SqlAlchemyStoreSuite.from_engine(eng_b)
-    await suite_a.upgrade_schema()
-    await suite_a.conversations.create_conversation("c_conc", user_id="u1")
-
-    async def _append_worker(store: Any, i: int) -> int:
-        return int(
-            await store.append_messages(
-                "c_conc",
-                [CanonicalMessage(id=f"m_{i}", role="user", blocks=[TextBlock(text=f"txt_{i}")])],
-            )
-        )
-
-    async def _delivery_worker(store: Any, mid: str) -> bool:
-        return bool(
-            await store.append_delivery_message_atomic(
-                "c_conc",
-                CanonicalMessage(id=mid, role="assistant", blocks=[TextBlock(text="card")]),
-                "same_task_uid",
-            )
-        )
-
-    results = await asyncio.gather(
-        *[_append_worker(suite_a.conversations if i % 2 == 0 else suite_b.conversations, i) for i in range(6)],
-        _delivery_worker(suite_a.conversations, "deliv_a"),
-        _delivery_worker(suite_b.conversations, "deliv_b"),
-    )
-    delivery_flags = [r for r in results[-2:]]
-    assert sorted(delivery_flags) == [False, True]
-    all_msgs = await suite_a.conversations.get_messages("c_conc", limit=20)
-    assert len(all_msgs) == 7
-    await eng_a.dispose()
-    await eng_b.dispose()
 
 
 async def test_async_job_manager_semaphore_queued_and_dual_pod_recovery() -> None:
@@ -924,43 +616,7 @@ async def test_redis_brokers_fault_injection_hash_expiry_throttle_and_bytes() ->
 
 
 async def test_m03_review_fixes_ownership_concurrency_and_incomplete_audit(tmp_path: Path) -> None:
-    """复审回归：owner_id=None 403 越权、active-run 校验、SQLite 并发建会话、无终态审计修正及 ScheduleRunner。"""
-    from fastapi.testclient import TestClient
-
-    from tidaltolabs.agent_runtime.sqlalchemy import (
-        SqlAlchemyConversationStore,
-        SqlAlchemyTaskLedgerStore,
-        build_agent_tables,
-    )
-
-    # 1. SQLite 并发 create_conversation 不冲突不越权 + TaskLedger 终态防倒退
-    db_file = tmp_path / "concurrent.db"
-    engine = create_async_engine(f"sqlite+aiosqlite:///{db_file}")
-    await upgrade_agent_schema(engine)
-    tables = build_agent_tables()
-    conv_store = SqlAlchemyConversationStore(engine, tables)
-    task_store = SqlAlchemyTaskLedgerStore(engine, tables)
-
-    same_user_res = await asyncio.gather(
-        conv_store.create_conversation("c_same", user_id="u1", title="A"),
-        conv_store.create_conversation("c_same", user_id="u1", title="A2"),
-    )
-    assert all(r.user_id == "u1" for r in same_user_res)
-
-    t_rec = AsyncTaskRecord(
-        task_uid="tsk_term",
-        task_type="report",
-        title="t",
-        status="succeeded",
-        conversation_uid="c_same",
-        owner_id="u1",
-    )
-    await task_store.create_task(t_rec)
-    kept = await task_store.update_task_progress("tsk_term", status="running", progress_pct=10)
-    assert kept.status == "succeeded"
-    await engine.dispose()
-
-    # 2. FastAPI owner_id=None 无关联有效会话任务 403、active-run 属主核验、get_ref ArtifactSecurityError 403
+    """复审回归：InMemoryRunBroker 停机中断、ScheduleRunner 时间推进、终态防倒退与取消竞态。"""
     router = LlmRouter(LlmKitConfig())
     app = AgentRuntimeApp(llm=router)
     app.register_mode(ModeSpec(name="default", system_prompt="sys"))
@@ -977,45 +633,6 @@ async def test_m03_review_fixes_ownership_concurrency_and_incomplete_audit(tmp_p
         audits=audits,
         artifacts=artifacts,
     )
-    await ledger.create_task(
-        AsyncTaskRecord(
-            task_uid="tsk_orphan",
-            task_type="r",
-            title="orphan",
-            status="running",
-            conversation_uid="c_missing",
-            owner_id=None,
-        )
-    )
-    await convs.create_conversation("c_u1", user_id="u1")
-    await ledger.create_task(
-        AsyncTaskRecord(
-            task_uid="tsk_u1_conv",
-            task_type="r",
-            title="conv owned",
-            status="running",
-            conversation_uid="c_u1",
-            owner_id=None,
-        )
-    )
-
-    f_app = FastAPI()
-    f_app.include_router(
-        create_fastapi_router(
-            svc,
-            user_resolver=lambda req: RequestUser(user_id=req.headers.get("X-User", "u2"), username="u"),
-        )
-    )
-    tc = TestClient(f_app)
-    r_403 = tc.post("/tasks/tsk_orphan/cancel", headers={"X-User": "u2"})
-    assert r_403.status_code == 403
-    r_403_b = tc.post("/tasks/tsk_u1_conv/cancel", headers={"X-User": "u2"})
-    assert r_403_b.status_code == 403
-    r_200 = tc.post("/tasks/tsk_u1_conv/cancel", headers={"X-User": "u1"})
-    assert r_200.status_code == 200
-    r_bad_art = tc.get("/artifacts/..%2Fetc", headers={"X-User": "u1"})
-    assert r_bad_art.status_code in {403, 404}
-
     # 3. InMemoryRunBroker shutdown 置 interrupted + multi-subscriber wake 互不干扰
     gate = asyncio.Event()
 
@@ -1111,23 +728,12 @@ async def test_m03_review_fixes_ownership_concurrency_and_incomplete_audit(tmp_p
 
 
 async def test_b6_runtime_rc_fixes(tmp_path: Path) -> None:
-    """验证 b6 RC 运行时修补：HTTP 结构化错误、HITL 多选、脱敏、schema 透传、孤儿清理与取消竞态。"""
-    from fastapi.testclient import TestClient
-    from sqlalchemy import MetaData
+    """验证 b6 RC 运行时修补：脱敏、孤儿清理与取消竞态。"""
     from tidaltolabs.agent_protocol import DonePayload, ToolAuditRecord
 
     from tidaltolabs.agent_runtime.audit import sanitize_tool_audit
     from tidaltolabs.agent_runtime.broker import RedisDispatchPayloadStore
-    from tidaltolabs.agent_runtime.sqlalchemy import build_agent_tables
 
-    # 1. build_agent_tables 外部 MetaData + schema 显式透传，且无冗余 server_default
-    ext_meta = MetaData()
-    bundle = build_agent_tables(schema="agent_custom", metadata=ext_meta)
-    assert bundle.schema == "agent_custom"
-    assert all(tbl.schema == "agent_custom" for tbl in bundle.all_tables)
-    assert bundle.turn_audit.c.transition_count.server_default is None
-
-    # 2. sanitize_tool_audit 脱敏 error_code
     cleaned_audit = sanitize_tool_audit(
         ToolAuditRecord(
             audit_uid="aud_1",
@@ -1253,40 +859,6 @@ async def test_b6_runtime_rc_fixes(tmp_path: Path) -> None:
     assert list((tmp_path / "orphan_art").rglob("orphan.txt")) == []
     assert await convs.get_messages("c_race") == []
     await mgr.shutdown(grace_seconds=0.05)
-
-    # 5. FastAPI 结构化 404 错误响应与 HitlResolutionBody 多选及可空字段归一化
-    app = AgentRuntimeApp(llm=dummy_llm)
-    app.register_mode(ModeSpec(name="default", system_prompt="sys"))
-    svc = AgentSessionService(
-        app=app,
-        conversations=convs,
-        broker=InMemoryRunBroker(),
-        task_ledger=ledger,
-        artifacts=art_store,
-    )
-    f_app = FastAPI()
-    f_app.include_router(
-        create_fastapi_router(
-            svc,
-            user_resolver=lambda req: RequestUser(user_id=req.headers.get("X-User", "u1"), username="u1"),
-        )
-    )
-    tc = TestClient(f_app)
-    r404 = tc.get("/conversations/nonexistent_conv")
-    assert r404.status_code == 404
-    assert r404.headers.get("X-Error-Code") == "CONVERSATION_NOT_FOUND"
-    assert r404.json()["detail"]["code"] == "CONVERSATION_NOT_FOUND"
-
-    # 测试 nullable action / approved / selectedOptionIds 解析不报 422
-    from tidaltolabs.agent_runtime.fastapi import HitlResolutionBody
-
-    parsed_body = HitlResolutionBody.model_validate(
-        {"requestId": "req1", "selectedOptionIds": ["a", "b"], "approved": False}
-    )
-    assert parsed_body.selected_option_ids == ["a", "b"] and parsed_body.action is None
-
-    await svc.shutdown()
-    await app.aclose()
     await dummy_llm.aclose()
 
 
@@ -1295,12 +867,9 @@ async def test_b6_r2_runtime_atomic_lua_mode_check_and_cleanup(tmp_path: Any) ->
     import asyncio
     from datetime import datetime, timezone
 
-    from fastapi import FastAPI
-    from fastapi.testclient import TestClient
     from tidaltolabs.agent_core import (
         AgentRuntimeApp,
         ArtifactResult,
-        CoreError,
         ModeSpec,
     )
     from tidaltolabs.agent_llm import LlmRouter
@@ -1308,7 +877,6 @@ async def test_b6_r2_runtime_atomic_lua_mode_check_and_cleanup(tmp_path: Any) ->
         ContentDeltaPayload,
         DonePayload,
         SseEventFrame,
-        TurnAuditRecord,
     )
 
     from tidaltolabs.agent_runtime import (
@@ -1324,13 +892,6 @@ async def test_b6_r2_runtime_atomic_lua_mode_check_and_cleanup(tmp_path: Any) ->
         ScheduledJobRecord,
         sanitize_turn_audit,
     )
-    from tidaltolabs.agent_runtime.fastapi import HitlResolutionBody, RequestUser, create_fastapi_router
-
-    # 1. HitlResolutionBody 兼容 selectedOptionId=null（不报 422）
-    body_null = HitlResolutionBody.model_validate(
-        {"requestId": "req_null", "selectedOptionId": None, "action": "cancel"}
-    )
-    assert body_null.selected_option_id is None
 
     # 2. RedisDispatchPayloadStore.pop 兼容 Redis<6.2 GETDEL 报错自动降级 Lua 与坏 JSON 容错
     class _LegacyRedis:
@@ -1490,19 +1051,6 @@ async def test_b6_r2_runtime_atomic_lua_mode_check_and_cleanup(tmp_path: Any) ->
     except CoreError as exc:
         assert exc.error_code == "MODE_NOT_FOUND"
     assert await convs.get_conversation("c_bad_mode") is None
-
-    # 5. FastAPI /runs 使用不存在模式同步返回 404 + X-Error-Code
-    f_app = FastAPI()
-    f_app.include_router(
-        create_fastapi_router(
-            svc,
-            user_resolver=lambda _req: RequestUser(user_id="u1", username="u1"),
-        )
-    )
-    client = TestClient(f_app)
-    resp = client.post("/runs", json={"message": "hi", "mode": "no_such_mode"})
-    assert resp.status_code == 404
-    assert resp.headers.get("X-Error-Code") == "MODE_NOT_FOUND"
 
     # 6. AsyncJobManager complete_task 抛错时 finally 清理孤儿产物
     class _ErrLedger(InMemoryTaskLedgerStore):

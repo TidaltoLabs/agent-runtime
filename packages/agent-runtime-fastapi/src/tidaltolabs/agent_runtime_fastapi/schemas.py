@@ -1,0 +1,129 @@
+"""FastAPI 请求与 OpenAPI 强类型响应模型（CamelCase 线格式）。"""
+
+from __future__ import annotations
+
+from typing import Any, Literal
+
+from pydantic import BaseModel, ConfigDict, Field
+from pydantic.alias_generators import to_camel
+from tidaltolabs.agent_protocol import (
+    AsyncTaskRecord,
+    CanonicalMessage,
+    ToolAuditRecord,
+    TurnAuditRecord,
+)
+from tidaltolabs.agent_runtime import ConversationRecord
+
+
+class _CamelModel(BaseModel):
+    model_config = ConfigDict(alias_generator=to_camel, populate_by_name=True)
+
+
+class HitlResolutionBody(_CamelModel):
+    """前端提交 HITL 确认回执的 CamelCase 请求载荷（支持多轮修订与自定义自由输入）。"""
+
+    request_id: str
+    selected_option_id: str | None = None
+    selected_option_ids: list[str] = Field(default_factory=list)
+    approved: bool | None = None
+    action: Literal["confirm", "revise", "cancel"] | None = None
+    custom_input: str | None = None
+    payload: dict[str, Any] = Field(default_factory=dict)
+
+
+class StartTurnBody(_CamelModel):
+    """前端 `@tidaltolabs/agent-client` 发起对话轮次的标准 CamelCase 请求体。"""
+
+    message: str
+    mode: str = "default"
+    conversation_uid: str | None = None
+    hitl_resolution: HitlResolutionBody | None = None
+    metadata: dict[str, Any] = Field(default_factory=dict)
+
+
+class CreateConversationBody(_CamelModel):
+    """前端创建会话的标准 CamelCase 请求体。"""
+
+    conversation_uid: str | None = None
+    mode: str = "default"
+    title: str = "新对话"
+    group_name: str | None = None
+    metadata: dict[str, Any] = Field(default_factory=dict)
+
+
+class UpdateConversationBody(_CamelModel):
+    """前端更新会话元信息的标准 CamelCase 请求体。"""
+
+    title: str | None = None
+    group_name: str | None = None
+    rolling_summary: str | None = None
+    metadata: dict[str, Any] | None = None
+
+
+class StartTurnResponse(_CamelModel):
+    conversation_uid: str
+    run_id: str
+
+
+class ConversationDetailResponse(_CamelModel):
+    conversation: ConversationRecord
+    messages: list[CanonicalMessage]
+    active_run_id: str | None = None
+
+
+class DeleteResponse(_CamelModel):
+    deleted: bool
+
+
+class CancelResponse(_CamelModel):
+    cancelled: bool
+
+
+class ActiveRunResponse(_CamelModel):
+    active_run_id: str | None = None
+    last_seq: int = 0
+
+
+class CapabilityModeItem(_CamelModel):
+    name: str
+    description: str
+    max_steps: int
+
+
+class CapabilityPluginItem(_CamelModel):
+    name: str
+    version: str
+
+
+class CapabilityFeatures(_CamelModel):
+    audit_enabled: bool
+    stream_direct: bool
+    hitl: bool
+    async_jobs: bool
+
+
+class CapabilitiesResponse(_CamelModel):
+    modes: list[CapabilityModeItem]
+    capabilities: list[CapabilityPluginItem]
+    features: CapabilityFeatures
+
+
+__all__ = [
+    "ActiveRunResponse",
+    "AsyncTaskRecord",
+    "CancelResponse",
+    "CapabilitiesResponse",
+    "CapabilityFeatures",
+    "CapabilityModeItem",
+    "CapabilityPluginItem",
+    "ConversationDetailResponse",
+    "ConversationRecord",
+    "CreateConversationBody",
+    "DeleteResponse",
+    "HitlResolutionBody",
+    "StartTurnBody",
+    "StartTurnResponse",
+    "ToolAuditRecord",
+    "TurnAuditRecord",
+    "UpdateConversationBody",
+]

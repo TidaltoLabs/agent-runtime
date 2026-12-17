@@ -5,10 +5,12 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Callable
 from datetime import datetime, timezone
-from typing import Any, Protocol
+from typing import Any, Protocol, runtime_checkable
 
 from tidaltolabs.agent_core import TextSanitizer
 from tidaltolabs.agent_protocol import ToolAuditRecord, ToolAuditStatus, TurnAuditRecord, TurnAuditStatus
+
+from tidaltolabs.agent_runtime.ports import AuditQueryPort, AuditSink
 
 _DEFAULT_SANITIZER = TextSanitizer()
 
@@ -78,35 +80,9 @@ def sanitize_tool_audit(
     )
 
 
-class AuditStore(Protocol):
-    """Agent Loop 单轮决策遥测与工具调用/越权拦截持久化审计端口。"""
-
-    async def record_turn_audit(self, record: TurnAuditRecord) -> TurnAuditRecord: ...
-
-    async def record_tool_audit(self, record: ToolAuditRecord) -> ToolAuditRecord: ...
-
-    async def list_turn_audits(
-        self,
-        *,
-        user_id: str | int | None = None,
-        conversation_uid: str | None = None,
-        mode: str | None = None,
-        status: TurnAuditStatus | str | None = None,
-        limit: int = 50,
-        offset: int = 0,
-    ) -> list[TurnAuditRecord]: ...
-
-    async def list_tool_audits(
-        self,
-        *,
-        user_id: str | int | None = None,
-        conversation_uid: str | None = None,
-        run_id: str | None = None,
-        mode: str | None = None,
-        status: ToolAuditStatus | str | None = None,
-        limit: int = 50,
-        offset: int = 0,
-    ) -> list[ToolAuditRecord]: ...
+@runtime_checkable
+class AuditStore(AuditSink, AuditQueryPort, Protocol):
+    """Agent Loop 单轮决策遥测与工具调用/越权拦截持久化审计组合端口。"""
 
 
 class InMemoryAuditStore:
@@ -193,6 +169,8 @@ class InMemoryAuditStore:
 
 
 __all__ = [
+    "AuditQueryPort",
+    "AuditSink",
     "AuditStore",
     "InMemoryAuditStore",
     "sanitize_tool_audit",

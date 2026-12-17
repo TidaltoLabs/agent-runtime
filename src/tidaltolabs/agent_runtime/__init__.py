@@ -1,4 +1,4 @@
-"""TidaltoLabs Agent Runtime（有状态运行基础设施与端口契约对外导出）。"""
+"""TidaltoLabs Agent Runtime（无表运行态微内核、细粒度微端口与分布式基础设施）。"""
 
 from tidaltolabs.agent_runtime.artifacts import (
     ArtifactStore,
@@ -10,6 +10,8 @@ from tidaltolabs.agent_runtime.artifacts import (
 )
 from tidaltolabs.agent_runtime.async_runner import AsyncJobManager, BackgroundTaskPool
 from tidaltolabs.agent_runtime.audit import (
+    AuditQueryPort,
+    AuditSink,
     AuditStore,
     InMemoryAuditStore,
     sanitize_tool_audit,
@@ -25,6 +27,12 @@ from tidaltolabs.agent_runtime.broker import (
     RunStreamBroker,
     frames_to_sse_with_heartbeat,
 )
+from tidaltolabs.agent_runtime.coordinator import (
+    TurnLifecycleCoordinator,
+    canonical_to_history_dicts,
+    llm_messages_to_canonical,
+    stringify_principal,
+)
 from tidaltolabs.agent_runtime.errors import (
     ArtifactSecurityError,
     ConversationAccessError,
@@ -33,6 +41,21 @@ from tidaltolabs.agent_runtime.errors import (
     RunNotFoundError,
     RuntimeErrorBase,
     TaskConflictError,
+)
+from tidaltolabs.agent_runtime.hitl_store import (
+    HitlDraft,
+    HitlDraftStore,
+    InMemoryHitlDraftStore,
+    RedisHitlDraftStore,
+)
+from tidaltolabs.agent_runtime.ports import (
+    CredentialProvider,
+    DeliveryMessagePort,
+    FrameTransform,
+    SummaryPort,
+    TaskEventListener,
+    TaskLedgerPort,
+    TurnHistoryPort,
 )
 from tidaltolabs.agent_runtime.scheduler import (
     InMemoryScheduleStore,
@@ -45,6 +68,7 @@ from tidaltolabs.agent_runtime.scheduler import (
 )
 from tidaltolabs.agent_runtime.service import AgentSessionService
 from tidaltolabs.agent_runtime.stores import (
+    ConversationAdminPort,
     ConversationRecord,
     ConversationStore,
     InMemoryConversationStore,
@@ -52,7 +76,7 @@ from tidaltolabs.agent_runtime.stores import (
     TaskLedgerStore,
 )
 
-__version__ = "1.0.0b8"
+__version__ = "1.0.0b9"
 
 __all__ = [
     "__version__",
@@ -60,20 +84,30 @@ __all__ = [
     "ArtifactSecurityError",
     "ArtifactStore",
     "AsyncJobManager",
+    "AuditQueryPort",
+    "AuditSink",
     "AuditStore",
     "BackgroundTaskPool",
     "ConversationAccessError",
+    "ConversationAdminPort",
     "ConversationRecord",
     "ConversationStore",
+    "CredentialProvider",
+    "DeliveryMessagePort",
+    "FrameTransform",
+    "HitlDraft",
+    "HitlDraftStore",
     "InMemoryArtifactStore",
     "InMemoryAuditStore",
     "InMemoryConversationStore",
+    "InMemoryHitlDraftStore",
     "InMemoryRunBroker",
     "InMemoryScheduleStore",
     "InMemoryTaskLedgerStore",
     "JobTriggerFn",
     "LocalFsArtifactStore",
     "RedisDispatchPayloadStore",
+    "RedisHitlDraftStore",
     "RedisStreamBroker",
     "RunAccessError",
     "RunBusyError",
@@ -87,13 +121,21 @@ __all__ = [
     "ScheduleStore",
     "ScheduledJobRecord",
     "StoredArtifactRecord",
+    "SummaryPort",
     "TaskConflictError",
+    "TaskEventListener",
+    "TaskLedgerPort",
     "TaskLedgerStore",
+    "TurnHistoryPort",
+    "TurnLifecycleCoordinator",
     "build_scoped_object_key",
+    "canonical_to_history_dicts",
     "compute_next_cron_run",
     "frames_to_sse_with_heartbeat",
+    "llm_messages_to_canonical",
     "sanitize_tool_audit",
     "sanitize_turn_audit",
+    "stringify_principal",
     "validate_cron_expr",
     "validate_object_key",
 ]

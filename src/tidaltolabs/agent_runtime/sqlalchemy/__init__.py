@@ -1,47 +1,28 @@
-"""Agent Runtime SQLAlchemy 2.0 异步持久化套表与零 Alembic 冲突工具导出。"""
+"""可选 SQLAlchemy 兼容懒转发入口（真实实现位于独立包 `tidaltolabs-agent-runtime-sqlalchemy`）。"""
 
-from tidaltolabs.agent_runtime.sqlalchemy.alembic_guard import (
-    AlembicIncludeObject,
-    is_agent_table,
-    make_alembic_include_object,
-)
-from tidaltolabs.agent_runtime.sqlalchemy.migrations import (
-    get_agent_schema_version,
-    render_agent_schema_sql,
-    upgrade_agent_schema,
-    upgrade_agent_schema_sync,
-)
-from tidaltolabs.agent_runtime.sqlalchemy.stores import (
-    SqlAlchemyAuditStore,
-    SqlAlchemyConversationStore,
-    SqlAlchemyScheduleStore,
-    SqlAlchemyStoreSuite,
-    SqlAlchemyTaskLedgerStore,
-)
-from tidaltolabs.agent_runtime.sqlalchemy.tables import (
-    AGENT_SCHEMA_LATEST_VERSION,
-    AGENT_TABLE_SUFFIXES,
-    AgentTableBundle,
-    build_agent_tables,
-    validate_table_prefix,
-)
+from __future__ import annotations
 
-__all__ = [
-    "AGENT_SCHEMA_LATEST_VERSION",
-    "AGENT_TABLE_SUFFIXES",
-    "AgentTableBundle",
-    "AlembicIncludeObject",
-    "SqlAlchemyAuditStore",
-    "SqlAlchemyConversationStore",
-    "SqlAlchemyScheduleStore",
-    "SqlAlchemyStoreSuite",
-    "SqlAlchemyTaskLedgerStore",
-    "build_agent_tables",
-    "get_agent_schema_version",
-    "is_agent_table",
-    "make_alembic_include_object",
-    "render_agent_schema_sql",
-    "upgrade_agent_schema",
-    "upgrade_agent_schema_sync",
-    "validate_table_prefix",
-]
+import importlib
+from typing import Any
+
+_TARGET_MODULE = "tidaltolabs.agent_runtime_sqlalchemy"
+
+
+def _load_target() -> Any:
+    try:
+        return importlib.import_module(_TARGET_MODULE)
+    except ModuleNotFoundError as exc:
+        raise ImportError(
+            "使用 SQLAlchemy 适配与套表需安装可选扩展包：`tidaltolabs-agent-runtime-sqlalchemy` "
+            "（或 `pip install tidaltolabs-agent-runtime[sqlalchemy]`）。"
+        ) from exc
+
+
+def __getattr__(name: str) -> Any:
+    mod = _load_target()
+    return getattr(mod, name)
+
+
+def __dir__() -> list[str]:
+    mod = _load_target()
+    return sorted(dir(mod))

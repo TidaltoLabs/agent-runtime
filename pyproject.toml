@@ -4,8 +4,8 @@ build-backend = "hatchling.build"
 
 [project]
 name = "tidaltolabs-agent-runtime"
-version = "1.0.0b8"
-description = "Runtime infrastructure ports, Redis/in-memory SSE stream resumption broker, conversation/task/artifact stores, async job workbench, and distributed scheduler for TidaltoLabs Agent Kit."
+version = "1.0.0b9"
+description = "Tableless runtime microkernel, fine-grained micro-ports, Redis/in-memory SSE broker, HITL draft store, async job workbench, and distributed scheduler for TidaltoLabs Agent Kit."
 readme = "README.md"
 license = "Apache-2.0"
 requires-python = ">=3.10"
@@ -15,6 +15,7 @@ authors = [
 keywords = [
   "agent",
   "runtime",
+  "microkernel",
   "sse",
   "redis-streams",
   "async-tasks",
@@ -33,8 +34,8 @@ classifiers = [
   "Typing :: Typed",
 ]
 dependencies = [
-  "tidaltolabs-agent-protocol>=1.0.0b8",
-  "tidaltolabs-agent-core>=1.0.0b8",
+  "tidaltolabs-agent-protocol>=1.0.0b9",
+  "tidaltolabs-agent-core>=1.0.0b9",
 ]
 
 [project.optional-dependencies]
@@ -42,10 +43,10 @@ redis = [
   "redis>=5.0",
 ]
 fastapi = [
-  "fastapi>=0.115",
+  "tidaltolabs-agent-runtime-fastapi>=1.0.0b9",
 ]
 sqlalchemy = [
-  "sqlalchemy[asyncio]>=2.0,<3.0",
+  "tidaltolabs-agent-runtime-sqlalchemy>=1.0.0b9",
 ]
 dev = [
   "pytest>=8.0",
@@ -54,17 +55,21 @@ dev = [
   "ruff>=0.8",
   "mypy>=1.11",
   "redis>=5.0",
-  "fastapi>=0.115",
   "httpx>=0.27",
-  "sqlalchemy[asyncio]>=2.0,<3.0",
-  "aiosqlite>=0.20",
-  "alembic>=1.13",
 ]
 
 [project.urls]
 Homepage = "https://github.com/TidaltoLabs/agent-runtime"
 Repository = "https://github.com/TidaltoLabs/agent-runtime"
 Issues = "https://github.com/TidaltoLabs/agent-runtime/issues"
+
+[tool.uv.workspace]
+members = ["packages/*"]
+
+[tool.uv.sources]
+tidaltolabs-agent-runtime = { workspace = true }
+tidaltolabs-agent-runtime-sqlalchemy = { workspace = true }
+tidaltolabs-agent-runtime-fastapi = { workspace = true }
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/tidaltolabs"]
@@ -76,6 +81,10 @@ asyncio_default_fixture_loop_scope = "function"
 
 [tool.coverage.run]
 source = ["tidaltolabs.agent_runtime"]
+omit = [
+  "*/agent_runtime/fastapi.py",
+  "*/agent_runtime/sqlalchemy/__init__.py",
+]
 
 [tool.coverage.report]
 fail_under = 85
@@ -96,7 +105,3 @@ warn_unused_configs = true
 namespace_packages = true
 explicit_package_bases = true
 mypy_path = ["src"]
-
-[[tool.mypy.overrides]]
-module = ["alembic.*"]
-ignore_missing_imports = true

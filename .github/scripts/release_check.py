@@ -1,4 +1,4 @@
-"""校验 Git 标签与 pyproject.toml 版本一致，并提取 CHANGELOG.md 对应版本说明（支持 SemVer 预发布映射 PEP 440）。"""
+"""校验 Git 标签与全部子包 pyproject.toml 版本锁步一致，并提取 CHANGELOG.md 对应版本说明。"""
 
 from __future__ import annotations
 
@@ -10,6 +10,11 @@ import tomllib
 
 _TAG_RE = re.compile(r"^v(\d+\.\d+\.\d+)(?:-(alpha|beta|rc)\.(\d+))?$")
 _PRE_MAP = {"alpha": "a", "beta": "b", "rc": "rc"}
+_WORKSPACE_PYPROJECTS = (
+    pathlib.Path("pyproject.toml"),
+    pathlib.Path("packages/agent-runtime-sqlalchemy/pyproject.toml"),
+    pathlib.Path("packages/agent-runtime-fastapi/pyproject.toml"),
+)
 
 
 def _semver_to_pep440(tag: str) -> str | None:
@@ -20,6 +25,24 @@ def _semver_to_pep440(tag: str) -> str | None:
     if pre_kind is None:
         return base
     return f"{base}{_PRE_MAP[pre_kind]}{pre_num}"
+
+
+def _verify_versions(expected_pep440: str) -> list[str]:
+    """校验所有 workspace pyproject.toml 版本号锁步一致。"""
+    errors: list[str] = []
+    for rel_path in _WORKSPACE_PYPROJECTS:
+        if not rel_path.exists():
+            errors.append(f"Missing pyproject.toml: {rel_path}")
+            continue
+        data = tomllib.loads(rel_path.read_text(encoding="utf-8"))
+        pkg_name = str(data["project"]["name"]).strip()
+        pkg_version = str(data["project"]["version"]).strip()
+        if pkg_version != expected_pep440:
+            errors.append(
+                f"Version mismatch in {rel_path} ({pkg_name}): "
+                f"expected {expected_pep440!r}, got {pkg_version!r}"
+            )
+    return errors
 
 
 def main() -> int:
@@ -38,14 +61,10 @@ def main() -> int:
         return 1
     expected_semver = tag[1:]
 
-    pyproject_data = tomllib.loads(pathlib.Path("pyproject.toml").read_text(encoding="utf-8"))
-    pkg_version = str(pyproject_data["project"]["version"]).strip()
-    if pkg_version != expected_pep440:
-        print(
-            f"Version mismatch: tag={tag!r} expects {expected_pep440!r}, "
-            f"but pyproject.toml has {pkg_version!r}",
-            file=sys.stderr,
-        )
+    version_errors = _verify_versions(expected_pep440)
+    if version_errors:
+        for err in version_errors:
+            print(err, file=sys.stderr)
         return 1
 
     changelog_path = pathlib.Path("CHANGELOG.md")
@@ -66,7 +85,10 @@ def main() -> int:
     notes = f"# Release v{expected_semver}\n\n{match.group(1).strip()}\n"
     output_path.parent.mkdir(parents=True, exist_ok=True)
     output_path.write_text(notes, encoding="utf-8")
-    print(f"Verified release v{expected_semver} (pep440={expected_pep440}) and extracted notes to {output_path}")
+    print(
+        f"Verified 3-package release v{expected_semver} (pep440={expected_pep440}) "
+        f"and extracted notes to {output_path}"
+    )
     return 0
 
 

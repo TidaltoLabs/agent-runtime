@@ -1,0 +1,201 @@
+"""Agent Runtime 端口契约合规自检套件（供存量自有表与自定义适配器做同构验收）。"""
+
+from __future__ import annotations
+
+import uuid
+
+from tidaltolabs.agent_protocol import (
+    ArtifactRef,
+    AsyncTaskRecord,
+    CanonicalMessage,
+    TextBlock,
+    ToolAuditRecord,
+    TurnAuditRecord,
+)
+
+from tidaltolabs.agent_runtime.audit import AuditStore
+from tidaltolabs.agent_runtime.hitl_store import HitlDraft, HitlDraftStore
+from tidaltolabs.agent_runtime.ports import TaskLedgerPort, TurnHistoryPort
+from tidaltolabs.agent_runtime.stores import ConversationStore
+
+
+async def verify_history_port_contract(
+    history: TurnHistoryPort,
+    *,
+    conversation_uid: str | None = None,
+) -> None:
+    """校验 TurnHistoryPort 最小历史读写契约（支持自有消息表同构验证）。"""
+    cid = conversation_uid or f"conv_contract_{uuid.uuid4().hex[:8]}"
+    m1 = CanonicalMessage(id=f"m1_{uuid.uuid4().hex[:6]}", role="user", blocks=[TextBlock(text="第一条")])
+    m2 = CanonicalMessage(id=f"m2_{uuid.uuid4().hex[:6]}", role="assistant", blocks=[TextBlock(text="第二条")])
+    m3 = CanonicalMessage(id=f"m3_{uuid.uuid4().hex[:6]}", role="user", blocks=[TextBlock(text="第三条")])
+    await history.append_messages(cid, [m1, m2, m3])
+
+    recent_all = await history.get_recent_messages(cid, limit=10)
+    assert len(recent_all) >= 3, "append_messages 后 get_recent_messages 必须能读回消息"
+    assert [m.blocks[0].text for m in recent_all[-3:] if isinstance(m.blocks[0], TextBlock)] == [
+        "第一条",
+        "第二条",
+        "第三条",
+    ], "get_recent_messages 必须保持正序排列"
+
+    recent_two = await history.get_recent_messages(cid, limit=2)
+    assert len(recent_two) == 2, "get_recent_messages(limit=2) 必须截取最近 2 条"
+
+
+async def verify_conversation_store_contract(
+    store: ConversationStore,
+    *,
+    user_id: str | int = "contract_user",
+    other_user_id: str | int = "contract_other",
+) -> None:
+    """校验完整 ConversationStore 端口契约（含多租户属主隔离、滚动摘要与交付卡片幂等）。"""
+    cid = f"conv_full_{uuid.uuid4().hex[:8]}"
+    created = await store.create_conversation(cid, user_id=user_id, mode="default", title="契约测试会话")
+    assert created.conversation_uid == cid
+
+    fetched_owner = await store.get_conversation(cid, user_id=user_id)
+    assert fetched_owner is not None
+    fetched_other = await store.get_conversation(cid, user_id=other_user_id)
+    assert fetched_other is None, "get_conversation(user_id=...) 必须隔离非属主访问"
+
+    await store.update_conversation(cid, rolling_summary="摘要v1")
+    updated = await store.get_conversation(cid)
+    assert updated is not None and updated.rolling_summary == "摘要v1"
+
+    await verify_history_port_contract(store, conversation_uid=cid)
+
+    task_uid = f"tsk_{uuid.uuid4().hex[:8]}"
+    card = CanonicalMessage(id=f"d_{uuid.uuid4().hex[:6]}", role="assistant", blocks=[TextBlock(text="任务交付")])
+    first = await store.append_delivery_message_atomic(cid, card, task_uid)
+    second = await store.append_delivery_message_atomic(cid, card, task_uid)
+    assert first is True and second is False, "append_delivery_message_atomic 必须按 (conv, task_uid) 幂等"
+
+
+async def verify_task_ledger_contract(
+    ledger: TaskLedgerPort,
+    *,
+    owner_id: str | int = "contract_user",
+    conversation_uid: str | None = None,
+) -> None:
+    """校验 TaskLedgerPort 账本契约（含终态 CAS 防覆写单调性）。"""
+    uid = f"tsk_contract_{uuid.uuid4().hex[:8]}"
+    cid = conversation_uid or f"conv_tsk_{uuid.uuid4().hex[:8]}"
+    rec = AsyncTaskRecord(
+        task_uid=uid,
+        task_type="contract_job",
+        title="契约测试任务",
+        status="queued",
+        stage="queued",
+        progress_pct=0,
+        conversation_uid=cid,
+        owner_id=str(owner_id),
+        worker_id="worker_contract",
+    )
+    created = await ledger.create_task(rec)
+    assert created.task_uid == uid
+
+    running = await ledger.update_task_progress(uid, status="running", stage="working", progress_pct=45)
+    assert running.status == "running" and running.progress_pct == 45
+
+    art = ArtifactRef(
+        artifact_uid=f"art_{uuid.uuid4().hex[:8]}",
+        filename="out.txt",
+        mime_type="text/plain",
+        size_bytes=12,
+        storage_key=f"scope/{owner_id}/out.txt",
+    )
+    done = await ledger.complete_task(uid, artifact=art, summary_payload={"ok": True})
+    assert done.status == "succeeded"
+
+    # 终态单调：已 succeeded 不可再被 progress 或 fail_task 回退
+    late_prog = await ledger.update_task_progress(uid, status="running", stage="late", progress_pct=50)
+    assert late_prog.status == "succeeded"
+    late_fail = await ledger.fail_task(uid, error_message="迟到失败")
+    assert late_fail.status == "succeeded"
+
+    listed = await ledger.list_tasks(owner_id=owner_id, conversation_uid=cid)
+    assert any(item.task_uid == uid for item in listed)
+
+
+async def verify_audit_store_contract(
+    audits: AuditStore,
+    *,
+    user_id: str | int = "contract_user",
+) -> None:
+    """校验 AuditStore 脱敏写入与分页查询契约。"""
+    cid = f"conv_aud_{uuid.uuid4().hex[:8]}"
+    rid = f"run_aud_{uuid.uuid4().hex[:8]}"
+    turn_rec = TurnAuditRecord(
+        run_id=rid,
+        conversation_uid=cid,
+        user_id=str(user_id),
+        mode="default",
+        status="succeeded",
+        finish_reason="stop",
+        phase="done",
+        total_steps=1,
+    )
+    await audits.record_turn_audit(turn_rec)
+    turns = await audits.list_turn_audits(user_id=user_id, conversation_uid=cid)
+    assert any(t.run_id == rid for t in turns)
+
+    aud_uid = f"aud_{uuid.uuid4().hex[:8]}"
+    tool_rec = ToolAuditRecord(
+        audit_uid=aud_uid,
+        run_id=rid,
+        conversation_uid=cid,
+        user_id=str(user_id),
+        mode="default",
+        step_id="step_1",
+        phase="act_tools",
+        tool_name="demo_tool",
+        status="ok",
+        ok=True,
+    )
+    await audits.record_tool_audit(tool_rec)
+    tools = await audits.list_tool_audits(user_id=user_id, run_id=rid)
+    assert any(t.audit_uid == aud_uid for t in tools)
+
+
+async def verify_hitl_draft_store_contract(
+    store: HitlDraftStore,
+    *,
+    user_id: str | int = "contract_user",
+    other_user_id: str | int = "contract_other",
+) -> None:
+    """校验 HitlDraftStore 一次 CAS 消费与属主/会话隔离契约。"""
+    did = f"draft_{uuid.uuid4().hex[:8]}"
+    draft = HitlDraft(
+        draft_id=did,
+        task_kind="excel",
+        tool_name="export_excel",
+        user_id=str(user_id),
+        conversation_uid="conv_1",
+        mode="data",
+        title="导出测试",
+        public_args={"limit": 100},
+        protected_payload={"sql": "SELECT 1"},
+    )
+    await store.save(draft, ttl_seconds=60)
+    peek = await store.get(did)
+    assert peek is not None and peek.draft_id == did
+
+    # 错属主/错会话/错模式禁止消费
+    assert await store.consume(did, user_id=other_user_id, conversation_uid="conv_1", mode="data") is None
+    assert await store.consume(did, user_id=user_id, conversation_uid="conv_other", mode="data") is None
+    assert await store.consume(did, user_id=user_id, conversation_uid="conv_1", mode="ops") is None
+
+    # 合法首次消费成功，二次消费返回 None
+    consumed = await store.consume(did, user_id=user_id, conversation_uid="conv_1", mode="data")
+    assert consumed is not None and consumed.protected_payload == {"sql": "SELECT 1"}
+    assert await store.consume(did, user_id=user_id, conversation_uid="conv_1", mode="data") is None
+
+
+__all__ = [
+    "verify_audit_store_contract",
+    "verify_conversation_store_contract",
+    "verify_hitl_draft_store_contract",
+    "verify_history_port_contract",
+    "verify_task_ledger_contract",
+]

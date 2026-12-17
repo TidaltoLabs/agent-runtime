@@ -2,6 +2,15 @@
 
 所有重要变更都将记录在本文件中。格式遵循 Keep a Changelog。
 
+## [1.0.0-beta.9] - 2026-12-17
+
+### 架构拆分与无表微内核
+- **单仓三包拆分**：将原单体 `tidaltolabs-agent-runtime` 拆分为三个锁步统一版本号的 PyPI 发行包：
+  - `tidaltolabs-agent-runtime`：无表微内核，零 `sqlalchemy`/`fastapi` 硬依赖，新增 `ports.py`（细分窄端口与扩展钩子）、`coordinator.py`（`TurnLifecycleCoordinator` 生命周期编排核）、`hitl_store.py`（从 plugins 迁入 `HitlDraftStore`/`InMemoryHitlDraftStore`/`RedisHitlDraftStore`）、`testing.py`（通用端口契约测试套件），并优化 `compute_next_cron_run` 按字段步进跳表算法。
+  - `tidaltolabs-agent-runtime-sqlalchemy`：独立包，承载 `AgentTableBundle`、Migrations、Alembic 零冲突守卫、三模式自有表同构适配器（`adapters.py`，含 `put_optional` 与 `EmbeddedJsonAuditStore` 非 audit 行防护）及标准 SQLAlchemy 存储套表。
+  - `tidaltolabs-agent-runtime-fastapi`：独立包，承载 `create_agent_runtime_router`、`create_hitl_confirm_router` 与 HTTP 请求/响应 Pydantic Schemas。
+- **扩展钩子增强**：`AsyncJobManager` 支持 `credential_provider` 与 `task_event_listener`；`TurnLifecycleCoordinator` 与 `AgentSessionService` 支持 `shutdown()` 优雅停机。
+
 ## [1.0.0-beta.8] - 2026-12-15
 
 ### 新增与修复

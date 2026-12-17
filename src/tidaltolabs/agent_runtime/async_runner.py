@@ -26,7 +26,12 @@ from tidaltolabs.agent_protocol import (
 
 from tidaltolabs.agent_runtime.artifacts import ArtifactStore
 from tidaltolabs.agent_runtime.broker import RunStreamBroker
-from tidaltolabs.agent_runtime.stores import ConversationStore, TaskLedgerStore
+from tidaltolabs.agent_runtime.ports import (
+    CredentialProvider,
+    DeliveryMessagePort,
+    TaskEventListener,
+    TaskLedgerPort,
+)
 
 
 class BackgroundTaskPool:
@@ -113,18 +118,20 @@ class BackgroundTaskPool:
 
 
 class AsyncJobManager:
-    """异步后台任务执行协调器，支持并发限流、进度推送、产物归档、卡片幂等回写及优雅停机自愈。"""
+    """异步后台任务执行协调器，支持并发限流、凭据续签、进度推送、产物归档、卡片幂等回写及优雅停机自愈。"""
 
     def __init__(
         self,
         *,
-        task_ledger: TaskLedgerStore,
+        task_ledger: TaskLedgerPort,
         artifacts: ArtifactStore,
-        conversations: ConversationStore,
+        conversations: DeliveryMessagePort | None = None,
         broker: RunStreamBroker | None = None,
         artifact_ttl_seconds: int | None = None,
         max_concurrency: int | None = None,
         worker_id: str | None = None,
+        credential_provider: CredentialProvider | None = None,
+        task_event_listener: TaskEventListener | None = None,
     ) -> None:
         self._ledger = task_ledger
         self._artifacts = artifacts
@@ -135,6 +142,8 @@ class AsyncJobManager:
         self._max_concurrency = max(1, int(max_concurrency)) if max_concurrency is not None else None
         self._pool = BackgroundTaskPool(max_concurrency=self._max_concurrency, name_prefix="async-job")
         self._cancelled_uids: set[str] = set()
+        self._credential_provider = credential_provider
+        self._task_event_listener = task_event_listener
 
     @property
     def _tasks(self) -> dict[str, asyncio.Task[Any]]:
@@ -220,13 +229,24 @@ class AsyncJobManager:
         )
         return created
 
-    async def _try_publish(self, run_id: str, event: SseEventType, payload: SseEventPayload) -> None:
-        if self._broker is None:
+    async def _try_publish(
+        self,
+        run_id: str | None,
+        event: SseEventType,
+        payload: SseEventPayload,
+        *,
+        conversation_uid: str | None = None,
+    ) -> None:
+        frame = SseEventFrame(event=event, seq=1, payload=payload)
+        if self._task_event_listener is not None and conversation_uid:
+            with contextlib.suppress(Exception):
+                await self._task_event_listener(conversation_uid, frame)
+        if not run_id or self._broker is None:
             return
         with contextlib.suppress(Exception):
             meta = await self._broker.get_meta(run_id)
             if meta is not None and meta.status == "running":
-                await self._broker.publish(run_id, SseEventFrame(event=event, seq=1, payload=payload))
+                await self._broker.publish(run_id, frame)
 
     async def _run_job(
         self,
@@ -252,7 +272,7 @@ class AsyncJobManager:
                     progress_pct=clamped,
                     summary_payload={"progressMessage": message},
                 )
-                if run_id and updated.status == "running":
+                if updated.status == "running":
                     await self._try_publish(
                         run_id,
                         "async_task_updated",
@@ -263,6 +283,7 @@ class AsyncJobManager:
                             stage=stage,
                             progress_pct=clamped,
                         ),
+                        conversation_uid=ctx.conversation_uid,
                     )
 
             async def _mark_running_and_execute() -> ArtifactResult:
@@ -271,19 +292,28 @@ class AsyncJobManager:
                 )
                 if updated.status != "running":
                     raise asyncio.CancelledError
-                if run_id:
-                    await self._try_publish(
-                        run_id,
-                        "async_task_updated",
-                        AsyncTaskUpdatedPayload(
-                            seq=1,
-                            task_uid=task_uid,
-                            status="running",
-                            stage="starting",
-                            progress_pct=5,
-                        ),
+                await self._try_publish(
+                    run_id,
+                    "async_task_updated",
+                    AsyncTaskUpdatedPayload(
+                        seq=1,
+                        task_uid=task_uid,
+                        status="running",
+                        stage="starting",
+                        progress_pct=5,
+                    ),
+                    conversation_uid=ctx.conversation_uid,
+                )
+                eff_ctx = ctx
+                if self._credential_provider is not None:
+                    creds = await self._credential_provider.get_credentials(
+                        task_uid=task_uid,
+                        user_id=ctx.user_id,
+                        conversation_uid=ctx.conversation_uid or None,
                     )
-                return await handler.run(task_uid, payload, ctx, progress_cb)
+                    if creds is not None:
+                        eff_ctx = replace(ctx, extras={**ctx.extras, "credentials": dict(creds)})
+                return await handler.run(task_uid, payload, eff_ctx, progress_cb)
 
             if self._max_concurrency is not None:
                 async with self._pool.semaphore:
@@ -325,7 +355,7 @@ class AsyncJobManager:
             task_succeeded = True
 
             # 按 (conversation_uid, task_uid) 幂等向对话历史追加交付卡片
-            if ctx.conversation_uid:
+            if ctx.conversation_uid and self._conversations is not None:
                 delivery_msg = CanonicalMessage(
                     id=f"msg_{uuid.uuid4().hex[:10]}",
                     role="assistant",
@@ -346,61 +376,61 @@ class AsyncJobManager:
                 )
                 await self._conversations.append_delivery_message_atomic(ctx.conversation_uid, delivery_msg, task_uid)
 
-            if run_id:
-                await self._try_publish(
-                    run_id,
-                    "async_task_updated",
-                    AsyncTaskUpdatedPayload(
-                        seq=1,
-                        task_uid=task_uid,
-                        status="succeeded",
-                        stage="done",
-                        progress_pct=100,
-                        artifact=completed.artifact,
-                    ),
-                )
+            await self._try_publish(
+                run_id,
+                "async_task_updated",
+                AsyncTaskUpdatedPayload(
+                    seq=1,
+                    task_uid=task_uid,
+                    status="succeeded",
+                    stage="done",
+                    progress_pct=100,
+                    artifact=completed.artifact,
+                ),
+                conversation_uid=ctx.conversation_uid,
+            )
         except asyncio.CancelledError:
             if self._pool.is_shutting_down:
                 await self._ledger.fail_task(
                     task_uid, error_message="服务停机导致任务中断", status="interrupted"
                 )
-                if run_id:
-                    await self._try_publish(
-                        run_id,
-                        "async_task_updated",
-                        AsyncTaskUpdatedPayload(
-                            seq=1,
-                            task_uid=task_uid,
-                            status="interrupted",
-                            error_message="服务停机导致任务中断",
-                        ),
-                    )
-            else:
-                await self._ledger.fail_task(task_uid, error_message="任务已取消", status="cancelled")
-                if run_id:
-                    await self._try_publish(
-                        run_id,
-                        "async_task_updated",
-                        AsyncTaskUpdatedPayload(
-                            seq=1,
-                            task_uid=task_uid,
-                            status="cancelled",
-                            error_message="任务已取消",
-                        ),
-                    )
-        except Exception as exc:
-            await self._ledger.fail_task(task_uid, error_message=str(exc), status="failed")
-            if run_id:
                 await self._try_publish(
                     run_id,
                     "async_task_updated",
                     AsyncTaskUpdatedPayload(
                         seq=1,
                         task_uid=task_uid,
-                        status="failed",
-                        error_message=str(exc),
+                        status="interrupted",
+                        error_message="服务停机导致任务中断",
                     ),
+                    conversation_uid=ctx.conversation_uid,
                 )
+            else:
+                await self._ledger.fail_task(task_uid, error_message="任务已取消", status="cancelled")
+                await self._try_publish(
+                    run_id,
+                    "async_task_updated",
+                    AsyncTaskUpdatedPayload(
+                        seq=1,
+                        task_uid=task_uid,
+                        status="cancelled",
+                        error_message="任务已取消",
+                    ),
+                    conversation_uid=ctx.conversation_uid,
+                )
+        except Exception as exc:
+            await self._ledger.fail_task(task_uid, error_message=str(exc), status="failed")
+            await self._try_publish(
+                run_id,
+                "async_task_updated",
+                AsyncTaskUpdatedPayload(
+                    seq=1,
+                    task_uid=task_uid,
+                    status="failed",
+                    error_message=str(exc),
+                ),
+                conversation_uid=ctx.conversation_uid,
+            )
         finally:
             if not task_succeeded:
                 cleanup_ref = saved_art_ref

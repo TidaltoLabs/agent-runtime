@@ -19,30 +19,70 @@ permissions:
 
 jobs:
   verify-and-build:
-    name: Verify & Build Dist
+    name: Verify & Build 3 Packages
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v5
         with:
           python-version: '3.12'
-      - name: Check release version and extract notes
+      - name: Check release version lockstep and extract notes
         if: startsWith(github.ref, 'refs/tags/v')
         run: python .github/scripts/release_check.py "$GITHUB_REF_NAME" "$RUNNER_TEMP/release-notes.md"
-      - run: uv run --extra dev ruff check .
-      - run: uv run --extra dev mypy src tests
-      - run: uv run --extra dev pytest --cov=tidaltolabs.agent_runtime --cov-fail-under=85 -q
-      - run: uv build
-      - run: uv run --with twine twine check dist/*
-      - name: Smoke test wheel
+      - name: Sync workspace
+        run: uv sync --all-packages --all-extras
+      - name: Verify tidaltolabs-agent-runtime
         run: |
-          WHEEL_PATH=$(ls dist/*.whl | head -n 1)
-          uv run --isolated --no-project --refresh --with "$WHEEL_PATH" python -c "import tidaltolabs.agent_runtime as pkg; print(pkg.AgentSessionService, pkg.__version__)"
+          uv run --extra dev ruff check src tests
+          uv run --extra dev mypy src tests
+          uv run --extra dev pytest --cov=tidaltolabs.agent_runtime --cov-fail-under=85 -q
+      - name: Verify tidaltolabs-agent-runtime-sqlalchemy
+        working-directory: packages/agent-runtime-sqlalchemy
+        run: |
+          uv run --extra dev ruff check .
+          uv run --extra dev mypy src tests
+          uv run --extra dev pytest --cov=tidaltolabs.agent_runtime_sqlalchemy --cov-fail-under=85 -q
+      - name: Verify tidaltolabs-agent-runtime-fastapi
+        working-directory: packages/agent-runtime-fastapi
+        run: |
+          uv run --extra dev ruff check .
+          uv run --extra dev mypy src tests
+          uv run --extra dev pytest --cov=tidaltolabs.agent_runtime_fastapi --cov-fail-under=85 -q
+      - name: Build 3 packages
+        run: |
+          uv build --out-dir dist/runtime
+          uv build --package tidaltolabs-agent-runtime-sqlalchemy --out-dir dist/sqlalchemy
+          uv build --package tidaltolabs-agent-runtime-fastapi --out-dir dist/fastapi
+          mkdir -p dist/all
+          cp dist/runtime/* dist/sqlalchemy/* dist/fastapi/* dist/all/
+      - run: uv run --with twine twine check dist/all/*
+      - name: Tableless isolation smoke & cross-package wheel smoke
+        run: |
+          RT_WHL=$(ls dist/runtime/*.whl | head -n 1)
+          SA_WHL=$(ls dist/sqlalchemy/*.whl | head -n 1)
+          FA_WHL=$(ls dist/fastapi/*.whl | head -n 1)
+          uv run --isolated --no-project --refresh --with "$RT_WHL" python -c "import sys, tidaltolabs.agent_runtime as r; assert 'sqlalchemy' not in sys.modules and 'fastapi' not in sys.modules; print('runtime-only ok:', r.TurnLifecycleCoordinator, r.__version__)"
+          uv run --isolated --no-project --refresh --with "$RT_WHL" --with "$SA_WHL" --with "$FA_WHL" python -c "import tidaltolabs.agent_runtime as r, tidaltolabs.agent_runtime_sqlalchemy as s, tidaltolabs.agent_runtime_fastapi as f; print('all-3 ok:', r.__version__, s.SqlAlchemyStoreSuite, f.create_agent_runtime_router)"
       - uses: actions/upload-artifact@v4
         with:
-          name: dist
-          path: dist/
+          name: dist-runtime
+          path: dist/runtime/
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-sqlalchemy
+          path: dist/sqlalchemy/
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-fastapi
+          path: dist/fastapi/
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-all
+          path: dist/all/
           if-no-files-found: error
       - uses: actions/upload-artifact@v4
         if: startsWith(github.ref, 'refs/tags/v')
@@ -51,8 +91,8 @@ jobs:
           path: ${{ runner.temp }}/release-notes.md
           if-no-files-found: error
 
-  publish-pypi:
-    name: Publish to PyPI (OIDC)
+  publish-pypi-runtime:
+    name: Publish agent-runtime to PyPI (OIDC)
     needs: verify-and-build
     if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.publish_target == 'pypi')
     runs-on: ubuntu-latest
@@ -64,37 +104,56 @@ jobs:
     steps:
       - uses: actions/download-artifact@v4
         with:
-          name: dist
+          name: dist-runtime
           path: dist/
       - uses: pypa/gh-action-pypi-publish@release/v1
         with:
           attestations: true
           skip-existing: true
 
-  publish-testpypi:
-    name: Publish to TestPyPI (OIDC)
-    needs: verify-and-build
-    if: github.event_name == 'workflow_dispatch' && inputs.publish_target == 'testpypi'
+  publish-pypi-sqlalchemy:
+    name: Publish agent-runtime-sqlalchemy to PyPI (OIDC)
+    needs: [verify-and-build, publish-pypi-runtime]
+    if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.publish_target == 'pypi')
     runs-on: ubuntu-latest
     environment:
-      name: testpypi
-      url: https://test.pypi.org/p/tidaltolabs-agent-runtime
+      name: pypi
+      url: https://pypi.org/p/tidaltolabs-agent-runtime-sqlalchemy
     permissions:
       id-token: write
     steps:
       - uses: actions/download-artifact@v4
         with:
-          name: dist
+          name: dist-sqlalchemy
           path: dist/
       - uses: pypa/gh-action-pypi-publish@release/v1
         with:
           attestations: true
           skip-existing: true
-          repository-url: https://test.pypi.org/legacy/
+
+  publish-pypi-fastapi:
+    name: Publish agent-runtime-fastapi to PyPI (OIDC)
+    needs: [verify-and-build, publish-pypi-runtime]
+    if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.publish_target == 'pypi')
+    runs-on: ubuntu-latest
+    environment:
+      name: pypi
+      url: https://pypi.org/p/tidaltolabs-agent-runtime-fastapi
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: dist-fastapi
+          path: dist/
+      - uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          attestations: true
+          skip-existing: true
 
   github-release:
     name: Create GitHub Release
-    needs: [verify-and-build, publish-pypi]
+    needs: [verify-and-build, publish-pypi-runtime, publish-pypi-sqlalchemy, publish-pypi-fastapi]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     permissions:
@@ -102,7 +161,7 @@ jobs:
     steps:
       - uses: actions/download-artifact@v4
         with:
-          name: dist
+          name: dist-all
           path: dist/
       - uses: actions/download-artifact@v4
         with:

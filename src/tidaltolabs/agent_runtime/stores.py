@@ -4,13 +4,18 @@ from __future__ import annotations
 
 import asyncio
 from datetime import datetime, timezone
-from typing import Any, Protocol
+from typing import Any, Protocol, runtime_checkable
 
 from pydantic import BaseModel, ConfigDict, Field
 from pydantic.alias_generators import to_camel
 from tidaltolabs.agent_protocol import ArtifactRef, AsyncTaskRecord, CanonicalMessage, TaskStatus
 
 from tidaltolabs.agent_runtime.errors import ConversationAccessError
+from tidaltolabs.agent_runtime.ports import (
+    DeliveryMessagePort,
+    TaskLedgerPort,
+    TurnHistoryPort,
+)
 
 
 def _utc_now() -> datetime:
@@ -35,8 +40,9 @@ class ConversationRecord(BaseModel):
     updated_at: datetime = Field(default_factory=_utc_now)
 
 
-class ConversationStore(Protocol):
-    """会话 CRUD、游标消息读取、摘要保存与异步交付卡片幂等回写端口。"""
+@runtime_checkable
+class ConversationAdminPort(Protocol):
+    """可选会话管理 CRUD 端口（列表、分组、更新与删除）。"""
 
     async def create_conversation(
         self,
@@ -77,12 +83,6 @@ class ConversationStore(Protocol):
         metadata: dict[str, Any] | None = None,
     ) -> ConversationRecord | None: ...
 
-    async def append_messages(
-        self,
-        conversation_uid: str,
-        messages: list[CanonicalMessage],
-    ) -> int: ...
-
     async def get_messages(
         self,
         conversation_uid: str,
@@ -91,22 +91,12 @@ class ConversationStore(Protocol):
         limit: int = 100,
     ) -> list[CanonicalMessage]: ...
 
-    async def get_recent_messages(
-        self,
-        conversation_uid: str,
-        *,
-        limit: int = 40,
-        before_seq: int | None = None,
-    ) -> list[CanonicalMessage]: ...
-
     async def delete_conversation(self, conversation_uid: str) -> bool: ...
 
-    async def append_delivery_message_atomic(
-        self,
-        conversation_uid: str,
-        message: CanonicalMessage,
-        task_uid: str,
-    ) -> bool: ...
+
+@runtime_checkable
+class ConversationStore(TurnHistoryPort, ConversationAdminPort, DeliveryMessagePort, Protocol):
+    """完整会话 CRUD、游标消息读取、摘要保存与异步交付卡片幂等回写组合端口。"""
 
 
 class InMemoryConversationStore:
@@ -312,49 +302,8 @@ class InMemoryConversationStore:
             return True
 
 
-class TaskLedgerStore(Protocol):
-    """异步长任务状态机与进度账本端口协议。"""
-
-    async def create_task(self, record: AsyncTaskRecord) -> AsyncTaskRecord: ...
-
-    async def get_task(self, task_uid: str) -> AsyncTaskRecord | None: ...
-
-    async def list_tasks(
-        self,
-        *,
-        conversation_uid: str | None = None,
-        owner_id: str | int | None = None,
-        status: TaskStatus | None = None,
-        limit: int = 50,
-    ) -> list[AsyncTaskRecord]: ...
-
-    async def update_task_progress(
-        self,
-        task_uid: str,
-        *,
-        status: TaskStatus | None = None,
-        stage: str | None = None,
-        progress_pct: int | None = None,
-        summary_payload: dict[str, Any] | None = None,
-    ) -> AsyncTaskRecord: ...
-
-    async def complete_task(
-        self,
-        task_uid: str,
-        *,
-        artifact: ArtifactRef | None = None,
-        summary_payload: dict[str, Any] | None = None,
-    ) -> AsyncTaskRecord: ...
-
-    async def fail_task(
-        self,
-        task_uid: str,
-        *,
-        error_message: str,
-        status: TaskStatus = "failed",
-    ) -> AsyncTaskRecord: ...
-
-    async def mark_interrupted_running_tasks(self, *, worker_id: str | None = None) -> int: ...
+class TaskLedgerStore(TaskLedgerPort, Protocol):
+    """异步长任务状态机与进度账本端口协议（兼容别名，等价于 TaskLedgerPort）。"""
 
 
 class InMemoryTaskLedgerStore:

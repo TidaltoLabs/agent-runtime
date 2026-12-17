@@ -1,8 +1,9 @@
-"""Agent Runtime 独立 Schema 版本迁移与离线 DDL 导出工具（与宿主业务 Alembic 完全隔离）。"""
+"""Agent Runtime 独立 Schema 版本迁移与离线 DDL 导出工具（支持全套或按表裁剪）。"""
 
 from __future__ import annotations
 
 import hashlib
+from collections.abc import Sequence
 from datetime import datetime, timezone
 
 from sqlalchemy import Connection, Engine, inspect, select, text
@@ -11,7 +12,7 @@ from sqlalchemy.engine import Dialect
 from sqlalchemy.ext.asyncio import AsyncEngine
 from sqlalchemy.schema import CreateIndex, CreateTable
 
-from tidaltolabs.agent_runtime.sqlalchemy.tables import (
+from tidaltolabs.agent_runtime_sqlalchemy.tables import (
     AGENT_SCHEMA_LATEST_VERSION,
     build_agent_tables,
 )
@@ -48,20 +49,26 @@ def _upgrade_on_connection(
     table_prefix: str,
     schema: str | None,
     target_version: int,
+    include: Sequence[str] | None = None,
 ) -> int:
     if conn.dialect.name == "postgresql":
         lock_id = _advisory_lock_key(table_prefix, schema)
         conn.execute(text("SELECT pg_advisory_xact_lock(:lock_id)"), {"lock_id": lock_id})
 
-    bundle = build_agent_tables(table_prefix=table_prefix, schema=schema)
+    eff_include: list[str] | None = None
+    if include is not None:
+        eff_include = list(dict.fromkeys(["schema_version", *include]))
+
+    bundle = build_agent_tables(table_prefix=table_prefix, schema=schema, include=eff_include)
     inspector = inspect(conn)
-    version_table_name = bundle.schema_version.name
+    version_tbl = bundle.require("schema_version")
+    version_table_name = version_tbl.name
 
     current_version = 0
     if inspector.has_table(version_table_name, schema=schema):
         row = conn.execute(
-            select(bundle.schema_version.c.version)
-            .order_by(bundle.schema_version.c.version.desc())
+            select(version_tbl.c.version)
+            .order_by(version_tbl.c.version.desc())
             .limit(1)
         ).first()
         if row is not None:
@@ -77,13 +84,13 @@ def _upgrade_on_connection(
     if current_version < 1 and target_version >= 1:
         bundle.metadata.create_all(conn, checkfirst=True)
         existing_v1 = conn.execute(
-            select(bundle.schema_version.c.version).where(bundle.schema_version.c.version == 1)
+            select(version_tbl.c.version).where(version_tbl.c.version == 1)
         ).first()
         if existing_v1 is None:
             conn.execute(
-                bundle.schema_version.insert().values(
+                version_tbl.insert().values(
                     version=1,
-                    description="初始化 Agent Runtime 1.0 标准化 7 张套表（含租户属主、交付唯一索引与真 LT 审计字段）",
+                    description="初始化 Agent Runtime 1.0 标准化套表（支持按需裁剪、租户属主与真 LT 审计）",
                     applied_at=_utc_now(),
                 )
             )
@@ -98,8 +105,9 @@ def upgrade_agent_schema_sync(
     table_prefix: str = "agent_",
     schema: str | None = None,
     target_version: int | None = None,
+    include: Sequence[str] | None = None,
 ) -> int:
-    """同步升级 Agent Runtime 独立套表至指定版本（默认最新版本），多进程/多 Pod 并发幂等。"""
+    """同步升级 Agent Runtime 独立套表至指定版本（支持 `include` 按表裁剪），多进程幂等。"""
     resolved_target = AGENT_SCHEMA_LATEST_VERSION if target_version is None else target_version
     if resolved_target > AGENT_SCHEMA_LATEST_VERSION:
         raise ValueError(
@@ -111,6 +119,7 @@ def upgrade_agent_schema_sync(
             table_prefix=table_prefix,
             schema=schema,
             target_version=resolved_target,
+            include=include,
         )
     with engine_or_conn.begin() as conn:
         return _upgrade_on_connection(
@@ -118,6 +127,7 @@ def upgrade_agent_schema_sync(
             table_prefix=table_prefix,
             schema=schema,
             target_version=resolved_target,
+            include=include,
         )
 
 
@@ -127,8 +137,9 @@ async def upgrade_agent_schema(
     table_prefix: str = "agent_",
     schema: str | None = None,
     target_version: int | None = None,
+    include: Sequence[str] | None = None,
 ) -> int:
-    """异步升级 Agent Runtime 独立套表至指定版本（PostgreSQL 自动附带 pg_advisory_xact_lock）。"""
+    """异步升级 Agent Runtime 独立套表至指定版本（支持 `include` 按表裁剪）。"""
     resolved_target = AGENT_SCHEMA_LATEST_VERSION if target_version is None else target_version
     if resolved_target > AGENT_SCHEMA_LATEST_VERSION:
         raise ValueError(
@@ -141,6 +152,7 @@ async def upgrade_agent_schema(
                 table_prefix=table_prefix,
                 schema=schema,
                 target_version=resolved_target,
+                include=include,
             )
         )
 
@@ -152,15 +164,16 @@ async def get_agent_schema_version(
     schema: str | None = None,
 ) -> int:
     """查询当前数据库中 Agent 套表已应用版本号（未初始化返回 0）。"""
-    bundle = build_agent_tables(table_prefix=table_prefix, schema=schema)
+    bundle = build_agent_tables(table_prefix=table_prefix, schema=schema, include=("schema_version",))
+    version_tbl = bundle.require("schema_version")
 
     def _read_version(sync_conn: Connection) -> int:
         inspector = inspect(sync_conn)
-        if not inspector.has_table(bundle.schema_version.name, schema=schema):
+        if not inspector.has_table(version_tbl.name, schema=schema):
             return 0
         row = sync_conn.execute(
-            select(bundle.schema_version.c.version)
-            .order_by(bundle.schema_version.c.version.desc())
+            select(version_tbl.c.version)
+            .order_by(version_tbl.c.version.desc())
             .limit(1)
         ).first()
         return int(row[0]) if row is not None else 0
@@ -174,10 +187,11 @@ def render_agent_schema_sql(
     dialect_name: str = "postgresql",
     table_prefix: str = "agent_",
     schema: str | None = None,
+    include: Sequence[str] | None = None,
 ) -> str:
-    """离线导出 Agent 7 张标准化套表的完整 DDL 建表 SQL（供 DBA 评审或脚本手工部署）。"""
+    """离线导出 Agent 标准化套表的 DDL 建表 SQL（支持 `include` 仅导出所需子表）。"""
     dialect = _resolve_dialect(dialect_name)
-    bundle = build_agent_tables(table_prefix=table_prefix, schema=schema)
+    bundle = build_agent_tables(table_prefix=table_prefix, schema=schema, include=include)
     statements: list[str] = [
         f"-- TidaltoLabs Agent Runtime Schema v{AGENT_SCHEMA_LATEST_VERSION} ({dialect_name})"
     ]
