@@ -532,3 +532,260 @@ async def test_parent_join_owner_isolation_fail_closed_and_non_nullable_fk_guard
     assert missing_col_dt is not None and missing_col_dt.tzinfo == timezone.utc
 
     await engine.dispose()
+
+
+async def test_b11_p0_parent_user_id_backfill_id_codec_and_mark_interrupted_stage() -> None:
+    """验证 b11 P0：EmbeddedJsonAuditStore 回填 user_id/FK 收口、encode_id 与 mark_interrupted 写 stage。"""
+    md = MetaData()
+    t_conv = Table(
+        "conv_b11",
+        md,
+        Column("id", Integer, primary_key=True, autoincrement=True),
+        Column("conversation_uid", String(64), nullable=False, unique=True),
+        Column("user_id", BigInteger, nullable=False),
+    )
+    t_msg = Table(
+        "msg_b11",
+        md,
+        Column("id", Integer, primary_key=True, autoincrement=True),
+        Column("conversation_id", Integer, ForeignKey("conv_b11.id"), nullable=False),
+        Column("run_id", String(64), nullable=False),
+        Column("role", String(16), nullable=False),
+        Column("evidence", JSON, nullable=True),
+        Column("created_at", DateTime(timezone=False), nullable=False),
+    )
+    t_tool = Table(
+        "tool_b11",
+        md,
+        Column("id", Integer, primary_key=True, autoincrement=True),
+        Column("conversation_id", Integer, ForeignKey("conv_b11.id"), nullable=False),
+        Column("message_id", BigInteger, nullable=True),
+        Column("audit_uid", String(64), nullable=False),
+        Column("run_id", String(64), nullable=False),
+        Column("mode", String(32), nullable=False),
+        Column("tool_name", String(64), nullable=False),
+        Column("ok", Integer, nullable=False),
+        Column("status", String(32), nullable=False),
+        Column("created_at", DateTime(timezone=False), nullable=False),
+    )
+    t_task = Table(
+        "task_b11",
+        md,
+        Column("id", Integer, primary_key=True, autoincrement=True),
+        Column("task_uid", String(64), nullable=False, unique=True),
+        Column("task_type", String(64), nullable=False),
+        Column("title", String(128), nullable=False),
+        Column("status", String(32), nullable=False),
+        Column("stage", String(64), nullable=True),
+        Column("worker_id", String(64), nullable=True),
+        Column("error_message", String(256), nullable=True),
+        Column("finished_at", DateTime(timezone=False), nullable=True),
+        Column("created_at", DateTime(timezone=False), nullable=False),
+        Column("updated_at", DateTime(timezone=False), nullable=False),
+    )
+
+    engine = create_async_engine("sqlite+aiosqlite:///:memory:")
+    async with engine.begin() as conn:
+        await conn.run_sync(md.create_all)
+    sf = async_sessionmaker(engine, expire_on_commit=False, class_=AsyncSession)
+    now_naive = datetime.now(timezone.utc).replace(tzinfo=None)
+
+    async with sf() as session:
+        async with session.begin():
+            await session.execute(t_conv.insert().values(id=1, conversation_uid="c_101", user_id=101))
+            await session.execute(t_conv.insert().values(id=2, conversation_uid="c_202", user_id=202))
+            # 同 run_id 存在两个会话的两行（均无内嵌 userId 与 conversationUid）
+            await session.execute(
+                t_msg.insert().values(
+                    id=11,
+                    conversation_id=1,
+                    run_id="r_shared",
+                    role="assistant",
+                    evidence={"turn_audit": {"runId": "r_shared", "mode": "default", "status": "succeeded"}},
+                    created_at=now_naive,
+                )
+            )
+            await session.execute(
+                t_msg.insert().values(
+                    id=22,
+                    conversation_id=2,
+                    run_id="r_shared",
+                    role="assistant",
+                    evidence={"charts": ["keep_202"]},
+                    created_at=now_naive,
+                )
+            )
+
+    pj = ParentJoinSpec(
+        parent_table=t_conv,
+        fk_column="conversation_id",
+        parent_pk_column="id",
+        conversation_uid_column="conversation_uid",
+        user_id_column="user_id",
+        owner_codec=int,
+    )
+    emb = EmbeddedJsonAuditStore(
+        sf,
+        table=t_msg,
+        conversation_uid_column=None,
+        base_where=[t_msg.c.role == "assistant"],
+        parent_join=pj,
+    )
+
+    # 1. list_turn_audits 从父表回填 user_id 与 conversation_uid（不再抛 ValidationError）
+    listed = await emb.list_turn_audits(user_id=101)
+    assert len(listed) == 1
+    assert listed[0].user_id == "101" and listed[0].conversation_uid == "c_101"
+
+    # 2. record_turn_audit 经 parent_join 收口 FK（且找不到父会话时 fail-closed 不误改 c_202 行）
+    await emb.record_turn_audit(
+        TurnAuditRecord(
+            run_id="r_shared",
+            conversation_uid="c_101",
+            user_id="101",
+            mode="default",
+            status="succeeded",
+        )
+    )
+    await emb.record_turn_audit(
+        TurnAuditRecord(
+            run_id="r_shared",
+            conversation_uid="c_not_exists",
+            user_id="999",
+            mode="default",
+            status="succeeded",
+        )
+    )
+    async with sf() as session:
+        row_22 = (await session.execute(select(t_msg.c.evidence).where(t_msg.c.id == 22))).scalar_one()
+        assert row_22 == {"charts": ["keep_202"]}
+
+    # 3. TableMappingSpec.encode_id 接线 message_uid -> BigInt message_id，且不误伤 String audit_uid
+    tool_store = MappedSqlToolAuditStore(
+        sf,
+        TableMappingSpec(
+            table=t_tool,
+            columns={"message_uid": "message_id"},
+            id_codec=int,
+            parent_join=pj,
+        ),
+    )
+    await tool_store.record_tool_audit(
+        ToolAuditRecord(
+            audit_uid="aud_keep_str",
+            run_id="r_shared",
+            conversation_uid="c_101",
+            message_uid="456",
+            user_id="101",
+            mode="default",
+            phase="act_tools",
+            tool_name="sql",
+            status="ok",
+            ok=True,
+        )
+    )
+    async with sf() as session:
+        t_row = (await session.execute(select(t_tool))).mappings().one()
+        assert t_row["message_id"] == 456
+        assert t_row["audit_uid"] == "aud_keep_str"
+
+    # 4. mark_interrupted_running_tasks 补写 stage="interrupted"，回读状态为 interrupted
+    ledger = MappedSqlTaskLedgerStore(
+        sf,
+        TableMappingSpec(
+            table=t_task,
+            status_to_db={"interrupted": "failed"},
+        ),
+    )
+    await ledger.create_task(
+        AsyncTaskRecord(
+            task_uid="t_run_int",
+            task_type="pdf",
+            title="导出",
+            status="running",
+            worker_id="w1",
+        )
+    )
+    affected = await ledger.mark_interrupted_running_tasks(worker_id="w1")
+    assert affected == 1
+    reloaded = await ledger.get_task("t_run_int")
+    assert reloaded is not None and reloaded.status == "interrupted" and reloaded.stage == "interrupted"
+
+    # 5. 回归边界：record_turn_audit 空 conversation_uid 在 parent_join 下 Fail-Closed、
+    #    user_id=0 不丢、SaString/空白 message_uid 不误编码
+    await emb.record_turn_audit(
+        TurnAuditRecord(
+            run_id="r_shared",
+            conversation_uid="   ",
+            user_id="101",
+            mode="default",
+            status="succeeded",
+        )
+    )
+    async with sf() as session:
+        async with session.begin():
+            await session.execute(t_conv.insert().values(id=3, conversation_uid="c_zero", user_id=0))
+            await session.execute(
+                t_msg.insert().values(
+                    id=33,
+                    conversation_id=3,
+                    run_id="r_zero",
+                    role="assistant",
+                    evidence={"turn_audit": {"runId": "r_zero", "mode": "default", "status": "succeeded"}},
+                    created_at=now_naive,
+                )
+            )
+    zero_turns = await emb.list_turn_audits(user_id=0)
+    assert len(zero_turns) == 1 and zero_turns[0].user_id == "0"
+
+    t_tool_str_msg = Table(
+        "tool_str_msg_b11",
+        md,
+        Column("id", Integer, primary_key=True, autoincrement=True),
+        Column("conversation_id", Integer, ForeignKey("conv_b11.id"), nullable=False),
+        Column("message_uid", String(64), nullable=True),
+        Column("run_id", String(64), nullable=False),
+        Column("mode", String(32), nullable=False),
+        Column("tool_name", String(64), nullable=False),
+        Column("created_at", DateTime(timezone=False), nullable=False),
+    )
+    async with engine.begin() as conn:
+        await conn.run_sync(md.create_all)
+    str_msg_store = MappedSqlToolAuditStore(
+        sf,
+        TableMappingSpec(table=t_tool_str_msg, id_codec=int, parent_join=pj),
+    )
+    await str_msg_store.record_tool_audit(
+        ToolAuditRecord(
+            audit_uid="aud_str_msg",
+            run_id="r_str",
+            conversation_uid="c_101",
+            message_uid="msg_non_numeric",
+            user_id="101",
+            mode="default",
+            phase="act_tools",
+            tool_name="sql",
+            status="ok",
+            ok=True,
+        )
+    )
+    # message_id 为 BigInt 但 message_uid 为空串时安全跳过/写 NULL，不抛 ValueError
+    await tool_store.record_tool_audit(
+        ToolAuditRecord(
+            audit_uid="aud_blank_msg",
+            run_id="r_blank",
+            conversation_uid="c_101",
+            message_uid="  ",
+            user_id="101",
+            mode="default",
+            phase="act_tools",
+            tool_name="sql",
+            status="ok",
+            ok=True,
+        )
+    )
+    async with sf() as session:
+        str_row = (await session.execute(select(t_tool_str_msg))).mappings().one()
+        assert str_row["message_uid"] == "msg_non_numeric"
+
+    await engine.dispose()

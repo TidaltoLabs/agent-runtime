@@ -6,6 +6,7 @@ import asyncio
 import contextlib
 from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass, field
+from datetime import datetime
 from typing import Any
 
 from tidaltolabs.agent_core import (
@@ -82,6 +83,8 @@ class TurnLifecycleCoordinator:
         auto_compact_history: bool = True,
         compactor_slot: str = "chat.compactor",
         persist_intermediate_steps: bool = True,
+        persist_final_assistant: bool = True,
+        persist_empty_deliverable_assistant: bool = True,
         context_loader: TurnContextLoader | None = None,
         pairing_port: ToolResultPairingPort | None = None,
         empty_reply_fallback: EmptyReplyFallbackPort | None = None,
@@ -108,6 +111,8 @@ class TurnLifecycleCoordinator:
             auto_compact_history=auto_compact_history,
             compactor_slot=compactor_slot,
             persist_intermediate_steps=persist_intermediate_steps,
+            persist_final_assistant=persist_final_assistant,
+            persist_empty_deliverable_assistant=persist_empty_deliverable_assistant,
             default_empty_reply=default_empty_reply,
             paused_sibling_placeholder=paused_sibling_placeholder,
         )
@@ -157,6 +162,24 @@ class TurnLifecycleCoordinator:
     def persist_intermediate_steps(self, value: bool) -> None:
         self.runner.persist_intermediate_steps = value
 
+    @property
+    def persist_final_assistant(self) -> bool:
+        """委托读写底层 `TurnRunner.persist_final_assistant`。"""
+        return self.runner.persist_final_assistant
+
+    @persist_final_assistant.setter
+    def persist_final_assistant(self, value: bool) -> None:
+        self.runner.persist_final_assistant = value
+
+    @property
+    def persist_empty_deliverable_assistant(self) -> bool:
+        """委托读写底层 `TurnRunner.persist_empty_deliverable_assistant`。"""
+        return self.runner.persist_empty_deliverable_assistant
+
+    @persist_empty_deliverable_assistant.setter
+    def persist_empty_deliverable_assistant(self, value: bool) -> None:
+        self.runner.persist_empty_deliverable_assistant = value
+
     def schedule_compaction(self, *, conversation_uid: str, run_id: str) -> None:
         """非阻塞调度后台历史滚动摘要任务。"""
         self.runner.schedule_compaction(conversation_uid=conversation_uid, run_id=run_id)
@@ -177,6 +200,8 @@ class TurnLifecycleCoordinator:
         before_step: BeforeStepCallback | None = None,
         on_step_persisted: OnStepPersistedCallback | None = None,
         context_summary_override: str | None = None,
+        llm: Any | None = None,
+        fallback_since: datetime | None = None,
     ) -> tuple[str, str]:
         """校验模式权限、抢占 Broker 锁、加载历史、落库 user 消息并启动异步运行流。"""
         mode_spec = self.app.get_mode(mode)
@@ -205,6 +230,7 @@ class TurnLifecycleCoordinator:
                     is_cancelled=_combined_cancel,
                     before_step=before_step,
                     on_step_persisted=on_step_persisted,
+                    llm=llm,
                 )
             ) as stream:
                 async for frame in stream:
@@ -230,6 +256,7 @@ class TurnLifecycleCoordinator:
                 run_id=assigned,
                 context_summary_override=context_summary_override,
                 persist_user_message=True,
+                fallback_since=fallback_since,
             )
             prepared = await self.runner.prepare_turn(load_req)
         except BaseException:

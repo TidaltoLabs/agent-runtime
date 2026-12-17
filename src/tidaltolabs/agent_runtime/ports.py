@@ -56,6 +56,7 @@ class TurnLoadRequest:
     run_id: str | None = None
     context_summary_override: str | None = None
     persist_user_message: bool = True
+    fallback_since: datetime | None = None
 
 
 @dataclass(slots=True)
@@ -67,6 +68,10 @@ class PreparedTurn:
     system_prefix_override: str | None = None
     user_persisted: bool = False
     metadata: dict[str, Any] = field(default_factory=dict)
+    context_window: int | None = None
+    micro_compact_trigger_tokens: int | None = None
+    overflow_hard_limit_tokens: int | None = None
+    fallback_since: datetime | None = None
 
 
 @dataclass(slots=True)
@@ -82,6 +87,7 @@ class TurnRunOutcome:
     pending_hitl: Any = None
     reused_fallback_reply: bool = False
     cancelled: bool = False
+    metadata: dict[str, Any] = field(default_factory=dict)
 
 
 @runtime_checkable

@@ -621,6 +621,7 @@ async def test_extract_paused_call_id_reused_fallback_snapshot_and_coordinator_p
         audits=audits,
         empty_reply_fallback=_SimpleFallback(),
         auto_compact_history=False,
+        persist_empty_deliverable_assistant=True,
     )
     outcome = await runner.run_turn(
         TurnLoadRequest(conversation_uid="conv_reused_steps", message="go", user_id="u1", mode="im")
@@ -631,6 +632,21 @@ async def test_extract_paused_call_id_reused_fallback_snapshot_and_coordinator_p
     snap_msgs = [m for m in msgs if m.role == "assistant" and m.metadata.get("reusedFallbackReply") is True]
     assert len(snap_msgs) == 1
     assert snap_msgs[0].blocks == [] and snap_msgs[0].metadata["turnSnapshot"]["steps"]
+
+    # 默认 persist_empty_deliverable_assistant=False 下（IM/C7 宿主）不应追加空 blocks=[] assistant 行
+    runner_c7 = TurnRunner(
+        app=app,
+        history=history,
+        audits=audits,
+        empty_reply_fallback=_SimpleFallback(),
+        auto_compact_history=False,
+    )
+    outcome_c7 = await runner_c7.run_turn(
+        TurnLoadRequest(conversation_uid="conv_reused_c7_no_empty", message="go", user_id="u1", mode="im")
+    )
+    assert outcome_c7.reused_fallback_reply is True
+    msgs_c7 = await history.get_recent_messages("conv_reused_c7_no_empty", limit=10)
+    assert not any(m.role == "assistant" and m.blocks == [] for m in msgs_c7)
 
     # 直接构造 PreparedTurn 调用 stream_prepared_turn 也应注入 system_prefix_override
     from tidaltolabs.agent_core import TurnInput
@@ -727,3 +743,189 @@ async def test_turn_runner_clears_paused_call_id_on_call_llm_phase() -> None:
 
     await runner.shutdown()
     await app.aclose()
+
+
+@pytest.mark.asyncio
+async def test_turn_runner_b11_per_turn_llm_budget_metadata_refused_and_fallback_since() -> None:
+    """验证 b11：per-turn llm、动态预算、system_prefix_override、metadata 回传、refused 排除与 fallback_since。"""
+    from datetime import datetime, timedelta, timezone
+
+    from tidaltolabs.agent_core import GuardRefuse, TurnInput
+
+    seen_prompts: list[str] = []
+    seen_models: list[str] = []
+
+    def _override_handler(req: httpx.Request) -> httpx.Response:
+        body = json.loads(req.content.decode("utf-8"))
+        seen_models.append(str(body.get("model")))
+        sys_msgs = [m.get("content") for m in body.get("messages", []) if m.get("role") == "system"]
+        seen_prompts.append(str(sys_msgs[0] if sys_msgs else ""))
+        sse = (
+            'data: {"choices":[{"index":0,"delta":{"content":"b11-ok"}}]}\n\n'
+            'data: {"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}\n\n'
+            "data: [DONE]\n\n"
+        )
+        return httpx.Response(200, text=sse, headers={"content-type": "text/event-stream"})
+
+    default_llm = _build_llm(
+        [[{"choices": [{"index": 0, "delta": {"content": "should-not-run"}, "finish_reason": "stop"}]}]]
+    )
+    override_cfg = LlmKitConfig(
+        providers={"p": ProviderConfig(id="p", base_url="https://api.local/v1")},
+        models={
+            "p/m": ModelSpec(
+                id="p/m", provider="p", model_name="per-turn-model", kind="chat", api="openai-completions"
+            )
+        },
+        slots={"chat.main": SlotBinding(slot="chat.main", kind="chat", primary="p/m")},
+    )
+    override_hc = httpx.AsyncClient(transport=httpx.MockTransport(_override_handler))
+    override_llm = LlmRouter(override_cfg, http_client=override_hc)
+
+    app = AgentRuntimeApp(llm=default_llm)
+    app.register_mode(ModeSpec(name="im", system_prompt="DEFAULT_SYS", model_slots={"main": "chat.main"}))
+
+    class _DynamicLoader:
+        async def load_turn(self, request: TurnLoadRequest) -> PreparedTurn:
+            _ = request
+            return PreparedTurn(
+                turn_input=TurnInput(message="你好", mode="im"),
+                system_prefix_override="DYNAMIC_SYSTEM_PREFIX",
+                context_window=64000,
+                micro_compact_trigger_tokens=12000,
+                overflow_hard_limit_tokens=48000,
+            )
+
+    history = InMemoryConversationStore()
+    runner = TurnRunner(
+        app=app,
+        history=history,
+        context_loader=_DynamicLoader(),
+        auto_compact_history=False,
+        persist_final_assistant=False,
+    )
+
+    seen_created_ctx: list[Any] = []
+    seen_budget_kwargs: list[dict[str, Any]] = []
+    orig_app_run_turn = app.run_turn
+
+    def _spy_budget_run_turn(turn: Any, **kwargs: Any) -> AsyncIterator[SseEventFrame]:
+        seen_budget_kwargs.append(
+            {
+                "context_window": kwargs.get("context_window"),
+                "micro_compact_trigger_tokens": kwargs.get("micro_compact_trigger_tokens"),
+                "overflow_hard_limit_tokens": kwargs.get("overflow_hard_limit_tokens"),
+            }
+        )
+        return orig_app_run_turn(turn, **kwargs)
+
+    app.run_turn = _spy_budget_run_turn  # type: ignore[method-assign]
+
+    def _on_ctx(ctx: Any) -> None:
+        seen_created_ctx.append(ctx)
+        ctx.metadata["card_message_id"] = "om_card_123"
+
+    outcome = await runner.run_turn(
+        TurnLoadRequest(conversation_uid="conv_b11_1", message="你好", user_id="u1", mode="im"),
+        llm=override_llm,
+        on_context_created=_on_ctx,
+    )
+    assert outcome.final_text == "b11-ok"
+    assert outcome.metadata.get("card_message_id") == "om_card_123"
+    assert seen_budget_kwargs == [
+        {
+            "context_window": 64000,
+            "micro_compact_trigger_tokens": 12000,
+            "overflow_hard_limit_tokens": 48000,
+        }
+    ]
+    assert seen_models == ["per-turn-model"]
+    assert seen_prompts == ["DYNAMIC_SYSTEM_PREFIX"]
+
+    # 验证 _filter_optional_kwargs 正确跳过 POSITIONAL_ONLY 参数而不抛 TypeError
+    from tidaltolabs.agent_runtime.runner import _filter_optional_kwargs
+
+    def _pos_only_stub(llm: Any, /, context_window: int | None = None) -> None:
+        _ = (llm, context_window)
+
+    assert _filter_optional_kwargs(_pos_only_stub, {"llm": "x", "context_window": 100}) == {
+        "context_window": 100
+    }
+    # persist_final_assistant=False 时不再向 CanonicalHistory 追加终版 assistant 消息
+    assert not any(m.role == "assistant" for m in await history.get_recent_messages("conv_b11_1", limit=10))
+
+    # 验证 refused 终态不误触发空正文兜底 / default_empty_reply 且不写空 blocks=[] 行
+    class _RefuseGuard:
+        order = 1
+
+        async def evaluate(self, _turn: Any, _mode: Any, _ctx: Any) -> GuardRefuse:
+            return GuardRefuse(error_code="POLICY_BLOCK", message="")
+
+    refuse_app = AgentRuntimeApp(llm=default_llm)
+    refuse_app.register_mode(ModeSpec(name="im", system_prompt="sys", model_slots={"main": "chat.main"}))
+    refuse_app.pipeline.register(_RefuseGuard())
+
+    seen_since: list[datetime | None] = []
+
+    class _FallbackRecorder:
+        async def find_last_plain_assistant_reply(
+            self,
+            _conversation_uid: str,
+            *,
+            since: datetime | None = None,
+            exclude_texts: Sequence[str] = (),
+        ) -> str | None:
+            _ = exclude_texts
+            seen_since.append(since)
+            return "不应被拒答复用的兜底"
+
+    refuse_runner = TurnRunner(
+        app=refuse_app,
+        history=history,
+        empty_reply_fallback=_FallbackRecorder(),
+        default_empty_reply="通用兜底",
+        auto_compact_history=False,
+    )
+    refuse_outcome = await refuse_runner.run_turn(
+        TurnLoadRequest(conversation_uid="conv_b11_refuse", message="禁止内容", user_id="u1", mode="im")
+    )
+    assert refuse_outcome.audit.status == "refused"
+    assert refuse_outcome.final_text == ""
+    assert seen_since == []
+    assert not any(m.role == "assistant" for m in await history.get_recent_messages("conv_b11_refuse", limit=10))
+
+    # 验证 fallback_since 显式透传给 EmptyReplyFallbackPort
+    custom_since = datetime.now(timezone.utc) - timedelta(minutes=5)
+
+    async def _empty_done(*args: Any, **kwargs: Any) -> AsyncIterator[SseEventFrame]:
+        _ = (args, kwargs)
+        yield EventToFrameMapper().done(finish_reason="stop")
+
+    refuse_app2 = AgentRuntimeApp(llm=default_llm)
+    refuse_app2.register_mode(ModeSpec(name="im", system_prompt="sys", model_slots={"main": "chat.main"}))
+    refuse_app2.run_turn = _empty_done  # type: ignore[method-assign]
+    fb_runner = TurnRunner(
+        app=refuse_app2,
+        history=history,
+        empty_reply_fallback=_FallbackRecorder(),
+        auto_compact_history=False,
+    )
+    fb_outcome = await fb_runner.run_turn(
+        TurnLoadRequest(
+            conversation_uid="conv_b11_fb_since",
+            message="hi",
+            user_id="u1",
+            mode="im",
+            fallback_since=custom_since,
+        )
+    )
+    assert fb_outcome.final_text == "不应被拒答复用的兜底"
+    assert seen_since == [custom_since]
+
+    await override_hc.aclose()
+    await runner.shutdown()
+    await app.aclose()
+    await refuse_runner.shutdown()
+    await refuse_app.aclose()
+    await fb_runner.shutdown()
+    await refuse_app2.aclose()

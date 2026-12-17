@@ -11,6 +11,7 @@ from datetime import datetime, timezone
 from typing import Any, Protocol, cast
 
 from sqlalchemy import ColumnElement, CursorResult, RowMapping, Table, and_, delete, func, select, update
+from sqlalchemy import String as SaString
 from tidaltolabs.agent_core import TextSanitizer
 from tidaltolabs.agent_protocol import (
     ArtifactRef,
@@ -164,6 +165,12 @@ class TableMappingSpec:
         if value is None:
             return None
         return self.owner_codec(value) if self.owner_codec is not None else value
+
+    def encode_id(self, value: Any) -> Any:
+        """使用 `id_codec` 转换主键或外键 ID；值为 `None` 或未配置编解码器时原样返回。"""
+        if value is None:
+            return None
+        return self.id_codec(value) if self.id_codec is not None else value
 
     def encode_datetime(self, logical: str, dt: datetime | None) -> datetime | None:
         """按映射目标列的 `timezone` 声明编码 datetime（无列时默认返回 aware UTC）。"""
@@ -808,6 +815,8 @@ class MappedSqlTaskLedgerStore:
         if worker_id is not None and m.has_col("worker_id"):
             conds.append(m.col("worker_id") == worker_id)
         values: dict[str, Any] = {m.col_name("status"): m.encode_status("interrupted")}
+        if m.has_col("stage") and m.encode_status("interrupted") == "failed":
+            values[m.col_name("stage")] = "interrupted"
         if m.has_col("error_message"):
             values[m.col_name("error_message")] = func.coalesce(
                 m.col("error_message"), "服务重启或主动停止导致任务中断"
@@ -887,10 +896,19 @@ class MappedSqlToolAuditStore:
             m.col_name("tool_name"): cleaned.tool_name,
         }
         m.put_optional(values, "user_id", m.encode_owner(cleaned.user_id))
+        audit_uid_val: Any = cleaned.audit_uid
+        if m.has_col("audit_uid") and not isinstance(m.col("audit_uid").type, SaString):
+            audit_uid_val = m.encode_id(cleaned.audit_uid)
+        message_uid_val: Any = cleaned.message_uid
+        if m.has_col("message_uid") and not isinstance(m.col("message_uid").type, SaString):
+            if isinstance(cleaned.message_uid, str) and not cleaned.message_uid.strip():
+                message_uid_val = None
+            else:
+                message_uid_val = m.encode_id(cleaned.message_uid)
         optional_fields: dict[str, Any] = {
-            "audit_uid": cleaned.audit_uid,
+            "audit_uid": audit_uid_val,
             "conversation_uid": cleaned.conversation_uid,
-            "message_uid": cleaned.message_uid,
+            "message_uid": message_uid_val,
             "step_id": cleaned.step_id,
             "parent_step_id": cleaned.parent_step_id,
             "subagent_id": cleaned.subagent_id,
@@ -1074,6 +1092,13 @@ class EmbeddedJsonAuditStore:
                 data.pop("conversationId", None)
                 data.pop("conversationUid", None)
                 data["conversation_uid"] = str(row["_parent_conv_uid"])
+        if "_parent_user_id" in row and row["_parent_user_id"] is not None:
+            raw_uid = data.get("user_id")
+            if raw_uid is None or str(raw_uid).strip() == "":
+                raw_uid = data.get("userId")
+            if raw_uid is None or str(raw_uid).strip() == "":
+                data.pop("userId", None)
+                data["user_id"] = str(row["_parent_user_id"])
         return TurnAuditRecord.model_validate(data)
 
     async def record_turn_audit(self, record: TurnAuditRecord) -> TurnAuditRecord:
@@ -1083,6 +1108,21 @@ class EmbeddedJsonAuditStore:
 
         async def _op(db: DbExecutor) -> TurnAuditRecord:
             conds: list[ColumnElement[bool]] = [tbl.c[self._run_id_col] == cleaned.run_id, *self._base_where]
+            pj = self._parent_join
+            if pj is not None and pj.fk_column in tbl.c:
+                if not cleaned.conversation_uid or not cleaned.conversation_uid.strip():
+                    # 配置了父子外键关联但缺少 conversation_uid 时 Fail-Closed 跳过，防止误改他人行
+                    return cleaned
+                parent_pk = await _resolve_parent_pk(
+                    db,
+                    pj,
+                    cleaned.conversation_uid,
+                    user_id=cleaned.user_id or None,
+                )
+                if parent_pk is None:
+                    # 找不到归属当前会话/属主的父记录时 Fail-Closed 跳过，防止误改同 run_id 他人行
+                    return cleaned
+                conds.append(tbl.c[pj.fk_column] == parent_pk)
             sel = select(tbl).where(and_(*conds))
             order_cols: list[Any] = []
             if self._created_col and self._created_col in tbl.c:
@@ -1130,7 +1170,10 @@ class EmbeddedJsonAuditStore:
         if use_join:
             assert pj is not None
             ptbl = pj.sa_table
-            stmt = select(tbl, ptbl.c[pj.conversation_uid_column].label("_parent_conv_uid")).select_from(
+            cols: list[Any] = [tbl, ptbl.c[pj.conversation_uid_column].label("_parent_conv_uid")]
+            if pj.user_id_column and pj.user_id_column in ptbl.c:
+                cols.append(ptbl.c[pj.user_id_column].label("_parent_user_id"))
+            stmt = select(*cols).select_from(
                 tbl.outerjoin(ptbl, tbl.c[pj.fk_column] == ptbl.c[pj.parent_pk_column])
             )
         else:

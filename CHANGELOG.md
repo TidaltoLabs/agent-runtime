@@ -2,6 +2,18 @@
 
 所有重要变更都将记录在本文件中。格式遵循 Keep a Changelog。
 
+## [1.0.0-beta.11] - 2026-12-17
+
+### `agent-runtime` 微内核与 `agent-runtime-sqlalchemy` 修复（全 3 包锁步 `1.0.0b11`）
+- **`TurnRunner` & `TurnLifecycleCoordinator` 宿主接入闭环**：
+  - `TurnLoadRequest` / `PreparedTurn` / `TurnRunOutcome` 新增 `context_window`、`micro_compact_trigger_tokens`、`overflow_hard_limit_tokens`、`fallback_since` 与 `metadata`（回传最终 `ctx.metadata`）；`run_turn` / `stream_turn` / `stream_prepared_turn` 支持 per-turn `llm` 与 `on_context_created`；
+  - `_flush_assistant()` 补齐 `is_refused` 判定禁止拒答触发空正文兜底，新增 `persist_final_assistant` 与 `persist_empty_deliverable_assistant` 双正交开关（`TurnRunner` 默认 `False` 保护 C7 配对，`TurnLifecycleCoordinator` 默认 `True` 并透传属性代理及 `start_turn` 的 `llm`/`fallback_since`）；
+- **`tidaltolabs-agent-runtime-sqlalchemy` 存量表 P0 修复**：
+  - `EmbeddedJsonAuditStore` 经 `ParentJoinSpec` 同步投影 `_parent_user_id` 回填缺失/空白 `user_id`（兼容 `user_id=0`），`record_turn_audit` 强制经父表外键收口且空 `conversation_uid` 时 Fail-Closed 跳过；
+  - `TableMappingSpec.encode_id` 正式接线 `id_codec`，在 `MappedSqlToolAuditStore.record_tool_audit` 按非字符型列转换 `message_uid`/`audit_uid`；
+  - `MappedSqlTaskLedgerStore.mark_interrupted_running_tasks` 补写 `stage="interrupted"`，与 `fail_task` 状态推导一致；
+- 对齐 `agent-protocol` / `agent-core` 与仓内子包依赖下界至 `>=1.0.0b11`。
+
 ## [1.0.0-beta.10] - 2026-12-17
 
 ### A08 正交微内核与自有表同构 P0 修复（全 3 包统一升版 `1.0.0b10`）

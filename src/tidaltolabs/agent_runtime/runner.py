@@ -216,6 +216,7 @@ class CanonicalHistoryLoader:
             user_message=user_msg,
             user_persisted=False,
             metadata=dict(request.metadata or {}),
+            fallback_since=request.fallback_since,
         )
 
 
@@ -278,6 +279,23 @@ def _with_system_prefix_override(turn_input: TurnInput, system_prefix_override: 
     )
 
 
+def _filter_optional_kwargs(fn: Any, optional_kwargs: dict[str, Any]) -> dict[str, Any]:
+    """按目标函数签名过滤可选透传关键字参数，兼容精简签名的自定义测试桩。"""
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return optional_kwargs
+    params = sig.parameters
+    if any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
+        return optional_kwargs
+    return {
+        k: v
+        for k, v in optional_kwargs.items()
+        if k in params
+        and params[k].kind in (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)
+    }
+
+
 class _RunnerExecutionSession:
     """单次无 Broker 轮次执行的状态收口器。"""
 
@@ -295,6 +313,13 @@ class _RunnerExecutionSession:
         is_cancelled: Callable[[], Awaitable[bool]] | None,
         before_step: BeforeStepCallback | None,
         on_step_persisted: OnStepPersistedCallback | None,
+        llm: Any | None = None,
+        system_prompt_override: str | None = None,
+        context_window: int | None = None,
+        micro_compact_trigger_tokens: int | None = None,
+        overflow_hard_limit_tokens: int | None = None,
+        fallback_since: datetime | None = None,
+        on_context_created: Callable[[AgentContext], None] | None = None,
     ) -> None:
         self._runner = runner
         self._run_id = run_id
@@ -307,6 +332,14 @@ class _RunnerExecutionSession:
         self._user_is_cancelled = is_cancelled
         self._before_step = before_step
         self._user_on_step_persisted = on_step_persisted
+        self._llm = llm
+        self._system_prompt_override = system_prompt_override
+        self._context_window = context_window
+        self._micro_compact_trigger_tokens = micro_compact_trigger_tokens
+        self._overflow_hard_limit_tokens = overflow_hard_limit_tokens
+        self._fallback_since = fallback_since
+        self._user_on_context_created = on_context_created
+        self._ctx: AgentContext | None = None
 
         self._assistant_chunks: list[str] = []
         self._saved_assistant = False
@@ -544,22 +577,29 @@ class _RunnerExecutionSession:
                 )
 
         final_text = (snap.clean_content if snap.content else "".join(self._assistant_chunks)).strip()
+        telem = snap.telemetry or {}
+        guard_verdict = str(telem.get("guardVerdict") or "").lower()
         is_cancelled = (
             self._was_cancelled
             or snap.status == "cancelled"
             or snap.phase == "cancelled"
             or snap.finish_reason == "cancelled"
         )
+        is_refused = (
+            snap.status == "refused"
+            or snap.finish_reason in {"guard_blocked", "refused", "policy_refused"}
+            or guard_verdict in {"block", "refuse", "deny"}
+        )
         is_failed = snap.status == "error" or snap.phase == "failed" or snap.error is not None
 
-        # 空正文规范化兜底：协同取消/失败/HITL 暂停时严禁触发空正文兜底与复用
-        if not final_text and not is_cancelled and not is_hitl_paused and not is_failed:
+        # 空正文规范化兜底：协同取消/拒答/失败/HITL 暂停时严禁触发空正文兜底与复用
+        if not final_text and not is_cancelled and not is_refused and not is_hitl_paused and not is_failed:
             if self._runner.empty_reply_fallback is not None:
                 excludes = (self._runner.default_empty_reply,) if self._runner.default_empty_reply else ()
                 try:
                     recovered = await self._runner.empty_reply_fallback.find_last_plain_assistant_reply(
                         self._conversation_uid,
-                        since=self._started_wall_time,
+                        since=self._fallback_since or self._started_wall_time,
                         exclude_texts=excludes,
                     )
                     if recovered and recovered.strip():
@@ -584,12 +624,16 @@ class _RunnerExecutionSession:
             or snap.pending_hitl is not None
             or snap.error is not None
         )
+        has_new_text = bool(final_text and not self._reused_fallback_reply)
+        should_persist_empty = bool(
+            self._runner.persist_empty_deliverable_assistant
+            and has_non_text_deliverable
+            and not has_new_text
+        )
         should_persist = bool(
-            self._runner.history is not None
-            and (
-                (not self._reused_fallback_reply and (final_text or has_non_text_deliverable))
-                or (self._reused_fallback_reply and has_non_text_deliverable)
-            )
+            self._runner.persist_final_assistant
+            and self._runner.history is not None
+            and (has_new_text or should_persist_empty)
         )
         if should_persist and self._runner.history is not None:
             try:
@@ -648,6 +692,10 @@ class _RunnerExecutionSession:
         exec_payload = dict(stashed_payload) if stashed_payload is not None else dict(public_summary)
         if handler is None:
             return
+        ctx_kwargs = _filter_optional_kwargs(
+            self._runner.app.create_context,
+            {"llm": self._llm} if self._llm is not None else {},
+        )
         ctx = self._runner.app.create_context(
             user_id=self._user_id,
             username=self._username,
@@ -657,6 +705,7 @@ class _RunnerExecutionSession:
             run_id=self._run_id,
             turn=self._turn_input,
             is_cancelled=self._combined_is_cancelled,
+            **ctx_kwargs,
         )
         await self._runner.jobs.submit(
             handler=handler,
@@ -679,10 +728,16 @@ class _RunnerExecutionSession:
             transformed = await transformed
         return transformed
 
+    def _capture_context(self, ctx: AgentContext) -> None:
+        self._ctx = ctx
+        if self._user_on_context_created is not None:
+            self._user_on_context_created(ctx)
+
     def build_outcome(self) -> TurnRunOutcome:
         snap = self._final_snapshot or self._normalize_incomplete_snapshot(self._acc.to_snapshot())
         elapsed_ms = max(0, int((time.perf_counter() - self._started_at) * 1000))
         audit = self._final_audit or self._build_turn_audit(snap, elapsed_ms)
+        final_meta = dict(self._ctx.metadata) if self._ctx is not None else dict(self._turn_input.metadata)
         return TurnRunOutcome(
             run_id=self._run_id,
             conversation_uid=self._conversation_uid,
@@ -693,10 +748,23 @@ class _RunnerExecutionSession:
             pending_hitl=snap.pending_hitl,
             reused_fallback_reply=self._reused_fallback_reply,
             cancelled=self._was_cancelled or snap.status == "cancelled" or snap.phase == "cancelled",
+            metadata=final_meta,
         )
 
     async def run_stream(self) -> AsyncIterator[SseEventFrame]:
         """执行单轮推演并流式产出强类型 SSE 事件帧。"""
+        optional_kwargs: dict[str, Any] = {"on_context_created": self._capture_context}
+        if self._llm is not None:
+            optional_kwargs["llm"] = self._llm
+        if self._system_prompt_override is not None:
+            optional_kwargs["system_prompt_override"] = self._system_prompt_override
+        if self._context_window is not None:
+            optional_kwargs["context_window"] = self._context_window
+        if self._micro_compact_trigger_tokens is not None:
+            optional_kwargs["micro_compact_trigger_tokens"] = self._micro_compact_trigger_tokens
+        if self._overflow_hard_limit_tokens is not None:
+            optional_kwargs["overflow_hard_limit_tokens"] = self._overflow_hard_limit_tokens
+        filtered_kwargs = _filter_optional_kwargs(self._runner.app.run_turn, optional_kwargs)
         try:
             async with _aclosing_iter(
                 self._runner.app.run_turn(
@@ -709,6 +777,7 @@ class _RunnerExecutionSession:
                     is_cancelled=self._combined_is_cancelled,
                     before_step=self._before_step,
                     on_step_persisted=self._combined_on_step_persisted,
+                    **filtered_kwargs,
                 )
             ) as raw_stream:
                 async for raw_frame in raw_stream:
@@ -797,6 +866,8 @@ class TurnRunner:
         auto_compact_history: bool = True,
         compactor_slot: str = "chat.compactor",
         persist_intermediate_steps: bool = True,
+        persist_final_assistant: bool = True,
+        persist_empty_deliverable_assistant: bool = False,
         default_empty_reply: str | None = None,
         paused_sibling_placeholder: str = "（该工具调用因人工确认暂停暂未执行。）",
     ) -> None:
@@ -817,6 +888,8 @@ class TurnRunner:
         self.auto_compact_history = auto_compact_history
         self.compactor_slot = compactor_slot
         self.persist_intermediate_steps = persist_intermediate_steps
+        self.persist_final_assistant = persist_final_assistant
+        self.persist_empty_deliverable_assistant = persist_empty_deliverable_assistant
         self.default_empty_reply = default_empty_reply
         self.paused_sibling_placeholder = paused_sibling_placeholder
         self._audit_listener_key: str | None = f"audit_sink:{id(self.audits)}" if self.audits is not None else None
@@ -937,6 +1010,8 @@ class TurnRunner:
 
         prepared = await self.context_loader.load_turn(request)
         prepared.turn_input = _with_system_prefix_override(prepared.turn_input, prepared.system_prefix_override)
+        if prepared.fallback_since is None and request.fallback_since is not None:
+            prepared.fallback_since = request.fallback_since
 
         if request.persist_user_message and not prepared.user_persisted and self.history is not None:
             user_msg = prepared.user_message or CanonicalMessage(
@@ -961,6 +1036,8 @@ class TurnRunner:
         is_cancelled: Callable[[], Awaitable[bool]] | None = None,
         before_step: BeforeStepCallback | None = None,
         on_step_persisted: OnStepPersistedCallback | None = None,
+        llm: Any | None = None,
+        on_context_created: Callable[[AgentContext], None] | None = None,
         outcome_box: list[TurnRunOutcome] | None = None,
     ) -> AsyncIterator[SseEventFrame]:
         """基于已装载的 `PreparedTurn` 驱动内核执行并直接异步产出 `SseEventFrame`。"""
@@ -978,6 +1055,13 @@ class TurnRunner:
             is_cancelled=is_cancelled,
             before_step=before_step,
             on_step_persisted=on_step_persisted,
+            llm=llm,
+            system_prompt_override=prepared.system_prefix_override,
+            context_window=prepared.context_window,
+            micro_compact_trigger_tokens=prepared.micro_compact_trigger_tokens,
+            overflow_hard_limit_tokens=prepared.overflow_hard_limit_tokens,
+            fallback_since=prepared.fallback_since,
+            on_context_created=on_context_created,
         )
         try:
             async with _aclosing_iter(session.run_stream()) as stream:
@@ -994,6 +1078,8 @@ class TurnRunner:
         is_cancelled: Callable[[], Awaitable[bool]] | None = None,
         before_step: BeforeStepCallback | None = None,
         on_step_persisted: OnStepPersistedCallback | None = None,
+        llm: Any | None = None,
+        on_context_created: Callable[[AgentContext], None] | None = None,
     ) -> AsyncIterator[SseEventFrame]:
         """一步完成上下文装载并直接流式产出强类型 SSE 事件帧（零 Broker）。"""
         prepared = await self.prepare_turn(request)
@@ -1008,6 +1094,8 @@ class TurnRunner:
                 is_cancelled=is_cancelled,
                 before_step=before_step,
                 on_step_persisted=on_step_persisted,
+                llm=llm,
+                on_context_created=on_context_created,
             )
         ) as stream:
             async for frame in stream:
@@ -1021,6 +1109,8 @@ class TurnRunner:
         is_cancelled: Callable[[], Awaitable[bool]] | None = None,
         before_step: BeforeStepCallback | None = None,
         on_step_persisted: OnStepPersistedCallback | None = None,
+        llm: Any | None = None,
+        on_context_created: Callable[[AgentContext], None] | None = None,
     ) -> TurnRunOutcome:
         """IM / CLI / 定时任务直驱入口：完成单轮推演、回调 `frame_consumer` 并返回 `TurnRunOutcome`。"""
         prepared = await self.prepare_turn(request)
@@ -1036,6 +1126,8 @@ class TurnRunner:
                 is_cancelled=is_cancelled,
                 before_step=before_step,
                 on_step_persisted=on_step_persisted,
+                llm=llm,
+                on_context_created=on_context_created,
                 outcome_box=outcome_box,
             )
         ) as stream:
