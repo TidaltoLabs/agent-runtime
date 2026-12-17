@@ -63,7 +63,7 @@ jobs:
           SA_WHL=$(ls dist/sqlalchemy/*.whl | head -n 1)
           FA_WHL=$(ls dist/fastapi/*.whl | head -n 1)
           uv run --isolated --no-project --refresh --with "$RT_WHL" python -c "import sys, tidaltolabs.agent_runtime as r; assert 'sqlalchemy' not in sys.modules and 'fastapi' not in sys.modules; print('runtime-only ok:', r.TurnLifecycleCoordinator, r.__version__)"
-          uv run --isolated --no-project --refresh --with "$RT_WHL" --with "$SA_WHL" --with "$FA_WHL" python -c "import tidaltolabs.agent_runtime as r, tidaltolabs.agent_runtime_sqlalchemy as s, tidaltolabs.agent_runtime_fastapi as f; print('all-3 ok:', r.__version__, s.SqlAlchemyStoreSuite, f.create_agent_runtime_router)"
+          uv run --isolated --no-project --refresh --with "$RT_WHL" --with "$SA_WHL" --with "$FA_WHL" python -c "import tidaltolabs.agent_runtime as r, tidaltolabs.agent_runtime_sqlalchemy as s, tidaltolabs.agent_runtime_fastapi as f; print('all-3 ok:', r.__version__, s.SqlAlchemyStoreSuite, f.create_fastapi_router)"
       - uses: actions/upload-artifact@v4
         with:
           name: dist-runtime
