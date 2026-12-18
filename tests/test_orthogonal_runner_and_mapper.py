@@ -1111,7 +1111,11 @@ async def test_b12_runner_guard_prefix_pairing_dedupe_empty_flag_timeout_and_map
         timeout_seconds=0.05,
     )
     assert to_outcome.cancelled is True
+    assert to_outcome.timed_out is True
+    assert to_outcome.finish_reason == "cancelled"
     assert to_outcome.audit.status == "cancelled"
+    assert to_outcome.audit.error_code == "TURN_TIMEOUT"
+    assert to_outcome.audit.reason_detail == "TURN_TIMEOUT"
     assert to_outcome.snapshot.status == "cancelled"
 
     async def _fast_delta_stream(*_args: Any, **_kwargs: Any) -> AsyncIterator[SseEventFrame]:
@@ -1133,13 +1137,64 @@ async def test_b12_runner_guard_prefix_pairing_dedupe_empty_flag_timeout_and_map
         timeout_seconds=0.05,
     )
     assert hang_outcome.cancelled is True
+    assert hang_outcome.timed_out is True
     assert hang_outcome.audit.status == "cancelled"
+    assert hang_outcome.audit.error_code == "TURN_TIMEOUT"
     assert hang_outcome.snapshot.status == "cancelled"
     with pytest.raises(ValueError):
         await hang_runner.run_turn(
             TurnLoadRequest(conversation_uid="conv_timeout_nan", message="q", user_id="u1", mode="im"),
             timeout_seconds=float("nan"),
         )
+
+    # 验证 prepare_turn 阶段超时同样受 timeout_seconds 总 deadline 覆盖，并返回 timed_out=True + TURN_TIMEOUT 审计
+    class _SlowLoader:
+        async def load_turn(self, request: TurnLoadRequest) -> PreparedTurn:
+            _ = request
+            await asyncio.sleep(0.3)
+            return PreparedTurn(turn_input=TurnInput(message="x", mode="im"))
+
+    prep_audits = InMemoryAuditStore()
+    prep_timeout_runner = TurnRunner(
+        app=slow_app,
+        context_loader=_SlowLoader(),
+        audits=prep_audits,
+        auto_compact_history=False,
+    )
+    prep_outcome = await prep_timeout_runner.run_turn(
+        TurnLoadRequest(conversation_uid="conv_prep_timeout", message="q", user_id="u1", mode="im"),
+        timeout_seconds=0.05,
+    )
+    assert prep_outcome.cancelled is True
+    assert prep_outcome.timed_out is True
+    assert prep_outcome.finish_reason == "cancelled"
+    assert prep_outcome.audit.error_code == "TURN_TIMEOUT"
+    assert prep_outcome.audit.reason_detail == "TURN_TIMEOUT"
+    assert prep_outcome.snapshot.status == "cancelled"
+    recorded_prep = await prep_audits.list_turn_audits(conversation_uid="conv_prep_timeout")
+    assert any(a.error_code == "TURN_TIMEOUT" and a.status == "cancelled" for a in recorded_prep)
+
+    # 对比验证：用户主动取消时 cancelled=True 但 timed_out=False
+    async def _cancellable_stream(*_args: Any, **kwargs: Any) -> AsyncIterator[SseEventFrame]:
+        is_c = kwargs.get("is_cancelled")
+        if is_c is not None and await is_c():
+            yield EventToFrameMapper().done(finish_reason="cancelled")
+            return
+        yield EventToFrameMapper().done(finish_reason="stop")
+
+    cancel_app = AgentRuntimeApp(llm=None)
+    cancel_app.register_mode(ModeSpec(name="im", system_prompt="sys", model_slots={"main": "chat.main"}))
+    cancel_app.run_turn = _cancellable_stream  # type: ignore[method-assign]
+    cancel_runner = TurnRunner(app=cancel_app, history=dedupe_history, auto_compact_history=False)
+    cancel_outcome = await cancel_runner.run_turn(
+        TurnLoadRequest(conversation_uid="conv_user_cancel", message="q", user_id="u1", mode="im"),
+        is_cancelled=lambda: asyncio.sleep(0, result=True),
+        timeout_seconds=2.0,
+    )
+    assert cancel_outcome.cancelled is True
+    assert cancel_outcome.timed_out is False
+    await cancel_runner.shutdown()
+    await cancel_app.aclose()
 
     # 验证 EventToFrameMapper 全部 19 类 SSE 帧工厂 + spaceCode 别名 + reason_overrides
     mapper = EventToFrameMapper(run_id="r_19")
@@ -1225,3 +1280,57 @@ async def test_b12_runner_guard_prefix_pairing_dedupe_empty_flag_timeout_and_map
     await slow_app.aclose()
     await hang_runner.shutdown()
     await hang_app.aclose()
+
+
+async def test_testing_contract_helpers_for_microkernel_ports() -> None:
+    """验证 testing.py 三大无表微内核窄端口契约校验套件（Pairing / Fallback / ContextLoader）。"""
+    from tidaltolabs.agent_protocol import TextBlock, ToolCallBlock
+
+    from tidaltolabs.agent_runtime.testing import (
+        verify_empty_reply_fallback_contract,
+        verify_turn_context_loader_contract,
+    )
+
+    store = _InMemoryPairingStore()
+    await verify_tool_result_pairing_contract(store, store, conversation_uid="conv_pair_rc1")
+
+    class _ContractFallbackStore(_InMemoryPairingStore):
+        async def find_last_plain_assistant_reply(
+            self,
+            conversation_uid: str,
+            *,
+            since: datetime | None = None,
+            exclude_texts: Sequence[str] = (),
+        ) -> str | None:
+            msgs = await self.get_recent_messages(conversation_uid, limit=100)
+            excluded = set(exclude_texts)
+            for msg in reversed(msgs):
+                if msg.role != "assistant":
+                    continue
+                if since is not None and msg.created_at is not None and msg.created_at < since:
+                    continue
+                if any(isinstance(blk, ToolCallBlock) for blk in msg.blocks):
+                    continue
+                txt = "".join(blk.text for blk in msg.blocks if isinstance(blk, TextBlock)).strip()
+                if txt and txt not in excluded:
+                    return txt
+            return None
+
+    fb_store = _ContractFallbackStore()
+    await verify_empty_reply_fallback_contract(fb_store, history=fb_store, conversation_uid="conv_fb_rc1")
+
+    loader_app = AgentRuntimeApp(llm=None)
+    loader_app.register_mode(ModeSpec(name="im", system_prompt="sys", model_slots={"main": "chat.main"}))
+    runner = TurnRunner(app=loader_app, history=fb_store, auto_compact_history=False)
+    assert runner.context_loader is not None
+    req = TurnLoadRequest(
+        conversation_uid="conv_loader_rc1",
+        message="hello",
+        user_id="u1",
+        mode="im",
+        persist_user_message=False,
+    )
+    prepared = await verify_turn_context_loader_contract(runner.context_loader, req)
+    assert prepared.turn_input.message == "hello"
+    await runner.shutdown()
+    await loader_app.aclose()

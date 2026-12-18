@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "tidaltolabs-agent-runtime-fastapi"
-version = "1.0.0b12"
+version = "1.0.0rc1"
 description = "Optional modular FastAPI REST/SSE router with OpenAPI response models and port-aware dynamic endpoint mounting for TidaltoLabs Agent Runtime."
 readme = "README.md"
 license = "Apache-2.0"
@@ -32,7 +32,7 @@ classifiers = [
   "Typing :: Typed",
 ]
 dependencies = [
-  "tidaltolabs-agent-runtime>=1.0.0b12",
+  "tidaltolabs-agent-runtime>=1.0.0rc1,<2.0",
   "fastapi>=0.115",
 ]
 

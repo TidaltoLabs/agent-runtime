@@ -2,6 +2,14 @@
 
 所有重要变更都将记录在本文件中。格式遵循 Keep a Changelog。
 
+## [1.0.0-rc.1] - 2026-12-18
+
+### `agent-runtime` 3 包 RC1 API 冻结与加固（`1.0.0rc1`）
+- **`TurnRunOutcome.timed_out` 与总墙钟超时覆盖**：`TurnRunner.run_turn(timeout_seconds=...)` 用统一单调 `deadline` 覆盖 `prepare_turn` + 执行流，超时产生 `cancelled=True, timed_out=True` 并在 `TurnAuditRecord` 记录 `TURN_TIMEOUT`（对比用户取消 `timed_out=False`）；
+- **`TurnLifecycleCoordinator.start_turn` 对齐**：补齐 `timeout_seconds: float | None = None` 并收紧 `on_context_created` 类型注解为 `AgentContext`；
+- **三大无表微内核窄端口契约测试套件**：`testing.py` 增强 `verify_tool_result_pairing_contract` 并新增 `verify_empty_reply_fallback_contract` / `verify_turn_context_loader_contract`；
+- **打包与垫片冻结**：为 `agent-runtime-fastapi` 与 `agent-runtime-sqlalchemy` 补齐 `py.typed`，明确 `tidaltolabs.agent_runtime.sqlalchemy` 垫片在 `1.x` 静默兼容；内部依赖统一收紧为 `>=1.0.0rc1,<2.0`。
+
 ## [1.0.0-beta.12] - 2026-12-18
 
 ### `agent-runtime` 微内核、`EventToFrameMapper` 与 `agent-runtime-sqlalchemy` 增强（全 3 包锁步 `1.0.0b12`）

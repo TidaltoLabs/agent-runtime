@@ -88,6 +88,7 @@ class TurnRunOutcome:
     reused_fallback_reply: bool = False
     used_default_empty_reply: bool = False
     cancelled: bool = False
+    timed_out: bool = False
     metadata: dict[str, Any] = field(default_factory=dict)
 
 

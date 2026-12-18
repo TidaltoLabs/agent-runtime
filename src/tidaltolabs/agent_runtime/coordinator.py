@@ -4,18 +4,20 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import time
 from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any
 
 from tidaltolabs.agent_core import (
+    AgentContext,
     AgentRuntimeApp,
     BeforeStepCallback,
     HitlResolution,
     OnStepPersistedCallback,
 )
-from tidaltolabs.agent_protocol import SseEventFrame
+from tidaltolabs.agent_protocol import DonePayload, SseEventFrame, TurnAuditRecord
 
 from tidaltolabs.agent_runtime.async_runner import AsyncJobManager
 from tidaltolabs.agent_runtime.broker import RunMeta, RunStreamBroker
@@ -213,9 +215,14 @@ class TurnLifecycleCoordinator:
         context_summary_override: str | None = None,
         llm: Any | None = None,
         fallback_since: datetime | None = None,
-        on_context_created: Callable[[Any], Awaitable[None] | None] | None = None,
+        on_context_created: Callable[[AgentContext], Awaitable[None] | None] | None = None,
+        timeout_seconds: float | None = None,
     ) -> tuple[str, str]:
         """校验模式权限、抢占 Broker 锁、加载历史、落库 user 消息并启动异步运行流。"""
+        if timeout_seconds is not None and (isinstance(timeout_seconds, bool) or not (timeout_seconds > 0)):
+            raise ValueError(f"timeout_seconds 必须为正数: {timeout_seconds!r}")
+        deadline = (time.monotonic() + float(timeout_seconds)) if timeout_seconds is not None else None
+
         mode_spec = self.app.get_mode(mode)
         mode_spec.access_policy.check_mode_access(mode_spec.name, principal)
 
@@ -223,14 +230,22 @@ class TurnLifecycleCoordinator:
 
         async def _runner(assigned_run_id: str) -> AsyncIterator[SseEventFrame]:
             prepared = await gate.wait_ready()
+            session_box: list[Any] = []
 
             async def _combined_cancel() -> bool:
+                if deadline is not None and time.monotonic() >= deadline:
+                    if session_box:
+                        session_box[-1]._timed_out = True
+                    return True
                 if await self.broker.is_cancelled(assigned_run_id):
                     return True
                 if is_cancelled is not None:
                     return bool(await is_cancelled())
                 return False
 
+            last_seq = 0
+            saw_terminal = False
+            timed_out_in_stream = False
             async with _aclosing_iter(
                 self.runner.stream_prepared_turn(
                     prepared,
@@ -244,10 +259,73 @@ class TurnLifecycleCoordinator:
                     on_step_persisted=on_step_persisted,
                     llm=llm,
                     on_context_created=on_context_created,
+                    _session_box=session_box,
                 )
             ) as stream:
-                async for frame in stream:
-                    yield frame
+                if deadline is None:
+                    async for frame in stream:
+                        last_seq = max(last_seq, frame.seq)
+                        if frame.event in {"done", "error"}:
+                            saw_terminal = True
+                        yield frame
+                else:
+                    while True:
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0:
+                            if session_box:
+                                session_box[-1]._timed_out = True
+                            timed_out_in_stream = True
+                            break
+                        next_task = asyncio.create_task(stream.__anext__())
+                        try:
+                            done, _ = await asyncio.wait({next_task}, timeout=remaining)
+                            if not done:
+                                if session_box:
+                                    session_box[-1]._timed_out = True
+                                timed_out_in_stream = True
+                                next_task.cancel()
+                                with contextlib.suppress(BaseException):
+                                    await next_task
+                                break
+                            try:
+                                frame = await next_task
+                            except StopAsyncIteration:
+                                break
+                        except BaseException:
+                            if not next_task.done():
+                                next_task.cancel()
+                                with contextlib.suppress(BaseException):
+                                    await next_task
+                            raise
+                        last_seq = max(last_seq, frame.seq)
+                        if frame.event in {"done", "error"}:
+                            saw_terminal = True
+                        yield frame
+
+            if timed_out_in_stream and not saw_terminal:
+                if not session_box and self.audits is not None:
+                    with contextlib.suppress(Exception):
+                        await self.audits.record_turn_audit(
+                            TurnAuditRecord(
+                                run_id=assigned_run_id,
+                                conversation_uid=conversation_uid,
+                                user_id=str(user_id),
+                                principal=stringify_principal(principal),
+                                mode=mode,
+                                status="cancelled",
+                                finish_reason="cancelled",
+                                reason_detail="TURN_TIMEOUT",
+                                phase="cancelled",
+                                error_code="TURN_TIMEOUT",
+                                error_message="轮次执行超过墙钟超时上限",
+                            )
+                        )
+                term_seq = last_seq + 1
+                yield SseEventFrame(
+                    event="done",
+                    seq=term_seq,
+                    payload=DonePayload(seq=term_seq, finish_reason="cancelled"),
+                )
 
         assigned = await self.broker.start_run(
             conversation_uid=conversation_uid,
@@ -271,11 +349,32 @@ class TurnLifecycleCoordinator:
                 persist_user_message=True,
                 fallback_since=fallback_since,
             )
-            prepared = await self.runner.prepare_turn(load_req)
-        except BaseException:
+            if deadline is None:
+                prepared = await self.runner.prepare_turn(load_req)
+            else:
+                prep_remaining = max(0.0, deadline - time.monotonic())
+                prepared = await asyncio.wait_for(self.runner.prepare_turn(load_req), timeout=prep_remaining)
+        except BaseException as exc:
             try:
                 gate.abort()
             finally:
+                if isinstance(exc, (TimeoutError, asyncio.TimeoutError)) and self.audits is not None:
+                    with contextlib.suppress(Exception):
+                        await self.audits.record_turn_audit(
+                            TurnAuditRecord(
+                                run_id=assigned,
+                                conversation_uid=conversation_uid,
+                                user_id=str(user_id),
+                                principal=stringify_principal(principal),
+                                mode=mode,
+                                status="cancelled",
+                                finish_reason="cancelled",
+                                reason_detail="TURN_TIMEOUT",
+                                phase="cancelled",
+                                error_code="TURN_TIMEOUT",
+                                error_message="轮次准备阶段超过墙钟超时上限",
+                            )
+                        )
                 with contextlib.suppress(Exception):
                     await asyncio.shield(self.broker.cancel_run(assigned))
             raise

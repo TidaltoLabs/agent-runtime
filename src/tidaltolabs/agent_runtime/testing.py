@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import uuid
+from collections.abc import Sequence
+from datetime import datetime, timedelta, timezone
 
 from tidaltolabs.agent_protocol import (
     ArtifactRef,
@@ -17,7 +19,15 @@ from tidaltolabs.agent_protocol import (
 
 from tidaltolabs.agent_runtime.audit import AuditStore
 from tidaltolabs.agent_runtime.hitl_store import HitlDraft, HitlDraftStore
-from tidaltolabs.agent_runtime.ports import TaskLedgerPort, ToolResultPairingPort, TurnHistoryPort
+from tidaltolabs.agent_runtime.ports import (
+    EmptyReplyFallbackPort,
+    PreparedTurn,
+    TaskLedgerPort,
+    ToolResultPairingPort,
+    TurnContextLoader,
+    TurnHistoryPort,
+    TurnLoadRequest,
+)
 from tidaltolabs.agent_runtime.stores import ConversationStore
 
 
@@ -225,11 +235,28 @@ async def verify_tool_result_pairing_contract(
     )
     assert repaired >= 1, "repair_paused_siblings 必须为同批兄弟 call_sibling 补齐占位"
 
+    mid = await history.get_recent_messages(cid, limit=10)
+    paused_results = [
+        blk.content
+        for m in mid
+        for blk in m.blocks
+        if isinstance(blk, ToolResultBlock) and blk.call_id == "call_paused"
+    ]
+    assert paused_results == [], "repair_paused_siblings 严禁提前覆写或补齐 paused_call_id 本身"
+
     await pairing.upsert_tool_result(
         cid,
         call_id="call_sibling",
         name="read_op",
         content="真实结果",
+        is_error=False,
+    )
+    # 二次幂等覆写：必须保持原地更新且只保留一条记录
+    await pairing.upsert_tool_result(
+        cid,
+        call_id="call_sibling",
+        name="read_op",
+        content="二次覆写结果",
         is_error=False,
     )
     recent = await history.get_recent_messages(cid, limit=10)
@@ -239,14 +266,108 @@ async def verify_tool_result_pairing_contract(
         for blk in m.blocks
         if isinstance(blk, ToolResultBlock) and blk.call_id == "call_sibling"
     ]
-    assert sibling_texts == ["真实结果"], "upsert_tool_result 必须原地覆写占位而不产生重复工具行"
+    assert sibling_texts == ["二次覆写结果"], "upsert_tool_result 必须原地覆写占位而不产生重复工具行"
+
+
+async def verify_empty_reply_fallback_contract(
+    fallback: EmptyReplyFallbackPort,
+    *,
+    history: TurnHistoryPort | None = None,
+    conversation_uid: str | None = None,
+    since: datetime | None = None,
+    expected_reply: str | None = None,
+    exclude_texts: Sequence[str] = (),
+) -> None:
+    """校验 EmptyReplyFallbackPort 排除 tool_calls 独白、since 时间下界与 exclude_texts 的契约。"""
+    cid = conversation_uid or f"conv_fallback_{uuid.uuid4().hex[:8]}"
+    if history is not None:
+        base_since = since or datetime.now(timezone.utc)
+        await history.append_messages(
+            cid,
+            [
+                CanonicalMessage(
+                    id=f"old_{uuid.uuid4().hex[:6]}",
+                    role="assistant",
+                    blocks=[TextBlock(text="早于边界的旧纯正文")],
+                    created_at=base_since - timedelta(seconds=30),
+                ),
+                CanonicalMessage(
+                    id=f"mono_{uuid.uuid4().hex[:6]}",
+                    role="assistant",
+                    blocks=[
+                        TextBlock(text="带工具调用的中间独白"),
+                        ToolCallBlock(call_id="call_mid", name="query_op", arguments={}),
+                    ],
+                    created_at=base_since + timedelta(seconds=5),
+                ),
+                CanonicalMessage(
+                    id=f"valid_{uuid.uuid4().hex[:6]}",
+                    role="assistant",
+                    blocks=[TextBlock(text="合法纯正文兜底")],
+                    created_at=base_since + timedelta(seconds=10),
+                ),
+                CanonicalMessage(
+                    id=f"excl_{uuid.uuid4().hex[:6]}",
+                    role="assistant",
+                    blocks=[TextBlock(text="应被排除的默认文案")],
+                    created_at=base_since + timedelta(seconds=15),
+                ),
+            ],
+        )
+        got = await fallback.find_last_plain_assistant_reply(
+            cid,
+            since=base_since,
+            exclude_texts=("应被排除的默认文案",),
+        )
+        assert got == "合法纯正文兜底", "必须忽略被排除文本与含 ToolCallBlock 的中间独白行"
+        excluded_all = await fallback.find_last_plain_assistant_reply(
+            cid,
+            since=base_since,
+            exclude_texts=("合法纯正文兜底", "应被排除的默认文案"),
+        )
+        assert excluded_all is None, "排除当前合法回复后，不得退回命中 tool_calls 中间独白或早于 since 的历史消息"
+        future = await fallback.find_last_plain_assistant_reply(
+            cid,
+            since=base_since + timedelta(seconds=60),
+        )
+        assert future is None, "since 晚于全部消息时间时必须返回 None"
+        return
+
+    got = await fallback.find_last_plain_assistant_reply(cid, since=since, exclude_texts=exclude_texts)
+    assert got == expected_reply, f"期望兜底回复 {expected_reply!r}，实际得到 {got!r}"
+    if got is not None:
+        after_excl = await fallback.find_last_plain_assistant_reply(
+            cid,
+            since=since,
+            exclude_texts=(*exclude_texts, got),
+        )
+        assert after_excl != got, "exclude_texts 必须排除指定文本"
+
+
+async def verify_turn_context_loader_contract(
+    loader: TurnContextLoader,
+    request: TurnLoadRequest,
+) -> PreparedTurn:
+    """校验 TurnContextLoader 返回强类型 PreparedTurn 的最小契约。"""
+    prepared = await loader.load_turn(request)
+    assert isinstance(prepared, PreparedTurn), "load_turn 必须返回 PreparedTurn 实例"
+    assert isinstance(prepared.metadata, dict), "PreparedTurn.metadata 必须为 dict"
+    return prepared
+
+
+assert_tool_result_pairing_port_contract = verify_tool_result_pairing_contract
+assert_empty_reply_fallback_port_contract = verify_empty_reply_fallback_contract
 
 
 __all__ = [
+    "assert_empty_reply_fallback_port_contract",
+    "assert_tool_result_pairing_port_contract",
     "verify_audit_store_contract",
     "verify_conversation_store_contract",
+    "verify_empty_reply_fallback_contract",
     "verify_hitl_draft_store_contract",
     "verify_history_port_contract",
     "verify_task_ledger_contract",
     "verify_tool_result_pairing_contract",
+    "verify_turn_context_loader_contract",
 ]

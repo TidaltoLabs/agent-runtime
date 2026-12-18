@@ -118,7 +118,7 @@ class _MinimalHistoryOnly:
 
 async def test_minimal_turn_lifecycle_coordinator_and_frame_transform() -> None:
     """验证 TurnLifecycleCoordinator 仅凭最小 TurnHistoryPort 即可运行，并支持 FrameTransform 与流直读。"""
-    assert __version__ == "1.0.0b12"
+    assert __version__ == "1.0.0rc1"
     llm = _build_llm()
     app = AgentRuntimeApp(llm=llm)
     app.register_mode(ModeSpec(name="default", system_prompt="sys"))
@@ -362,3 +362,84 @@ async def test_session_service_passthrough_callbacks_and_cancel() -> None:
 
     await svc.shutdown()
     await llm.aclose()
+
+
+async def test_coordinator_start_turn_timeout_and_typed_on_context_created() -> None:
+    """验证 TurnLifecycleCoordinator.start_turn(timeout_seconds=...) 覆盖 prepare 与执行流并收口审计与锁。"""
+    from collections.abc import AsyncIterator
+
+    from tidaltolabs.agent_runtime import PreparedTurn, TurnLifecycleCoordinator, TurnLoadRequest
+    from tidaltolabs.agent_runtime.mapper import EventToFrameMapper
+
+    async def _slow_run_turn(*_args: Any, **_kwargs: Any) -> AsyncIterator[SseEventFrame]:
+        mapper = EventToFrameMapper()
+        yield mapper.content_delta("开始输出")
+        await asyncio.sleep(0.5)
+        yield mapper.done(finish_reason="stop")
+
+    app = AgentRuntimeApp(llm=None)
+    app.register_mode(ModeSpec(name="default", system_prompt="sys"))
+    app.run_turn = _slow_run_turn  # type: ignore[method-assign]
+
+    broker = InMemoryRunBroker()
+    convs = InMemoryConversationStore()
+    audits = InMemoryAuditStore()
+    coord = TurnLifecycleCoordinator(
+        app=app,
+        broker=broker,
+        history=convs,
+        audits=audits,
+        auto_compact_history=False,
+    )
+
+    seen_ctx: list[AgentContext] = []
+
+    async def _on_ctx(ctx: AgentContext) -> None:
+        seen_ctx.append(ctx)
+
+    with pytest.raises(ValueError):
+        await coord.start_turn(conversation_uid="c_bad", message="q", user_id="u1", timeout_seconds=-1)
+
+    _, rid_stream_to = await coord.start_turn(
+        conversation_uid="c_to_stream",
+        message="问题",
+        user_id="u1",
+        timeout_seconds=0.06,
+        on_context_created=_on_ctx,
+    )
+    stream_frames = [f async for f in coord.stream_frames(rid_stream_to)]
+    assert stream_frames[-1].event == "done"
+    assert stream_frames[-1].payload.finish_reason == "cancelled"  # type: ignore[union-attr]
+    # 会话防重入锁必须立即释放
+    assert await coord.get_active_run_id("c_to_stream") is None
+    recorded = await audits.list_turn_audits(conversation_uid="c_to_stream")
+    assert any(a.error_code == "TURN_TIMEOUT" and a.status == "cancelled" for a in recorded)
+
+    # prepare_turn 阶段超时也必须释放会话锁、取消 broker 并记录 TURN_TIMEOUT 审计
+    class _SlowPrepareLoader:
+        async def load_turn(self, _req: TurnLoadRequest) -> PreparedTurn:
+            await asyncio.sleep(0.3)
+            raise AssertionError("unreachable")
+
+    coord_prep = TurnLifecycleCoordinator(
+        app=app,
+        broker=broker,
+        history=convs,
+        audits=audits,
+        context_loader=_SlowPrepareLoader(),
+        auto_compact_history=False,
+    )
+    with pytest.raises(TimeoutError):
+        await coord_prep.start_turn(
+            conversation_uid="c_to_prep",
+            message="准备超时",
+            user_id="u1",
+            timeout_seconds=0.05,
+        )
+    assert await coord_prep.get_active_run_id("c_to_prep") is None
+    prep_audits = await audits.list_turn_audits(conversation_uid="c_to_prep")
+    assert any(a.error_code == "TURN_TIMEOUT" and a.status == "cancelled" for a in prep_audits)
+
+    await coord.shutdown()
+    await coord_prep.shutdown()
+    await app.aclose()

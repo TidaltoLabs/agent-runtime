@@ -474,6 +474,14 @@ class _RunnerExecutionSession:
 
         err_code = err.get("errorCode")
         err_msg = err.get("message")
+        reason_detail = snap.reason_detail
+        if self._timed_out and audit_status == "cancelled":
+            if not reason_detail:
+                reason_detail = "TURN_TIMEOUT"
+            if not err_code:
+                err_code = "TURN_TIMEOUT"
+            if not err_msg:
+                err_msg = "轮次执行超过墙钟超时上限"
         if audit_status == "failed" and self._unhandled_exc is not None:
             if not err_code:
                 err_code = type(self._unhandled_exc).__name__
@@ -498,7 +506,7 @@ class _RunnerExecutionSession:
             mode=self._mode,
             status=audit_status,
             finish_reason=snap.finish_reason,
-            reason_detail=snap.reason_detail,
+            reason_detail=reason_detail,
             phase=snap.phase,
             transition_count=len(snap.transitions),
             total_steps=snap.total_steps if snap.total_steps is not None else len(snap.steps),
@@ -767,6 +775,7 @@ class _RunnerExecutionSession:
             reused_fallback_reply=self._reused_fallback_reply,
             used_default_empty_reply=self._used_default_empty_reply,
             cancelled=self._was_cancelled or self._timed_out or snap.status == "cancelled" or snap.phase == "cancelled",
+            timed_out=self._timed_out,
             metadata=final_meta,
         )
 
@@ -1127,6 +1136,67 @@ class TurnRunner:
             async for frame in stream:
                 yield frame
 
+    async def _build_timeout_outcome(
+        self,
+        request: TurnLoadRequest,
+        *,
+        started_perf: float,
+        err_msg: str,
+    ) -> TurnRunOutcome:
+        """构造准备阶段或零剩余预算下的墙钟超时收口结果，并按需落库审计记录。"""
+        eff_run_id = request.run_id or f"run_{uuid.uuid4().hex[:12]}"
+        elapsed_ms = max(0, int((time.perf_counter() - started_perf) * 1000))
+        snap = TurnSnapshot(
+            run_id=eff_run_id,
+            conversation_uid=request.conversation_uid,
+            mode=request.mode,
+            status="cancelled",
+            phase="cancelled",
+            finish_reason="cancelled",
+            reason_detail="TURN_TIMEOUT",
+            total_ms=elapsed_ms,
+            error={"errorCode": "TURN_TIMEOUT", "message": err_msg},
+        )
+        audit = TurnAuditRecord(
+            run_id=eff_run_id,
+            conversation_uid=request.conversation_uid,
+            user_id=str(request.user_id),
+            principal=stringify_principal(request.principal),
+            mode=request.mode,
+            status="cancelled",
+            finish_reason="cancelled",
+            reason_detail="TURN_TIMEOUT",
+            phase="cancelled",
+            transition_count=0,
+            total_steps=0,
+            tool_call_count=0,
+            subagent_count=0,
+            latency_ms=elapsed_ms,
+            error_code="TURN_TIMEOUT",
+            error_message=err_msg,
+        )
+        if self.audits is not None:
+            try:
+                audit = await self.audits.record_turn_audit(audit)
+            except Exception:
+                logger.warning(
+                    "写入超时轮次审计记录失败 conversation_uid=%s run_id=%s",
+                    request.conversation_uid,
+                    eff_run_id,
+                    exc_info=True,
+                )
+        return TurnRunOutcome(
+            run_id=eff_run_id,
+            conversation_uid=request.conversation_uid,
+            snapshot=snap,
+            audit=audit,
+            final_text="",
+            finish_reason="cancelled",
+            cancelled=True,
+            timed_out=True,
+            metadata=dict(request.metadata or {}),
+        )
+
     async def run_turn(
         self,
         request: TurnLoadRequest,
@@ -1142,7 +1212,20 @@ class TurnRunner:
         """IM / CLI / 定时任务直驱入口：完成单轮推演、回调 `frame_consumer` 并返回 `TurnRunOutcome`。"""
         if timeout_seconds is not None and (isinstance(timeout_seconds, bool) or not (timeout_seconds > 0)):
             raise ValueError(f"timeout_seconds 必须为正数: {timeout_seconds!r}")
-        prepared = await self.prepare_turn(request)
+        started_perf = time.perf_counter()
+        deadline = (time.monotonic() + float(timeout_seconds)) if timeout_seconds is not None else None
+        if deadline is None:
+            prepared = await self.prepare_turn(request)
+        else:
+            prep_timeout = max(0.0, deadline - time.monotonic())
+            try:
+                prepared = await asyncio.wait_for(self.prepare_turn(request), timeout=prep_timeout)
+            except (TimeoutError, asyncio.TimeoutError):
+                return await self._build_timeout_outcome(
+                    request,
+                    started_perf=started_perf,
+                    err_msg="轮次准备阶段超过墙钟超时上限",
+                )
         outcome_box: list[TurnRunOutcome] = []
         session_box: list[_RunnerExecutionSession] = []
 
@@ -1170,13 +1253,21 @@ class TurnRunner:
                         if inspect.isawaitable(res):
                             await res
 
-        if timeout_seconds is None:
+        if deadline is None:
             await _consume_stream()
             return outcome_box[-1]
 
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return await self._build_timeout_outcome(
+                request,
+                started_perf=started_perf,
+                err_msg="轮次执行超过墙钟超时上限",
+            )
+
         driver_task = asyncio.create_task(_consume_stream())
         try:
-            done, _ = await asyncio.wait({driver_task}, timeout=float(timeout_seconds))
+            done, _ = await asyncio.wait({driver_task}, timeout=remaining)
             if not done:
                 if session_box:
                     session_box[-1]._timed_out = True
@@ -1185,6 +1276,12 @@ class TurnRunner:
                     await driver_task
                 except asyncio.CancelledError:
                     pass
+                if not outcome_box:
+                    return await self._build_timeout_outcome(
+                        request,
+                        started_perf=started_perf,
+                        err_msg="轮次执行超过墙钟超时上限",
+                    )
             else:
                 await driver_task
         except asyncio.CancelledError:
