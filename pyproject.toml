@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "tidaltolabs-agent-runtime"
-version = "1.0.0b11"
+version = "1.0.0b12"
 description = "Tableless runtime microkernel, fine-grained micro-ports, Redis/in-memory SSE broker, HITL draft store, async job workbench, and distributed scheduler for TidaltoLabs Agent Kit."
 readme = "README.md"
 license = "Apache-2.0"
@@ -34,8 +34,8 @@ classifiers = [
   "Typing :: Typed",
 ]
 dependencies = [
-  "tidaltolabs-agent-protocol>=1.0.0b11",
-  "tidaltolabs-agent-core>=1.0.0b11",
+  "tidaltolabs-agent-protocol>=1.0.0b12",
+  "tidaltolabs-agent-core>=1.0.0b12",
 ]
 
 [project.optional-dependencies]
@@ -43,10 +43,10 @@ redis = [
   "redis>=5.0",
 ]
 fastapi = [
-  "tidaltolabs-agent-runtime-fastapi>=1.0.0b11",
+  "tidaltolabs-agent-runtime-fastapi>=1.0.0b12",
 ]
 sqlalchemy = [
-  "tidaltolabs-agent-runtime-sqlalchemy>=1.0.0b11",
+  "tidaltolabs-agent-runtime-sqlalchemy>=1.0.0b12",
 ]
 dev = [
   "pytest>=8.0",

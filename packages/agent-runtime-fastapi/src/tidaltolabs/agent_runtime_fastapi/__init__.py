@@ -21,7 +21,7 @@ from tidaltolabs.agent_runtime_fastapi.schemas import (
     StartTurnResponse,
 )
 
-__version__ = "1.0.0b11"
+__version__ = "1.0.0b12"
 
 __all__ = [
     "__version__",

@@ -3,9 +3,9 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from datetime import datetime, timezone
-from typing import Any, Protocol, runtime_checkable
+from typing import Any, Protocol, cast, runtime_checkable
 
 from tidaltolabs.agent_core import TextSanitizer
 from tidaltolabs.agent_protocol import ToolAuditRecord, ToolAuditStatus, TurnAuditRecord, TurnAuditStatus
@@ -114,6 +114,19 @@ class InMemoryAuditStore:
             self._tool_audits[cleaned.audit_uid] = cleaned
         return cleaned.model_copy(deep=True)
 
+    async def record_tool_audits_batch(
+        self,
+        records: Sequence[ToolAuditRecord],
+    ) -> list[ToolAuditRecord]:
+        """在单次锁上下文中批量脱敏并写入工具调用审计记录。"""
+        if not records:
+            return []
+        cleaned_list = [sanitize_tool_audit(rec, self._sanitizer) for rec in records]
+        async with self._lock:
+            for cleaned in cleaned_list:
+                self._tool_audits[cleaned.audit_uid] = cleaned
+        return [c.model_copy(deep=True) for c in cleaned_list]
+
     async def list_turn_audits(
         self,
         *,
@@ -168,11 +181,37 @@ class InMemoryAuditStore:
         return [it.model_copy(deep=True) for it in sliced]
 
 
+@runtime_checkable
+class ToolAuditWritePort(Protocol):
+    """仅需单条工具审计写入能力的最小下沉端口（用于批量写入助手降级适配）。"""
+
+    async def record_tool_audit(self, record: ToolAuditRecord) -> ToolAuditRecord: ...
+
+
+async def record_tool_audits_batch(
+    sink: AuditSink | ToolAuditWritePort,
+    records: Sequence[ToolAuditRecord],
+) -> list[ToolAuditRecord]:
+    """优先调用 `sink.record_tool_audits_batch` 批量写入工具审计；未实现时自动回退逐条写入。"""
+    if not records:
+        return []
+    batch_fn = getattr(sink, "record_tool_audits_batch", None)
+    if callable(batch_fn):
+        res = await batch_fn(records)
+        return list(cast(Sequence[ToolAuditRecord], res))
+    results: list[ToolAuditRecord] = []
+    for rec in records:
+        results.append(await sink.record_tool_audit(rec))
+    return results
+
+
 __all__ = [
     "AuditQueryPort",
     "AuditSink",
     "AuditStore",
     "InMemoryAuditStore",
+    "ToolAuditWritePort",
+    "record_tool_audits_batch",
     "sanitize_tool_audit",
     "sanitize_turn_audit",
 ]

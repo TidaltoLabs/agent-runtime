@@ -14,6 +14,8 @@ from tidaltolabs.agent_runtime.audit import (
     AuditSink,
     AuditStore,
     InMemoryAuditStore,
+    ToolAuditWritePort,
+    record_tool_audits_batch,
     sanitize_tool_audit,
     sanitize_turn_audit,
 )
@@ -92,7 +94,7 @@ from tidaltolabs.agent_runtime.stores import (
     TaskLedgerStore,
 )
 
-__version__ = "1.0.0b11"
+__version__ = "1.0.0b12"
 
 __all__ = [
     "__version__",
@@ -147,6 +149,7 @@ __all__ = [
     "TaskEventListener",
     "TaskLedgerPort",
     "TaskLedgerStore",
+    "ToolAuditWritePort",
     "ToolResultPairingPort",
     "TurnContextLoader",
     "TurnHistoryPort",
@@ -160,6 +163,7 @@ __all__ = [
     "frames_to_sse_with_heartbeat",
     "llm_messages_to_canonical",
     "map_finish_reason",
+    "record_tool_audits_batch",
     "sanitize_tool_audit",
     "sanitize_turn_audit",
     "stringify_principal",

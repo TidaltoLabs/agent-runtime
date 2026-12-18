@@ -86,6 +86,7 @@ class TurnRunOutcome:
     finish_reason: str | None = None
     pending_hitl: Any = None
     reused_fallback_reply: bool = False
+    used_default_empty_reply: bool = False
     cancelled: bool = False
     metadata: dict[str, Any] = field(default_factory=dict)
 

@@ -2,29 +2,43 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 from collections.abc import AsyncIterator, Sequence
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 import httpx
 import pytest
 from tidaltolabs.agent_core import (
+    AgentContext,
     AgentRuntimeApp,
+    GuardAllow,
     ModeSpec,
     RiskApprovalBeforeToolHook,
     ToolResult,
     ToolRiskLevel,
     ToolSpec,
+    TurnInput,
 )
-from tidaltolabs.agent_llm import LlmKitConfig, LlmRouter, ModelSpec, ProviderConfig, SlotBinding
+from tidaltolabs.agent_llm import (
+    LlmContentBlock,
+    LlmKitConfig,
+    LlmMessage,
+    LlmRouter,
+    ModelSpec,
+    ProviderConfig,
+    SlotBinding,
+)
 from tidaltolabs.agent_protocol import (
+    ALLOWED_EVENTS,
     CanonicalMessage,
     HitlRequestEventPayload,
     PhaseChangedPayload,
     SseEventFrame,
     StepEndPayload,
     StepStartPayload,
+    ToolAuditRecord,
     ToolCallBlock,
     ToolResultBlock,
 )
@@ -39,6 +53,7 @@ from tidaltolabs.agent_runtime import (
     TurnLoadRequest,
     TurnRunner,
     map_finish_reason,
+    record_tool_audits_batch,
     to_protocol_chart,
     to_protocol_table,
     to_protocol_task_card,
@@ -748,8 +763,6 @@ async def test_turn_runner_clears_paused_call_id_on_call_llm_phase() -> None:
 @pytest.mark.asyncio
 async def test_turn_runner_b11_per_turn_llm_budget_metadata_refused_and_fallback_since() -> None:
     """验证 b11：per-turn llm、动态预算、system_prefix_override、metadata 回传、refused 排除与 fallback_since。"""
-    from datetime import datetime, timedelta, timezone
-
     from tidaltolabs.agent_core import GuardRefuse, TurnInput
 
     seen_prompts: list[str] = []
@@ -929,3 +942,286 @@ async def test_turn_runner_b11_per_turn_llm_budget_metadata_refused_and_fallback
     await refuse_app.aclose()
     await fb_runner.shutdown()
     await refuse_app2.aclose()
+
+
+@pytest.mark.asyncio
+async def test_b12_runner_guard_prefix_pairing_dedupe_empty_flag_timeout_and_mapper_19() -> None:
+    """校验 b12 全部微内核、19 类 SSE 映射与批量审计降级契约。"""
+    seen_systems: list[str] = []
+
+    def _per_turn_handler(req: httpx.Request) -> httpx.Response:
+        body = json.loads(req.content.decode("utf-8"))
+        for msg in body.get("messages", []):
+            if msg.get("role") == "system":
+                seen_systems.append(str(msg.get("content", "")))
+        sse = (
+            'data: {"choices":[{"index":0,"delta":{"content":"OK_B12"}}]}\n\n'
+            'data: {"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}\n\n'
+            "data: [DONE]\n\n"
+        )
+        return httpx.Response(200, text=sse, headers={"content-type": "text/event-stream"})
+
+    per_turn_hc = httpx.AsyncClient(transport=httpx.MockTransport(_per_turn_handler))
+    per_turn_llm = LlmRouter(
+        LlmKitConfig(
+            providers={"p": ProviderConfig(id="p", base_url="https://api.local/v1")},
+            models={
+                "p/m": ModelSpec(
+                    id="p/m", provider="p", model_name="per-turn-model", kind="chat", api="openai-completions"
+                )
+            },
+            slots={"chat.main": SlotBinding(slot="chat.main", kind="chat", primary="p/m")},
+        ),
+        http_client=per_turn_hc,
+    )
+
+    class _AppendGuardHook:
+        order = 1
+
+        async def evaluate(self, _turn: Any, _mode: Any, _ctx: Any) -> GuardAllow:
+            return GuardAllow(system_prefix_append="[群历史] 小明问了Q1")
+
+    class _HostPrefixLoader:
+        async def load_turn(self, _request: TurnLoadRequest) -> PreparedTurn:
+            return PreparedTurn(
+                turn_input=TurnInput(message="hello", mode="im"),
+                system_prefix_override="HOST_PREFIX",
+            )
+
+    app_no_llm = AgentRuntimeApp(llm=None)
+    app_no_llm.register_mode(ModeSpec(name="im", system_prompt="DEFAULT_SYS", model_slots={"main": "chat.main"}))
+    app_no_llm.pipeline.register(_AppendGuardHook())
+
+    ctx_hooks_seen: list[str] = []
+
+    async def _async_ctx_hook(ctx: AgentContext) -> None:
+        await asyncio.sleep(0)
+        ctx_hooks_seen.append(ctx.run_id)
+
+    runner = TurnRunner(app=app_no_llm, context_loader=_HostPrefixLoader(), auto_compact_history=False)
+    outcome = await runner.run_turn(
+        TurnLoadRequest(conversation_uid="conv_b12_guard", message="hello", user_id="u1", mode="im"),
+        llm=per_turn_llm,
+        on_context_created=_async_ctx_hook,
+    )
+    assert outcome.final_text == "OK_B12"
+    assert outcome.used_default_empty_reply is False
+    assert outcome.reused_fallback_reply is False
+    assert len(ctx_hooks_seen) == 1
+    assert seen_systems and "HOST_PREFIX" in seen_systems[-1] and "[群历史] 小明问了Q1" in seen_systems[-1]
+
+    # 验证 pairing_port 与 on_step_persisted 不双写 tool_results
+    upserted: list[str] = []
+    forwarded_steps: list[tuple[str, int]] = []
+
+    class _PairingPort:
+        async def repair_paused_siblings(
+            self,
+            _conversation_uid: str,
+            *,
+            paused_call_id: str | None = None,
+            placeholder_content: str = "（该工具调用因人工确认暂停暂未执行。）",
+        ) -> int:
+            _ = (paused_call_id, placeholder_content)
+            return 0
+
+        async def upsert_tool_result(
+            self,
+            _conversation_uid: str,
+            *,
+            call_id: str,
+            name: str,
+            content: str,
+            is_error: bool = False,
+        ) -> bool | None:
+            _ = (name, content, is_error)
+            upserted.append(call_id)
+            return True
+
+    async def _fake_tool_stream(*_args: Any, **kwargs: Any) -> AsyncIterator[SseEventFrame]:
+        cb = kwargs.get("on_step_persisted")
+        assert cb is not None
+        res = cb(
+            [
+                LlmMessage(
+                    role="tool",
+                    blocks=(LlmContentBlock(type="tool_result", call_id="call_1", name="sql", content="result_1"),),
+                )
+            ],
+            "tool_results",
+        )
+        if asyncio.iscoroutine(res):
+            await res
+        yield EventToFrameMapper().content_delta("done")
+        yield EventToFrameMapper().done(finish_reason="stop")
+
+    fake_app = AgentRuntimeApp(llm=None)
+    fake_app.register_mode(ModeSpec(name="im", system_prompt="sys", model_slots={"main": "chat.main"}))
+    fake_app.run_turn = _fake_tool_stream  # type: ignore[method-assign]
+    dedupe_history = InMemoryConversationStore()
+    dedupe_runner = TurnRunner(
+        app=fake_app,
+        history=dedupe_history,
+        pairing_port=_PairingPort(),
+        dedupe_paired_tool_results=True,
+        auto_compact_history=False,
+    )
+
+    async def _on_step(msgs: Sequence[LlmMessage], kind: str) -> None:
+        forwarded_steps.append((kind, len(msgs)))
+
+    await dedupe_runner.run_turn(
+        TurnLoadRequest(conversation_uid="conv_dedupe", message="q", user_id="u1", mode="im"),
+        on_step_persisted=_on_step,
+    )
+    assert upserted == ["call_1"]
+    assert forwarded_steps == []
+
+    # 验证 used_default_empty_reply 在 default_empty_reply 兜底时为 True
+    async def _empty_stream(*_args: Any, **_kwargs: Any) -> AsyncIterator[SseEventFrame]:
+        yield EventToFrameMapper().done(finish_reason="stop")
+
+    empty_app = AgentRuntimeApp(llm=None)
+    empty_app.register_mode(ModeSpec(name="im", system_prompt="sys", model_slots={"main": "chat.main"}))
+    empty_app.run_turn = _empty_stream  # type: ignore[method-assign]
+    empty_runner = TurnRunner(
+        app=empty_app,
+        history=dedupe_history,
+        default_empty_reply="默认兜底",
+        auto_compact_history=False,
+    )
+    empty_outcome = await empty_runner.run_turn(
+        TurnLoadRequest(conversation_uid="conv_default_empty", message="q", user_id="u1", mode="im"),
+    )
+    assert empty_outcome.final_text == "默认兜底"
+    assert empty_outcome.used_default_empty_reply is True
+    assert empty_outcome.reused_fallback_reply is False
+
+    # 验证 timeout_seconds 墙钟超时保护与干净收口（含 frame_consumer 挂起中断时 audit/snapshot 均归 cancelled）
+    async def _slow_stream(*_args: Any, **_kwargs: Any) -> AsyncIterator[SseEventFrame]:
+        await asyncio.sleep(0.5)
+        yield EventToFrameMapper().done(finish_reason="stop")
+
+    slow_app = AgentRuntimeApp(llm=None)
+    slow_app.register_mode(ModeSpec(name="im", system_prompt="sys", model_slots={"main": "chat.main"}))
+    slow_app.run_turn = _slow_stream  # type: ignore[method-assign]
+    timeout_runner = TurnRunner(app=slow_app, history=dedupe_history, auto_compact_history=False)
+    to_outcome = await timeout_runner.run_turn(
+        TurnLoadRequest(conversation_uid="conv_timeout", message="q", user_id="u1", mode="im"),
+        timeout_seconds=0.05,
+    )
+    assert to_outcome.cancelled is True
+    assert to_outcome.audit.status == "cancelled"
+    assert to_outcome.snapshot.status == "cancelled"
+
+    async def _fast_delta_stream(*_args: Any, **_kwargs: Any) -> AsyncIterator[SseEventFrame]:
+        yield EventToFrameMapper().content_delta("partial")
+        await asyncio.sleep(0.5)
+        yield EventToFrameMapper().done(finish_reason="stop")
+
+    hang_app = AgentRuntimeApp(llm=None)
+    hang_app.register_mode(ModeSpec(name="im", system_prompt="sys", model_slots={"main": "chat.main"}))
+    hang_app.run_turn = _fast_delta_stream  # type: ignore[method-assign]
+    hang_runner = TurnRunner(app=hang_app, history=dedupe_history, auto_compact_history=False)
+
+    async def _slow_consumer(_frame: SseEventFrame) -> None:
+        await asyncio.sleep(0.5)
+
+    hang_outcome = await hang_runner.run_turn(
+        TurnLoadRequest(conversation_uid="conv_timeout_consumer", message="q", user_id="u1", mode="im"),
+        frame_consumer=_slow_consumer,
+        timeout_seconds=0.05,
+    )
+    assert hang_outcome.cancelled is True
+    assert hang_outcome.audit.status == "cancelled"
+    assert hang_outcome.snapshot.status == "cancelled"
+    with pytest.raises(ValueError):
+        await hang_runner.run_turn(
+            TurnLoadRequest(conversation_uid="conv_timeout_nan", message="q", user_id="u1", mode="im"),
+            timeout_seconds=float("nan"),
+        )
+
+    # 验证 EventToFrameMapper 全部 19 类 SSE 帧工厂 + spaceCode 别名 + reason_overrides
+    mapper = EventToFrameMapper(run_id="r_19")
+    frames = [
+        mapper.run_started(conversation_uid="c1", mode="data"),
+        mapper.thinking_delta("think"),
+        mapper.content_delta("hi"),
+        mapper.content_reset(reason="rewrite"),
+        mapper.context_compacted(before_tokens=100, after_tokens=40, kept_messages=2),
+        mapper.step_start(step_id="s1", tool_name="sql", title="查询"),
+        mapper.step_retry(step_id="s1", attempt=1, max_attempts=2, reason_code="SYNTAX"),
+        mapper.step_end(step_id="s1", status="ok", latency_ms=10),
+        mapper.subagent_step(
+            parent_step_id="s1",
+            subagent_id="sub1",
+            subagent_title="分析",
+            step_id="ss1",
+            status="ok",
+            title="完成",
+        ),
+        mapper.chart({"chartId": "c1", "chartType": "bar", "title": "柱图", "option": {}}),
+        mapper.custom_artifact(artifact_id="a1", artifact_type="canvas", title="画布", data={"k": 1}),
+        mapper.table({"columns": ["x"], "rows": [], "spaceCode": "org_1", "space_name": "部门"}, table_id="t1"),
+        mapper.evidence_meta(citations=[{"title": "doc"}]),
+        mapper.hitl_request(request_id="req1", kind="disambiguation", prompt="选一个"),
+        mapper.task_created({"taskUid": "tsk1", "taskType": "excel", "title": "导出"}),
+        mapper.async_task_updated(task_uid="tsk1", status="succeeded"),
+        mapper.phase_changed(from_phase="call_llm", to_phase="done", step=1),
+        mapper.done(finish_reason="custom_cb", reason_overrides={"custom_cb": "circuit_breaker"}),
+        mapper.error("ERR", "msg"),
+    ]
+    assert {f.event for f in frames} == set(ALLOWED_EVENTS)
+    assert [f.seq for f in frames] == list(range(1, 20))
+    assert frames[-2].payload.finish_reason == "circuit_breaker"  # type: ignore[union-attr]
+    tbl_norm = to_protocol_table({"columns": ["x"], "rows": [], "spaceCode": "sp1", "spaceName": "域1"}, "t2")
+    assert tbl_norm["scopeCode"] == "sp1" and tbl_norm["scopeName"] == "域1"
+    assert map_finish_reason("custom_x", reason_overrides={"custom_x": "refused"}) == "refused"
+
+    # 验证 record_tool_audits_batch 对未实现批量接口的 AuditSink 自动回退
+    class _SingleOnlySink(InMemoryAuditStore):
+        record_tool_audits_batch = None  # type: ignore[assignment]
+
+    single_sink = _SingleOnlySink()
+    batch_res = await record_tool_audits_batch(
+        single_sink,
+        [
+            ToolAuditRecord(
+                audit_uid="aud_fb_1",
+                run_id="r_fb",
+                conversation_uid="c_fb",
+                user_id="u1",
+                mode="im",
+                step_id="s1",
+                phase="act_tools",
+                tool_name="demo",
+                status="ok",
+                ok=True,
+            ),
+            ToolAuditRecord(
+                audit_uid="aud_fb_2",
+                run_id="r_fb",
+                conversation_uid="c_fb",
+                user_id="u1",
+                mode="im",
+                step_id="s2",
+                phase="act_tools",
+                tool_name="demo",
+                status="ok",
+                ok=True,
+            ),
+        ],
+    )
+    assert len(batch_res) == 2
+
+    await per_turn_hc.aclose()
+    await runner.shutdown()
+    await app_no_llm.aclose()
+    await dedupe_runner.shutdown()
+    await fake_app.aclose()
+    await empty_runner.shutdown()
+    await empty_app.aclose()
+    await timeout_runner.shutdown()
+    await slow_app.aclose()
+    await hang_runner.shutdown()
+    await hang_app.aclose()

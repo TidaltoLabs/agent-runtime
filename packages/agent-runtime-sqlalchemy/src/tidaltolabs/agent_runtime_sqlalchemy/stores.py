@@ -1110,10 +1110,8 @@ class SqlAlchemyAuditStore:
             err = exc
             return await self._sp.run_write(lambda conn: _op_update(conn, err))
 
-    async def record_tool_audit(self, record: ToolAuditRecord) -> ToolAuditRecord:
-        cleaned = sanitize_tool_audit(record, self._sanitizer)
-        tbl = self._tables.require("tool_audit")
-        values = {
+    def _tool_audit_values(self, cleaned: ToolAuditRecord) -> dict[str, Any]:
+        return {
             "run_id": cleaned.run_id,
             "conversation_uid": cleaned.conversation_uid,
             "message_uid": cleaned.message_uid,
@@ -1140,6 +1138,11 @@ class SqlAlchemyAuditStore:
             "created_at": _as_utc_req(cleaned.created_at),
         }
 
+    async def record_tool_audit(self, record: ToolAuditRecord) -> ToolAuditRecord:
+        cleaned = sanitize_tool_audit(record, self._sanitizer)
+        tbl = self._tables.require("tool_audit")
+        values = self._tool_audit_values(cleaned)
+
         async def _op_insert(conn: DbExecutor) -> ToolAuditRecord:
             existing = (
                 await conn.execute(select(tbl.c.audit_uid).where(tbl.c.audit_uid == cleaned.audit_uid))
@@ -1163,6 +1166,26 @@ class SqlAlchemyAuditStore:
         except IntegrityError as exc:
             err = exc
             return await self._sp.run_write(lambda conn: _op_update(conn, err))
+
+    async def record_tool_audits_batch(
+        self,
+        records: Sequence[ToolAuditRecord],
+    ) -> list[ToolAuditRecord]:
+        """在单次写事务内批量脱敏并插入工具调用审计记录。"""
+        if not records:
+            return []
+        cleaned_list = [sanitize_tool_audit(rec, self._sanitizer) for rec in records]
+        tbl = self._tables.require("tool_audit")
+        rows_to_insert = [{"audit_uid": c.audit_uid, **self._tool_audit_values(c)} for c in cleaned_list]
+        uids = [c.audit_uid for c in cleaned_list]
+
+        async def _op(conn: DbExecutor) -> list[ToolAuditRecord]:
+            await conn.execute(tbl.insert(), rows_to_insert)
+            fresh_rows = (await conn.execute(select(tbl).where(tbl.c.audit_uid.in_(uids)))).mappings().all()
+            by_uid = {str(row["audit_uid"]): self._row_to_tool_audit(row) for row in fresh_rows}
+            return [by_uid[uid] for uid in uids if uid in by_uid]
+
+        return await self._sp.run_write(_op)
 
     async def list_turn_audits(
         self,

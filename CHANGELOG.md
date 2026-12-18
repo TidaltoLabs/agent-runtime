@@ -2,6 +2,22 @@
 
 所有重要变更都将记录在本文件中。格式遵循 Keep a Changelog。
 
+## [1.0.0-beta.12] - 2026-12-18
+
+### `agent-runtime` 微内核、`EventToFrameMapper` 与 `agent-runtime-sqlalchemy` 增强（全 3 包锁步 `1.0.0b12`）
+- **`TurnRunner` & `TurnLifecycleCoordinator` 架构打磨**：
+  - `PreparedTurn.system_prefix_override` 仅注入 `ctx.metadata["system_prefix_override"]`，不再同时写死 `TurnSpec.system_prompt_override`，避免静默遮蔽 `PreTurnGuardHook` 对系统提示词的动态追加；
+  - 新增 `dedupe_paired_tool_results: bool = True` 防止 `pairing_port` 与 `on_step_persisted` 对 `tool_results` 双写；
+  - `TurnRunOutcome` 新增 `used_default_empty_reply: bool = False` 精确区分模型直出 / 复用历史纯正文 / 触发默认兜底三种收口来源；
+  - `TurnRunner.run_turn` 新增 `timeout_seconds: float | None = None` 墙钟超时保护（兼容 Python 3.10，`frame_consumer` 挂起取消统一归口 `cancelled` 并拦截 `NaN`），`on_context_created` 支持同步与异步回调，`TurnLifecycleCoordinator` 同步透传属性与参数；
+- **`EventToFrameMapper` & 契约测试增强**：
+  - 补齐全部 19 类 `ALLOWED_EVENTS` 强类型帧工厂方法，`to_protocol_table` 兼容 `spaceCode`/`space_code`/`spaceName`/`space_name` 别名，`map_finish_reason` 与 `done()` 支持 `reason_overrides`；
+  - `verify_audit_store_contract` 新增 `conversation_uid`、`run_id` 与 `check_audit_uid` 参数，适配模式 B 内嵌消息表与无 `audit_uid` 存量表；
+- **批量审计与 `agent-runtime-sqlalchemy` 增强**：
+  - 新增并导出 `ToolAuditWritePort` 与 `record_tool_audits_batch` 统一降级助手；`InMemoryAuditStore`、`SqlAlchemyAuditStore`、`MappedSqlToolAuditStore`、`CompositeAuditStore` 全面实现单事务批量插入（`MappedSqlToolAuditStore` 按有序异构键签名分段插入并缓存父会话外键，仅查 1 次父表）；
+  - `MappedSqlToolAuditStore` 新增 `status_resolver`、无 `status` 列内存精确过滤切片与 `Integer` 型 `ok` 列读写对称适配；`EmbeddedJsonAuditStore._decode_payload` 在 JSON 缺省时从消息行 `created_at` 列回填时间；
+- 对齐 `agent-protocol` / `agent-core` 与仓内子包依赖下界至 `>=1.0.0b12`。
+
 ## [1.0.0-beta.11] - 2026-12-17
 
 ### `agent-runtime` 微内核与 `agent-runtime-sqlalchemy` 修复（全 3 包锁步 `1.0.0b11`）

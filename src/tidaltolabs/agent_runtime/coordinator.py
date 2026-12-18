@@ -85,6 +85,7 @@ class TurnLifecycleCoordinator:
         persist_intermediate_steps: bool = True,
         persist_final_assistant: bool = True,
         persist_empty_deliverable_assistant: bool = True,
+        dedupe_paired_tool_results: bool = True,
         context_loader: TurnContextLoader | None = None,
         pairing_port: ToolResultPairingPort | None = None,
         empty_reply_fallback: EmptyReplyFallbackPort | None = None,
@@ -113,6 +114,7 @@ class TurnLifecycleCoordinator:
             persist_intermediate_steps=persist_intermediate_steps,
             persist_final_assistant=persist_final_assistant,
             persist_empty_deliverable_assistant=persist_empty_deliverable_assistant,
+            dedupe_paired_tool_results=dedupe_paired_tool_results,
             default_empty_reply=default_empty_reply,
             paused_sibling_placeholder=paused_sibling_placeholder,
         )
@@ -180,6 +182,15 @@ class TurnLifecycleCoordinator:
     def persist_empty_deliverable_assistant(self, value: bool) -> None:
         self.runner.persist_empty_deliverable_assistant = value
 
+    @property
+    def dedupe_paired_tool_results(self) -> bool:
+        """委托读写底层 `TurnRunner.dedupe_paired_tool_results`。"""
+        return self.runner.dedupe_paired_tool_results
+
+    @dedupe_paired_tool_results.setter
+    def dedupe_paired_tool_results(self, value: bool) -> None:
+        self.runner.dedupe_paired_tool_results = value
+
     def schedule_compaction(self, *, conversation_uid: str, run_id: str) -> None:
         """非阻塞调度后台历史滚动摘要任务。"""
         self.runner.schedule_compaction(conversation_uid=conversation_uid, run_id=run_id)
@@ -202,6 +213,7 @@ class TurnLifecycleCoordinator:
         context_summary_override: str | None = None,
         llm: Any | None = None,
         fallback_since: datetime | None = None,
+        on_context_created: Callable[[Any], Awaitable[None] | None] | None = None,
     ) -> tuple[str, str]:
         """校验模式权限、抢占 Broker 锁、加载历史、落库 user 消息并启动异步运行流。"""
         mode_spec = self.app.get_mode(mode)
@@ -231,6 +243,7 @@ class TurnLifecycleCoordinator:
                     before_step=before_step,
                     on_step_persisted=on_step_persisted,
                     llm=llm,
+                    on_context_created=on_context_created,
                 )
             ) as stream:
                 async for frame in stream:

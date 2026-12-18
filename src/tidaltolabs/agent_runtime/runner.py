@@ -319,7 +319,7 @@ class _RunnerExecutionSession:
         micro_compact_trigger_tokens: int | None = None,
         overflow_hard_limit_tokens: int | None = None,
         fallback_since: datetime | None = None,
-        on_context_created: Callable[[AgentContext], None] | None = None,
+        on_context_created: Callable[[AgentContext], Awaitable[None] | None] | None = None,
     ) -> None:
         self._runner = runner
         self._run_id = run_id
@@ -351,6 +351,8 @@ class _RunnerExecutionSession:
         self._started_wall_time = datetime.now(timezone.utc)
         self._paused_call_id: str | None = None
         self._reused_fallback_reply = False
+        self._used_default_empty_reply = False
+        self._timed_out = False
         self._final_text = ""
         self._final_snapshot: TurnSnapshot | None = None
         self._final_audit: TurnAuditRecord | None = None
@@ -361,6 +363,8 @@ class _RunnerExecutionSession:
         )
 
     async def _combined_is_cancelled(self) -> bool:
+        if self._timed_out or self._was_cancelled:
+            return True
         if self._user_is_cancelled is not None:
             return bool(await self._user_is_cancelled())
         return False
@@ -430,14 +434,24 @@ class _RunnerExecutionSession:
                         exc_info=True,
                     )
         if self._user_on_step_persisted is not None:
-            await self._user_on_step_persisted(msgs, kind)
+            forward_msgs: Sequence[LlmMessage] = (
+                remaining_msgs
+                if (
+                    self._runner.dedupe_paired_tool_results
+                    and kind == "tool_results"
+                    and self._runner.pairing_port is not None
+                )
+                else msgs
+            )
+            if forward_msgs:
+                await self._user_on_step_persisted(forward_msgs, kind)
 
     def _build_turn_audit(self, snap: TurnSnapshot, elapsed_ms: int) -> TurnAuditRecord:
         telem = snap.telemetry or {}
         usage = snap.usage or {}
         err = snap.error or {}
         guard_verdict = telem.get("guardVerdict")
-        if self._was_cancelled or snap.status == "cancelled" or snap.phase == "cancelled":
+        if self._was_cancelled or self._timed_out or snap.status == "cancelled" or snap.phase == "cancelled":
             audit_status: TurnAuditStatus = "cancelled"
         elif snap.status == "awaiting_hitl" or snap.phase == "parked_hitl":
             audit_status = "hitl_paused"
@@ -513,7 +527,7 @@ class _RunnerExecutionSession:
     def _normalize_incomplete_snapshot(self, snap: TurnSnapshot) -> TurnSnapshot:
         if self._saw_terminal_frame:
             return snap
-        if self._was_cancelled:
+        if self._was_cancelled or self._timed_out:
             return snap.model_copy(
                 update={
                     "status": "cancelled",
@@ -581,6 +595,7 @@ class _RunnerExecutionSession:
         guard_verdict = str(telem.get("guardVerdict") or "").lower()
         is_cancelled = (
             self._was_cancelled
+            or self._timed_out
             or snap.status == "cancelled"
             or snap.phase == "cancelled"
             or snap.finish_reason == "cancelled"
@@ -614,6 +629,7 @@ class _RunnerExecutionSession:
                     )
             if not final_text and self._runner.default_empty_reply:
                 final_text = self._runner.default_empty_reply
+                self._used_default_empty_reply = True
 
         has_non_text_deliverable = bool(
             snap.steps
@@ -728,10 +744,12 @@ class _RunnerExecutionSession:
             transformed = await transformed
         return transformed
 
-    def _capture_context(self, ctx: AgentContext) -> None:
+    async def _capture_context(self, ctx: AgentContext) -> None:
         self._ctx = ctx
         if self._user_on_context_created is not None:
-            self._user_on_context_created(ctx)
+            res = self._user_on_context_created(ctx)
+            if inspect.isawaitable(res):
+                await res
 
     def build_outcome(self) -> TurnRunOutcome:
         snap = self._final_snapshot or self._normalize_incomplete_snapshot(self._acc.to_snapshot())
@@ -747,7 +765,8 @@ class _RunnerExecutionSession:
             finish_reason=snap.finish_reason,
             pending_hitl=snap.pending_hitl,
             reused_fallback_reply=self._reused_fallback_reply,
-            cancelled=self._was_cancelled or snap.status == "cancelled" or snap.phase == "cancelled",
+            used_default_empty_reply=self._used_default_empty_reply,
+            cancelled=self._was_cancelled or self._timed_out or snap.status == "cancelled" or snap.phase == "cancelled",
             metadata=final_meta,
         )
 
@@ -868,6 +887,7 @@ class TurnRunner:
         persist_intermediate_steps: bool = True,
         persist_final_assistant: bool = True,
         persist_empty_deliverable_assistant: bool = False,
+        dedupe_paired_tool_results: bool = True,
         default_empty_reply: str | None = None,
         paused_sibling_placeholder: str = "（该工具调用因人工确认暂停暂未执行。）",
     ) -> None:
@@ -890,6 +910,7 @@ class TurnRunner:
         self.persist_intermediate_steps = persist_intermediate_steps
         self.persist_final_assistant = persist_final_assistant
         self.persist_empty_deliverable_assistant = persist_empty_deliverable_assistant
+        self.dedupe_paired_tool_results = dedupe_paired_tool_results
         self.default_empty_reply = default_empty_reply
         self.paused_sibling_placeholder = paused_sibling_placeholder
         self._audit_listener_key: str | None = f"audit_sink:{id(self.audits)}" if self.audits is not None else None
@@ -970,7 +991,8 @@ class TurnRunner:
         task.add_done_callback(self._bg_tasks.discard)
 
     async def _compact_history_bg(self, *, conversation_uid: str, run_id: str) -> None:
-        if self.history is None:
+        compact_llm = self.app.llm
+        if self.history is None or compact_llm is None:
             return
         lock = self._compact_locks.get(conversation_uid)
         if lock is None:
@@ -985,7 +1007,7 @@ class TurnRunner:
                 all_history = canonical_to_history_dicts(all_msgs)
                 existing_summary = await self._read_rolling_summary(conversation_uid)
                 outcome = await self.app.compaction.maybe_compact_history(
-                    llm=self.app.llm,
+                    llm=compact_llm,
                     compactor_slot=self.compactor_slot,
                     existing_summary=existing_summary,
                     history=all_history,
@@ -1037,12 +1059,14 @@ class TurnRunner:
         before_step: BeforeStepCallback | None = None,
         on_step_persisted: OnStepPersistedCallback | None = None,
         llm: Any | None = None,
-        on_context_created: Callable[[AgentContext], None] | None = None,
+        on_context_created: Callable[[AgentContext], Awaitable[None] | None] | None = None,
         outcome_box: list[TurnRunOutcome] | None = None,
+        _session_box: list[_RunnerExecutionSession] | None = None,
     ) -> AsyncIterator[SseEventFrame]:
         """基于已装载的 `PreparedTurn` 驱动内核执行并直接异步产出 `SseEventFrame`。"""
         eff_run_id = run_id or f"run_{uuid.uuid4().hex[:12]}"
         effective_turn_input = _with_system_prefix_override(prepared.turn_input, prepared.system_prefix_override)
+        # 仅将 PreparedTurn.system_prefix_override 注入 metadata，避免 TurnSpec 静默遮蔽 PreTurnGuardHook 增量修订
         session = _RunnerExecutionSession(
             runner=self,
             run_id=eff_run_id,
@@ -1056,13 +1080,15 @@ class TurnRunner:
             before_step=before_step,
             on_step_persisted=on_step_persisted,
             llm=llm,
-            system_prompt_override=prepared.system_prefix_override,
+            system_prompt_override=None,
             context_window=prepared.context_window,
             micro_compact_trigger_tokens=prepared.micro_compact_trigger_tokens,
             overflow_hard_limit_tokens=prepared.overflow_hard_limit_tokens,
             fallback_since=prepared.fallback_since,
             on_context_created=on_context_created,
         )
+        if _session_box is not None:
+            _session_box.append(session)
         try:
             async with _aclosing_iter(session.run_stream()) as stream:
                 async for frame in stream:
@@ -1079,7 +1105,7 @@ class TurnRunner:
         before_step: BeforeStepCallback | None = None,
         on_step_persisted: OnStepPersistedCallback | None = None,
         llm: Any | None = None,
-        on_context_created: Callable[[AgentContext], None] | None = None,
+        on_context_created: Callable[[AgentContext], Awaitable[None] | None] | None = None,
     ) -> AsyncIterator[SseEventFrame]:
         """一步完成上下文装载并直接流式产出强类型 SSE 事件帧（零 Broker）。"""
         prepared = await self.prepare_turn(request)
@@ -1110,32 +1136,64 @@ class TurnRunner:
         before_step: BeforeStepCallback | None = None,
         on_step_persisted: OnStepPersistedCallback | None = None,
         llm: Any | None = None,
-        on_context_created: Callable[[AgentContext], None] | None = None,
+        on_context_created: Callable[[AgentContext], Awaitable[None] | None] | None = None,
+        timeout_seconds: float | None = None,
     ) -> TurnRunOutcome:
         """IM / CLI / 定时任务直驱入口：完成单轮推演、回调 `frame_consumer` 并返回 `TurnRunOutcome`。"""
+        if timeout_seconds is not None and (isinstance(timeout_seconds, bool) or not (timeout_seconds > 0)):
+            raise ValueError(f"timeout_seconds 必须为正数: {timeout_seconds!r}")
         prepared = await self.prepare_turn(request)
         outcome_box: list[TurnRunOutcome] = []
-        async with _aclosing_iter(
-            self.stream_prepared_turn(
-                prepared,
-                conversation_uid=request.conversation_uid,
-                user_id=request.user_id,
-                username=request.username,
-                principal=request.principal,
-                run_id=request.run_id,
-                is_cancelled=is_cancelled,
-                before_step=before_step,
-                on_step_persisted=on_step_persisted,
-                llm=llm,
-                on_context_created=on_context_created,
-                outcome_box=outcome_box,
-            )
-        ) as stream:
-            async for frame in stream:
-                if frame_consumer is not None:
-                    res = frame_consumer(frame)
-                    if inspect.isawaitable(res):
-                        await res
+        session_box: list[_RunnerExecutionSession] = []
+
+        async def _consume_stream() -> None:
+            async with _aclosing_iter(
+                self.stream_prepared_turn(
+                    prepared,
+                    conversation_uid=request.conversation_uid,
+                    user_id=request.user_id,
+                    username=request.username,
+                    principal=request.principal,
+                    run_id=request.run_id,
+                    is_cancelled=is_cancelled,
+                    before_step=before_step,
+                    on_step_persisted=on_step_persisted,
+                    llm=llm,
+                    on_context_created=on_context_created,
+                    outcome_box=outcome_box,
+                    _session_box=session_box,
+                )
+            ) as stream:
+                async for frame in stream:
+                    if frame_consumer is not None:
+                        res = frame_consumer(frame)
+                        if inspect.isawaitable(res):
+                            await res
+
+        if timeout_seconds is None:
+            await _consume_stream()
+            return outcome_box[-1]
+
+        driver_task = asyncio.create_task(_consume_stream())
+        try:
+            done, _ = await asyncio.wait({driver_task}, timeout=float(timeout_seconds))
+            if not done:
+                if session_box:
+                    session_box[-1]._timed_out = True
+                driver_task.cancel()
+                try:
+                    await driver_task
+                except asyncio.CancelledError:
+                    pass
+            else:
+                await driver_task
+        except asyncio.CancelledError:
+            if not driver_task.done():
+                driver_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await driver_task
+            raise
+
         return outcome_box[-1]
 
     async def wait_background_tasks(self, *, timeout: float = 5.0) -> None:

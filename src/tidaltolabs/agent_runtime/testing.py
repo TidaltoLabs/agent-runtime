@@ -124,10 +124,13 @@ async def verify_audit_store_contract(
     audits: AuditStore,
     *,
     user_id: str | int = "contract_user",
+    conversation_uid: str | None = None,
+    run_id: str | None = None,
+    check_audit_uid: bool = True,
 ) -> None:
-    """校验 AuditStore 脱敏写入与分页查询契约。"""
-    cid = f"conv_aud_{uuid.uuid4().hex[:8]}"
-    rid = f"run_aud_{uuid.uuid4().hex[:8]}"
+    """校验 AuditStore 脱敏写入与分页查询契约（支持传入预设会话与禁用 audit_uid 强校验）。"""
+    cid = conversation_uid or f"conv_aud_{uuid.uuid4().hex[:8]}"
+    rid = run_id or f"run_aud_{uuid.uuid4().hex[:8]}"
     turn_rec = TurnAuditRecord(
         run_id=rid,
         conversation_uid=cid,
@@ -157,7 +160,10 @@ async def verify_audit_store_contract(
     )
     await audits.record_tool_audit(tool_rec)
     tools = await audits.list_tool_audits(user_id=user_id, run_id=rid)
-    assert any(t.audit_uid == aud_uid for t in tools)
+    if check_audit_uid:
+        assert any(t.audit_uid == aud_uid for t in tools)
+    else:
+        assert any(t.run_id == rid and t.tool_name == "demo_tool" for t in tools)
 
 
 async def verify_hitl_draft_store_contract(
