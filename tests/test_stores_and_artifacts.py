@@ -334,6 +334,6 @@ async def test_async_task_runner_delivery_card_failure_keeps_succeeded() -> None
     assert final_c.status == "succeeded"
     assert not any(
         getattr(f, "event", None) == "async_task_updated"
-        and getattr(f.payload, "status", None) in {"cancelled", "interrupted", "failed"}  # type: ignore[attr-defined]
+        and getattr(getattr(f, "payload", None), "status", None) in {"cancelled", "interrupted", "failed"}
         for f in cancel_frames
     )

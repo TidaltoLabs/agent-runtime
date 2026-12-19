@@ -1486,8 +1486,8 @@ async def test_turn_runner_parallel_tools_batch_upsert_end_to_end() -> None:
                 yield ChatStreamChunk(
                     kind="done",
                     tool_calls=(
-                        ToolCall(id="c1", name="t_a", arguments="{}"),
-                        ToolCall(id="c2", name="t_b", arguments="{}"),
+                        ToolCall(id="c1", name="t_a", arguments={}),
+                        ToolCall(id="c2", name="t_b", arguments={}),
                     ),
                     finish_reason="tool_calls",
                 )
