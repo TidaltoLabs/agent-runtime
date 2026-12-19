@@ -10,7 +10,7 @@
 
 业务应用常在模块导入阶段初始化 `broker`，此时 FastAPI `lifespan` 里的 Redis 连接池可能尚未建立：
 - **禁止**在模块级直接求值传固定 `None`；**应当**传入 `redis_provider=lambda: get_async_redis()`（与可选独立订阅连接 `sub_redis_provider`）。
-- `1.0.0b8` 的 `RedisStreamBroker` 在运行期按需解析 `redis_provider()`：即便导入期返回 `None`，只要后续 Redis 准备就绪，下次发布或订阅就会自动切换使用真实 Redis Streams（`is_using_fallback` 仅表示无可用客户端且开启 `auto_fallback=True`）。
+- `1.0.0` 的 `RedisStreamBroker` 在运行期按需解析 `redis_provider()`：即便导入期返回 `None`，只要后续 Redis 准备就绪，下次发布或订阅就会自动切换使用真实 Redis Streams（`is_using_fallback` 仅表示无可用客户端且开启 `auto_fallback=True`）。
 - 若订阅端有独立阻塞超时要求，`sub_redis_provider` 建议与写连接隔离（防阻塞 `XREAD` 饿死普通读写连接池）。
 
 ### 1.2 动态 TTL、活跃锁与属主安全取消
@@ -50,7 +50,7 @@ await stores.upgrade_schema()  # 或 upgrade_agent_schema_sync(sync_conn)
 `build_agent_tables()` 使用独立 `MetaData`，默认不注册到宿主 ORM `Base.metadata`。因此若宿主使用 Alembic `autogenerate`，务必在 `env.py` 注入 `make_alembic_include_object`：
 
 ```python
-from tidaltolabs.agent_runtime.sqlalchemy import make_alembic_include_object
+from tidaltolabs.agent_runtime_sqlalchemy import make_alembic_include_object
 
 context.configure(
     connection=connection,

@@ -1,6 +1,6 @@
 # agent-runtime 完整 API 与参数参考
 
-本文档列出 `tidaltolabs-agent-runtime==1.0.0b8` 的服务编排器、SSE 流 Broker、产物存储、后台任务池、定时调度、SQLAlchemy 存储套件及 16 个 FastAPI 标准路由契约。
+本文档列出 `tidaltolabs-agent-runtime==1.0.0` 的服务编排器、SSE 流 Broker、产物存储、后台任务池、定时调度、SQLAlchemy 存储套件及 16 个 FastAPI 标准路由契约。
 
 ---
 

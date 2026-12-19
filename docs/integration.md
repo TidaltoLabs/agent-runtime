@@ -8,11 +8,11 @@
 
 ```mermaid
 flowchart LR
-    Front["agent-web-core (AgentClient + TurnController)"] -- "POST /runs -> GET /runs/:id/stream?afterSeq=N" --> Router["agent-runtime (FastAPI Router)"]
-    Router --> Service["AgentSessionService"]
+    Front["agent-web-core (AgentClient + TurnController)"] -- "POST /runs -> GET /runs/:id/stream?afterSeq=N" --> Router["tidaltolabs-agent-runtime-fastapi"]
+    Router --> Service["AgentSessionService / TurnLifecycleCoordinator"]
     Service -- "1. 调用" --> Core["agent-core (AgentRuntimeApp)"]
     Service -- "2. 推/拉帧" --> Redis["RedisStreamBroker"]
-    Service -- "3. 持久化" --> PG["SqlAlchemyStoreSuite (7 表)"]
+    Service -- "3. 持久化" --> PG["tidaltolabs-agent-runtime-sqlalchemy (自有表/7 表)"]
     Service -- "4. 审计/文件" --> Art["LocalFsArtifactStore"]
 ```
 
@@ -22,7 +22,7 @@ flowchart LR
 
 ### 2.1 与 `@tidaltolabs/agent-client` / `@tidaltolabs/agent-state`（前端 L1）
 
-- **端点协议 100% 镜像**：`fastapi.py` 的 16 个路由与 `@tidaltolabs/agent-client` 默认 `DEFAULT_ENDPOINTS` 完全逐字匹配（例如 `/runs`、`/runs/stream`、`/runs/{run_id}/stream?afterSeq=0`、`/conversations/{uid}/active-run`、`/artifacts/{uid}`）。
+- **端点协议 100% 镜像**：`tidaltolabs.agent_runtime_fastapi` 的 16 个路由与 `@tidaltolabs/agent-client` 默认 `DEFAULT_ENDPOINTS` 完全逐字匹配（例如 `/runs`、`/runs/stream`、`/runs/{run_id}/stream?afterSeq=0`、`/conversations/{uid}/active-run`、`/artifacts/{uid}`）。
 - **F5 页面刷新零丢失续流**：
   1. 页面刷新后，前端调用 `GET /conversations/{uid}/active-run` 探测正在运行的 `runId`；
   2. 随后发起 `GET /runs/{runId}/stream?afterSeq=0`（或局部检查点 `afterSeq`）从 Redis Streams `XRANGE` 回放并无缝衔接 `XREAD` 增量帧。
