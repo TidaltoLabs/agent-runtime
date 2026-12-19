@@ -63,6 +63,7 @@ class MappedSqlConversationStore:
         tbl = m.sa_table
         now = _utc_now()
         encoded_owner = m.encode_owner(user_id)
+        encoded_conv_uid = m.encode_id_for_col("conversation_uid", conversation_uid)
 
         async def _apply_update(db: DbExecutor) -> None:
             upd_values: dict[str, Any] = {}
@@ -81,12 +82,12 @@ class MappedSqlConversationStore:
             if upd_values:
                 await db.execute(
                     update(tbl)
-                    .where(self._where_with_base(m.col("conversation_uid") == conversation_uid))
+                    .where(self._where_with_base(m.col("conversation_uid") == encoded_conv_uid))
                     .values(**upd_values)
                 )
 
         async def _op(db: DbExecutor) -> ConversationRecord:
-            stmt = select(tbl).where(self._where_with_base(m.col("conversation_uid") == conversation_uid))
+            stmt = select(tbl).where(self._where_with_base(m.col("conversation_uid") == encoded_conv_uid))
             existing = (await db.execute(stmt)).mappings().first()
             if existing is not None:
                 if str(m.get_val(existing, "user_id")) != str(encoded_owner):
@@ -95,7 +96,7 @@ class MappedSqlConversationStore:
             else:
                 ins_values: dict[str, Any] = {
                     **m.fixed_values,
-                    m.col_name("conversation_uid"): conversation_uid,
+                    m.col_name("conversation_uid"): encoded_conv_uid,
                     m.col_name("user_id"): encoded_owner,
                 }
                 m.put_optional(ins_values, "principal", principal)
@@ -137,7 +138,10 @@ class MappedSqlConversationStore:
     ) -> ConversationRecord | None:
         m = self._m
         tbl = m.sa_table
-        conds: list[ColumnElement[bool]] = [m.col("conversation_uid") == conversation_uid]
+        ok_id, encoded_conv_uid = m.try_encode_id_for_col("conversation_uid", conversation_uid)
+        if not ok_id:
+            return None
+        conds: list[ColumnElement[bool]] = [m.col("conversation_uid") == encoded_conv_uid]
         if user_id is not None:
             ok, encoded = m.try_encode_owner(user_id)
             if not ok:
@@ -199,9 +203,12 @@ class MappedSqlConversationStore:
     ) -> ConversationRecord | None:
         m = self._m
         tbl = m.sa_table
+        ok_id, encoded_conv_uid = m.try_encode_id_for_col("conversation_uid", conversation_uid)
+        if not ok_id:
+            return None
 
         async def _op(db: DbExecutor) -> ConversationRecord | None:
-            stmt = select(tbl).where(self._where_with_base(m.col("conversation_uid") == conversation_uid))
+            stmt = select(tbl).where(self._where_with_base(m.col("conversation_uid") == encoded_conv_uid))
             existing = (await db.execute(stmt)).mappings().first()
             if existing is None:
                 return None
@@ -221,7 +228,7 @@ class MappedSqlConversationStore:
             if values:
                 await db.execute(
                     update(tbl)
-                    .where(self._where_with_base(m.col("conversation_uid") == conversation_uid))
+                    .where(self._where_with_base(m.col("conversation_uid") == encoded_conv_uid))
                     .values(**values)
                 )
             fresh = (await db.execute(stmt)).mappings().one()
@@ -232,12 +239,15 @@ class MappedSqlConversationStore:
     async def delete_conversation(self, conversation_uid: str) -> bool:
         m = self._m
         tbl = m.sa_table
+        ok_id, encoded_conv_uid = m.try_encode_id_for_col("conversation_uid", conversation_uid)
+        if not ok_id:
+            return False
 
         async def _op(db: DbExecutor) -> bool:
             res = cast(
                 CursorResult[Any],
                 await db.execute(
-                    delete(tbl).where(self._where_with_base(m.col("conversation_uid") == conversation_uid))
+                    delete(tbl).where(self._where_with_base(m.col("conversation_uid") == encoded_conv_uid))
                 ),
             )
             return int(res.rowcount or 0) > 0

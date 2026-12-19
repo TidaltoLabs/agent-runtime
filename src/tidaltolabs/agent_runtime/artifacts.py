@@ -4,142 +4,38 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import json
+import hashlib
 import logging
-import re
+import os
 import shutil
 import threading
 import weakref
 from collections.abc import AsyncIterator
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timedelta
 from pathlib import Path
-from typing import BinaryIO, Protocol
+from typing import Any, BinaryIO, Protocol
 
 from pydantic import BaseModel, ValidationError
 from tidaltolabs.agent_protocol import ArtifactRef
 
-from tidaltolabs.agent_runtime._artifact_io import _atomic_commit_pair_sync, _best_effort_unlink_src
-from tidaltolabs.agent_runtime.errors import ArtifactSecurityError, ArtifactTooLargeError
+from tidaltolabs.agent_runtime._artifact_io import (
+    _ENCODED_TRAVERSAL_RE,
+    _atomic_commit_pair_sync,
+    _best_effort_unlink_src,
+    _check_size_limit,
+    _collect_expired_meta_sync,
+    _file_lock_sync,
+    _has_control_or_nul,
+    _sanitize_filename,
+    _utc_now,
+    _validate_max_size_bytes,
+    _validate_segment,
+    build_scoped_object_key,
+    validate_object_key,
+)
+from tidaltolabs.agent_runtime.errors import ArtifactSecurityError
 
 logger = logging.getLogger(__name__)
-
-_SAFE_SEGMENT_RE = re.compile(r"^[A-Za-z0-9._-]+$")
-_SAFE_UID_RE = re.compile(r"[^A-Za-z0-9_-]")
-_SAFE_EXT_RE = re.compile(r"^[a-z0-9]{1,10}$")
-_ENCODED_TRAVERSAL_RE = re.compile(r"%(?:2e%2e|2f|5c|00)", re.IGNORECASE)
-
-
-def _utc_now() -> datetime:
-    return datetime.now(timezone.utc)
-
-
-def _has_control_or_nul(value: str) -> bool:
-    """检查字符串是否包含 NUL、ASCII 控制字符或 C1 控制字符（0x80..0x9F）。"""
-    return any(ord(ch) < 0x20 or ord(ch) == 0x7F or 0x80 <= ord(ch) <= 0x9F for ch in value)
-
-
-def _validate_max_size_bytes(max_size_bytes: int | None) -> int | None:
-    """校验 max_size_bytes 配置合法性（必须为 None 或正整数且非布尔）。"""
-    if max_size_bytes is None:
-        return None
-    if isinstance(max_size_bytes, bool) or not isinstance(max_size_bytes, int) or max_size_bytes <= 0:
-        raise ValueError(f"max_size_bytes 必须为正整数或 None: {max_size_bytes!r}")
-    return max_size_bytes
-
-
-def _check_size_limit(size_bytes: int, max_size_bytes: int | None) -> None:
-    """校验产物字节数未超过上限，超限抛出 HTTP 413 语义的 ArtifactTooLargeError。"""
-    if max_size_bytes is not None and size_bytes > max_size_bytes:
-        raise ArtifactTooLargeError(
-            f"产物大小 {size_bytes} 字节超过允许上限 {max_size_bytes} 字节。",
-            size_bytes=size_bytes,
-            max_size_bytes=max_size_bytes,
-        )
-
-
-def validate_object_key(key: str | None) -> str:
-    """校验对象存储键名合法性并阻止路径穿越、反斜杠、编码穿越、控制字符与非法空段。"""
-    raw = key or ""
-    # strip() 前先拦 NUL、反斜杠、ASCII/C1 控制字符及百分号编码穿越片段
-    if _has_control_or_nul(raw) or "\\" in raw or _ENCODED_TRAVERSAL_RE.search(raw):
-        raise ArtifactSecurityError("非法或包含危险控制字符/反斜杠/编码穿越的对象路径")
-    clean = raw.strip().lstrip("/")
-    if not clean or clean.endswith("/"):
-        raise ArtifactSecurityError("非法或空对象路径")
-    parts = clean.split("/")
-    if any(seg in {"", ".", ".."} for seg in parts):
-        raise ArtifactSecurityError("非法或包含路径穿越成分的对象路径")
-    return clean
-
-
-def build_scoped_object_key(
-    *,
-    owner_id: str | int,
-    artifact_uid: str,
-    ext: str = "bin",
-    prefix: str = "artifacts",
-    now: datetime | None = None,
-) -> str:
-    """生成隔离至用户目录的对象存储路径：`{prefix}/{yyyy}/{mm}/{owner_id}/{artifact_uid}.{ext}`。"""
-    raw_prefix = prefix or "artifacts"
-    if _has_control_or_nul(raw_prefix) or "\\" in raw_prefix or _ENCODED_TRAVERSAL_RE.search(raw_prefix):
-        raise ArtifactSecurityError(f"非法 prefix: {prefix!r}")
-    stripped_prefix = raw_prefix.strip().strip("/")
-    prefix_parts = stripped_prefix.split("/") if stripped_prefix else ["artifacts"]
-    if any(seg in {"", ".", ".."} for seg in prefix_parts):
-        raise ArtifactSecurityError(f"prefix 包含非法路径段: {prefix!r}")
-    clean_prefix = "/".join(prefix_parts)
-
-    raw_uid = artifact_uid or ""
-    if _has_control_or_nul(raw_uid):
-        raise ArtifactSecurityError(f"非法 artifact_uid: {artifact_uid!r}")
-    clean_uid = _SAFE_UID_RE.sub("", raw_uid)[:64]
-    if not clean_uid:
-        raise ArtifactSecurityError("非法的任务或产物标识，无法构建对象路径")
-
-    raw_ext = ext or "bin"
-    if _has_control_or_nul(raw_ext):
-        raise ArtifactSecurityError(f"非法文件扩展名: {ext!r}")
-    clean_ext = raw_ext.strip().lstrip(".").lower()
-    if not _SAFE_EXT_RE.match(clean_ext):
-        raise ArtifactSecurityError(f"不支持的文件扩展名: {ext!r}")
-
-    if isinstance(owner_id, bool):
-        raise ArtifactSecurityError(f"非法 owner_id: {owner_id!r}")
-    raw_owner = str(owner_id)
-    if (
-        _has_control_or_nul(raw_owner)
-        or "\\" in raw_owner
-        or "/" in raw_owner
-        or _ENCODED_TRAVERSAL_RE.search(raw_owner)
-    ):
-        raise ArtifactSecurityError(f"非法 owner_id: {owner_id!r}")
-    owner_seg = raw_owner.strip()
-    if not owner_seg or owner_seg in {".", ".."} or not _SAFE_SEGMENT_RE.match(owner_seg):
-        raise ArtifactSecurityError(f"非法 owner_id: {owner_id!r}")
-    ts = now or _utc_now()
-    return f"{clean_prefix}/{ts:%Y/%m}/{owner_seg}/{clean_uid}.{clean_ext}"
-
-
-def _validate_segment(val: str, *, field_name: str) -> str:
-    """校验路径段，防止目录穿越、反斜杠、ASCII/C1 控制字符与非法分隔符。"""
-    if _has_control_or_nul(val) or "\\" in val or "/" in val or _ENCODED_TRAVERSAL_RE.search(val):
-        raise ArtifactSecurityError(f"非法 {field_name}: {val!r}")
-    cleaned = val.strip()
-    if not cleaned or cleaned in {".", ".."}:
-        raise ArtifactSecurityError(f"非法 {field_name}: {val!r}")
-    if not _SAFE_SEGMENT_RE.match(cleaned):
-        raise ArtifactSecurityError(f"{field_name} 包含不允许的字符: {val!r}")
-    return cleaned
-
-
-def _sanitize_filename(filename: str) -> str:
-    """保留可读文件名并剥离任何目录成分与控制字符。"""
-    cleaned = "".join(ch for ch in filename if ord(ch) >= 0x20 and ord(ch) != 0x7F and not (0x80 <= ord(ch) <= 0x9F))
-    base = Path(cleaned.replace("\\", "/")).name.strip()
-    if not base or base in {".", ".."}:
-        return "artifact.bin"
-    return re.sub(r"[^A-Za-z0-9._\-\u4e00-\u9fff]", "_", base)
 
 
 class StoredArtifactRecord(BaseModel):
@@ -418,6 +314,12 @@ class LocalFsArtifactStore:
             raise ArtifactSecurityError(f"目标路径越界: {storage_key!r}") from exc
         return candidate
 
+    def _lock_path(self, target: Path) -> Path:
+        # 锁文件统一收口至根目录 .locks/ 下，避免污染业务产物目录及干扰目录枚举
+        rel = str(target.relative_to(self._root))
+        digest = hashlib.sha256(rel.encode("utf-8")).hexdigest()[:32]
+        return self._root / ".locks" / f"{digest}.lock"
+
     def _meta_path(self, data_path: Path) -> Path:
         return data_path.with_name(f"{data_path.name}.meta.json")
 
@@ -478,11 +380,15 @@ class LocalFsArtifactStore:
             part_path.write_bytes(payload)
             return meta_json
 
+        lock_path = self._lock_path(target)
+
+        def _commit_locked() -> None:
+            with _file_lock_sync(lock_path, shared=False):
+                _atomic_commit_pair_sync(target, meta_path, _stage, cancel_flag=cancel_flag)
+
         async with self._key_lock(storage_key):
             cancel_flag = threading.Event()
-            write_task = asyncio.create_task(
-                asyncio.to_thread(_atomic_commit_pair_sync, target, meta_path, _stage, cancel_flag=cancel_flag)
-            )
+            write_task = asyncio.create_task(asyncio.to_thread(_commit_locked))
             try:
                 await asyncio.shield(write_task)
             except BaseException:
@@ -501,12 +407,14 @@ class LocalFsArtifactStore:
     ) -> tuple[ArtifactRef, bytes]:
         target = self._resolve_safe_path(storage_key)
         meta_path = self._meta_path(target)
+        lock_path = self._lock_path(target)
 
         def _read_sync() -> tuple[ArtifactRef, bytes]:
-            rec = self._check_access_and_load_meta(
-                storage_key, target, meta_path, expected_owner_id=expected_owner_id
-            )
-            return rec.ref, target.read_bytes()
+            with _file_lock_sync(lock_path, shared=True):
+                rec = self._check_access_and_load_meta(
+                    storage_key, target, meta_path, expected_owner_id=expected_owner_id
+                )
+                return rec.ref, target.read_bytes()
 
         async with self._key_lock(storage_key):
             return await asyncio.to_thread(_read_sync)
@@ -563,14 +471,16 @@ class LocalFsArtifactStore:
                 by_alias=True
             )
 
+        lock_path = self._lock_path(target)
+
+        def _commit_copy_locked() -> None:
+            with _file_lock_sync(lock_path, shared=False):
+                _atomic_commit_pair_sync(target, meta_path, _stage_copy, cancel_flag=cancel_flag)
+
         async with self._key_lock(storage_key):
             await asyncio.to_thread(_stat_src_sync)
             cancel_flag = threading.Event()
-            transfer_task = asyncio.create_task(
-                asyncio.to_thread(
-                    _atomic_commit_pair_sync, target, meta_path, _stage_copy, cancel_flag=cancel_flag
-                )
-            )
+            transfer_task = asyncio.create_task(asyncio.to_thread(_commit_copy_locked))
             try:
                 await asyncio.shield(transfer_task)
             except BaseException:
@@ -595,17 +505,25 @@ class LocalFsArtifactStore:
         """锁内校权、验元数据一致性并立即打开 fd 消 TOCTOU；请配合 `contextlib.aclosing(stream)` 消费。"""
         target = self._resolve_safe_path(storage_key)
         meta_path = self._meta_path(target)
+        lock_path = self._lock_path(target)
 
         def _open_sync() -> tuple[StoredArtifactRecord, BinaryIO]:
-            rec = self._check_access_and_load_meta(
-                storage_key, target, meta_path, expected_owner_id=expected_owner_id
-            )
-            return rec, target.open("rb")
+            with _file_lock_sync(lock_path, shared=True):
+                rec = self._check_access_and_load_meta(
+                    storage_key, target, meta_path, expected_owner_id=expected_owner_id
+                )
+                return rec, target.open("rb")
 
         async with self._key_lock(storage_key):
             rec, fh = await asyncio.to_thread(_open_sync)
 
         step = max(1, int(chunk_size))
+        finalizer_box: list[weakref.finalize[Any, Any]] = []
+
+        def _close_fh_sync(file_obj: BinaryIO) -> None:
+            with contextlib.suppress(Exception):
+                if not file_obj.closed:
+                    file_obj.close()
 
         async def _file_chunks() -> AsyncIterator[bytes]:
             try:
@@ -615,35 +533,60 @@ class LocalFsArtifactStore:
                         break
                     yield chunk
             finally:
+                if finalizer_box:
+                    finalizer_box[0].detach()
                 try:
-                    await asyncio.shield(asyncio.to_thread(fh.close))
+                    await asyncio.shield(asyncio.to_thread(_close_fh_sync, fh))
                 except BaseException:
-                    with contextlib.suppress(Exception):
-                        fh.close()
+                    _close_fh_sync(fh)
 
-        return rec.ref, _file_chunks()
+        stream = _file_chunks()
+        # 兜底防止调用方未消费/未调用 aclose() 时底层文件描述符泄漏
+        finalizer_box.append(weakref.finalize(stream, _close_fh_sync, fh))
+        return rec.ref, stream
 
     async def get_ref(self, artifact_uid: str) -> ArtifactRef | None:
         safe_uid = _validate_segment(artifact_uid, field_name="artifact_uid")
         now = _utc_now()
 
         def _scan_ref_sync() -> ArtifactRef | None:
-            for meta in self._root.glob(f"*/{safe_uid}/*.meta.json"):
-                if meta.is_symlink():
-                    continue
-                try:
-                    rec = StoredArtifactRecord.model_validate_json(meta.read_text(encoding="utf-8"))
-                    data_path = self._resolve_safe_path(rec.ref.storage_key)
-                except Exception:
-                    continue
-                if self._meta_path(data_path) != meta.resolve():
-                    logger.warning("忽略路径与元数据不一致的产物索引 meta=%s key=%s", meta, rec.ref.storage_key)
-                    continue
-                if not data_path.is_file():
-                    continue
-                if rec.ref.expires_at is not None and rec.ref.expires_at <= now:
-                    continue
-                return rec.ref
+            try:
+                scope_iter = os.scandir(self._root)
+            except OSError:
+                return None
+            with scope_iter as scope_entries:
+                for scope_entry in scope_entries:
+                    try:
+                        if (
+                            scope_entry.name == ".locks"
+                            or scope_entry.is_symlink()
+                            or not scope_entry.is_dir(follow_symlinks=False)
+                        ):
+                            continue
+                    except OSError:
+                        continue
+                    uid_dir = Path(scope_entry.path) / safe_uid
+                    if uid_dir.is_symlink() or not uid_dir.is_dir():
+                        continue
+                    try:
+                        file_iter = os.scandir(uid_dir)
+                    except OSError:
+                        continue
+                    with file_iter as file_entries:
+                        for f_entry in file_entries:
+                            if not f_entry.name.endswith(".meta.json") or f_entry.is_symlink():
+                                continue
+                            meta = Path(f_entry.path)
+                            try:
+                                rec = StoredArtifactRecord.model_validate_json(meta.read_text(encoding="utf-8"))
+                                data_path = self._resolve_safe_path(rec.ref.storage_key)
+                            except Exception:
+                                continue
+                            if self._meta_path(data_path) != meta.resolve():
+                                logger.warning("忽略路径与元数据不一致的产物索引 meta=%s", meta)
+                                continue
+                            if data_path.is_file() and (rec.ref.expires_at is None or rec.ref.expires_at > now):
+                                return rec.ref
             return None
 
         return await asyncio.to_thread(_scan_ref_sync)
@@ -656,49 +599,39 @@ class LocalFsArtifactStore:
     ) -> bool:
         target = self._resolve_safe_path(storage_key)
         meta_path = self._meta_path(target)
+        lock_path = self._lock_path(target)
 
         def _delete_sync() -> bool:
-            if meta_path.is_symlink():
-                raise ArtifactSecurityError(f"禁止删除符号链接元数据: {storage_key!r}")
-            existed = target.exists() or meta_path.exists()
-            if not existed:
-                return False
-            if expected_owner_id is not None:
-                if not meta_path.is_file():
-                    raise ArtifactSecurityError("无权删除无元信息或无归属者的产物。")
-                try:
-                    rec = StoredArtifactRecord.model_validate_json(meta_path.read_text(encoding="utf-8"))
-                except (ValidationError, ValueError) as exc:
-                    raise ArtifactSecurityError("元数据已损坏，按 Fail-Closed 拒绝带属主校验删除。") from exc
-                if rec.owner_id is None or rec.owner_id != expected_owner_id:
-                    raise ArtifactSecurityError("无权删除其他用户或无归属者的产物。")
-            if target.exists():
-                target.unlink()
-            if meta_path.exists():
-                meta_path.unlink()
-            return True
+            with _file_lock_sync(lock_path, shared=False):
+                if meta_path.is_symlink():
+                    raise ArtifactSecurityError(f"禁止删除符号链接元数据: {storage_key!r}")
+                existed = target.exists() or meta_path.exists()
+                if not existed:
+                    return False
+                if expected_owner_id is not None:
+                    if not meta_path.is_file():
+                        raise ArtifactSecurityError("无权删除无元信息或无归属者的产物。")
+                    try:
+                        rec = StoredArtifactRecord.model_validate_json(meta_path.read_text(encoding="utf-8"))
+                    except (ValidationError, ValueError) as exc:
+                        raise ArtifactSecurityError("元数据已损坏，按 Fail-Closed 拒绝带属主校验删除。") from exc
+                    if rec.owner_id is None or rec.owner_id != expected_owner_id:
+                        raise ArtifactSecurityError("无权删除其他用户或无归属者的产物。")
+                if target.exists():
+                    target.unlink()
+                if meta_path.exists():
+                    meta_path.unlink()
+                return True
 
         async with self._key_lock(storage_key):
             return await asyncio.to_thread(_delete_sync)
 
-    async def purge_expired(self, now: datetime | None = None) -> int:
+    async def purge_expired(self, now: datetime | None = None, *, max_scan: int = 10000) -> int:
         cutoff = now or _utc_now()
-
-        def _collect_expired_sync() -> list[tuple[str, Path]]:
-            candidates: list[tuple[str, Path]] = []
-            for meta_path in list(self._root.rglob("*.meta.json")):
-                if meta_path.is_symlink():
-                    continue
-                try:
-                    raw = json.loads(meta_path.read_text(encoding="utf-8"))
-                    rec = StoredArtifactRecord.model_validate(raw)
-                except Exception:
-                    continue
-                if rec.ref.expires_at is not None and rec.ref.expires_at <= cutoff:
-                    candidates.append((rec.ref.storage_key, meta_path))
-            return candidates
-
-        candidates = await asyncio.to_thread(_collect_expired_sync)
+        scan_limit = max(1, int(max_scan))
+        candidates = await asyncio.to_thread(
+            _collect_expired_meta_sync, self._root, cutoff, scan_limit, StoredArtifactRecord
+        )
         removed = 0
         for storage_key, meta_path in candidates:
             try:
@@ -708,23 +641,35 @@ class LocalFsArtifactStore:
             if self._meta_path(data_path) != meta_path.resolve():
                 logger.warning("purge_expired 跳过伪造或路径不一致的元数据 meta=%s key=%s", meta_path, storage_key)
                 continue
+            lock_path = self._lock_path(data_path)
 
-            def _purge_one_sync(dp: Path = data_path, mp: Path = meta_path) -> bool:
-                if mp.is_symlink() or not mp.is_file() or self._meta_path(dp) != mp.resolve():
-                    return False
-                try:
-                    rec = StoredArtifactRecord.model_validate_json(mp.read_text(encoding="utf-8"))
-                except Exception:
-                    return False
-                if rec.ref.expires_at is None or rec.ref.expires_at > cutoff:
-                    return False
-                if dp.exists():
-                    dp.unlink()
-                if mp.exists():
-                    mp.unlink()
-                return True
+            def _purge_one_sync(dp: Path = data_path, mp: Path = meta_path, lp: Path = lock_path) -> bool:
+                with _file_lock_sync(lp, shared=False):
+                    if mp.is_symlink() or not mp.is_file() or self._meta_path(dp) != mp.resolve():
+                        return False
+                    try:
+                        rec = StoredArtifactRecord.model_validate_json(mp.read_text(encoding="utf-8"))
+                    except Exception:
+                        return False
+                    if rec.ref.expires_at is None or rec.ref.expires_at > cutoff:
+                        return False
+                    if dp.exists():
+                        dp.unlink()
+                    if mp.exists():
+                        mp.unlink()
+                    return True
 
             async with self._key_lock(storage_key):
                 if await asyncio.to_thread(_purge_one_sync):
                     removed += 1
         return removed
+
+
+__all__ = [
+    "ArtifactStore",
+    "InMemoryArtifactStore",
+    "LocalFsArtifactStore",
+    "StoredArtifactRecord",
+    "build_scoped_object_key",
+    "validate_object_key",
+]

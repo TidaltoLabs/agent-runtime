@@ -218,7 +218,13 @@ class SqlAlchemyScheduleStore:
         async def _op(conn: DbExecutor) -> bool:
             res = await conn.execute(
                 update(tbl)
-                .where(and_(tbl.c.job_uid == job_uid, tbl.c.lease_owner == worker_id))
+                .where(
+                    and_(
+                        tbl.c.job_uid == job_uid,
+                        tbl.c.lease_owner == worker_id,
+                        tbl.c.lease_expires_at > cur,
+                    )
+                )
                 .values(lease_expires_at=expires_at)
             )
             return int(cast(CursorResult[Any], res).rowcount or 0) > 0
@@ -233,14 +239,19 @@ class SqlAlchemyScheduleStore:
         next_run_at: datetime,
         error: str | None = None,
         now: datetime | None = None,
-    ) -> None:
+        worker_id: str | None = None,
+    ) -> bool:
         cur = _as_utc_req(now) if now is not None else _utc_now()
         tbl = self._tables.require("scheduled_job")
+        conds = [tbl.c.job_uid == job_uid]
+        if worker_id is not None:
+            conds.append(tbl.c.lease_owner == worker_id)
+            conds.append(tbl.c.lease_expires_at > cur)
 
-        async def _op(conn: DbExecutor) -> None:
-            await conn.execute(
+        async def _op(conn: DbExecutor) -> bool:
+            res = await conn.execute(
                 update(tbl)
-                .where(tbl.c.job_uid == job_uid)
+                .where(and_(*conds))
                 .values(
                     last_run_at=cur,
                     last_status=status,
@@ -248,8 +259,9 @@ class SqlAlchemyScheduleStore:
                     next_run_at=_as_utc_req(next_run_at),
                 )
             )
+            return int(cast(CursorResult[Any], res).rowcount or 0) > 0
 
-        await self._sp.run_write(_op)
+        return await self._sp.run_write(_op)
 
 
 __all__ = ["SqlAlchemyScheduleStore"]

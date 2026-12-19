@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import contextvars
 import functools
 import random
 import weakref
@@ -174,7 +175,13 @@ class SessionFactoryProvider:
         *,
         dialect_name: str | None = None,
         commit_on_write: bool = True,
+        allow_uncommitted_write: bool = False,
     ) -> None:
+        if not commit_on_write and not allow_uncommitted_write:
+            raise ValueError(
+                "SessionFactoryProvider(commit_on_write=False) 会在退出 session 上下文时静默回滚并丢弃写入；"
+                "请改用 BoundSessionProvider 交由外层管理事务，或显式传入 allow_uncommitted_write=True。"
+            )
         self._factory = session_factory
         self._commit_on_write = commit_on_write
         if dialect_name is not None:
@@ -226,7 +233,11 @@ class SessionFactoryProvider:
 
 
 class BoundSessionProvider:
-    """直接复用宿主请求内已开启的 AsyncSession（默认用 SAVEPOINT 包裹写入，不污染外层 PG 事务）。"""
+    """直接复用宿主请求内已开启的 AsyncSession（默认 SAVEPOINT + 串行锁）。
+
+    警告：禁止在 `write_session` / `run_write` 持锁期间通过 `asyncio.gather` 或 `create_task`
+    并发访问同一 `BoundSessionProvider`（子任务会继承锁令牌并立即抛出 `RuntimeError` 防永久死锁）。
+    """
 
     def __init__(
         self,
@@ -237,6 +248,13 @@ class BoundSessionProvider:
     ) -> None:
         self._session = session
         self._use_savepoint = bool(use_savepoint)
+        self._lock = asyncio.Lock()
+        self._lock_owner: asyncio.Task[Any] | None = None
+        self._lock_depth = 0
+        self._in_lock_var: contextvars.ContextVar[bool] = contextvars.ContextVar(
+            f"bound_session_lock_{id(self)}", default=False
+        )
+        self._closed = False
         if dialect_name is not None:
             self._dialect_name = dialect_name.strip().lower()
         else:
@@ -246,23 +264,67 @@ class BoundSessionProvider:
     def dialect_name(self) -> str:
         return self._dialect_name
 
+    def mark_closed(self) -> None:
+        """显式标记绑定的请求级 AsyncSession 已关闭，防止后台任务继续误用。"""
+        self._closed = True
+
+    def _check_session_usable(self) -> None:
+        if self._closed:
+            raise RuntimeError(
+                "BoundSessionProvider 绑定的 AsyncSession 已关闭；"
+                "并发工具审计/后台摘要/Coordinator 后台流请改用 EngineSessionProvider 或 SessionFactoryProvider。"
+            )
+
+    @contextlib.asynccontextmanager
+    async def _acquire_session_lock(self) -> AsyncIterator[None]:
+        """按当前 asyncio.Task 实现可重入互斥锁，并立即拒绝锁内子 Task 并发访问以防死锁。"""
+        cur_task = asyncio.current_task()
+        if cur_task is not None and self._lock_owner is cur_task:
+            self._lock_depth += 1
+            try:
+                yield
+            finally:
+                self._lock_depth -= 1
+            return
+        if self._in_lock_var.get():
+            raise RuntimeError(
+                "BoundSessionProvider 禁止在事务锁内通过 asyncio.gather/create_task 并发访问同一 AsyncSession。"
+            )
+        await self._lock.acquire()
+        self._lock_owner = cur_task
+        self._lock_depth = 1
+        token = self._in_lock_var.set(True)
+        try:
+            yield
+        finally:
+            self._in_lock_var.reset(token)
+            self._lock_depth = 0
+            self._lock_owner = None
+            self._lock.release()
+
     @contextlib.asynccontextmanager
     async def read_session(self) -> AsyncIterator[DbExecutor]:
-        yield self._session
+        async with self._acquire_session_lock():
+            self._check_session_usable()
+            yield self._session
 
     @contextlib.asynccontextmanager
     async def write_session(self) -> AsyncIterator[DbExecutor]:
-        if self._use_savepoint:
-            async with self._session.begin_nested():
+        async with self._acquire_session_lock():
+            self._check_session_usable()
+            if self._use_savepoint:
+                async with self._session.begin_nested():
+                    yield self._session
+            else:
                 yield self._session
-        else:
-            yield self._session
 
     async def run_write(self, fn: Callable[[DbExecutor], Awaitable[_WriteResT]]) -> _WriteResT:
-        if self._use_savepoint:
-            async with self._session.begin_nested():
-                return await fn(self._session)
-        return await fn(self._session)
+        async with self._acquire_session_lock():
+            self._check_session_usable()
+            if self._use_savepoint:
+                async with self._session.begin_nested():
+                    return await fn(self._session)
+            return await fn(self._session)
 
 
 def coerce_session_provider(

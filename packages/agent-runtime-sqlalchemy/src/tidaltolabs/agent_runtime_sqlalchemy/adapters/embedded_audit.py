@@ -10,6 +10,7 @@ from typing import Any, Protocol, cast
 
 from sqlalchemy import JSON as SaJSON
 from sqlalchemy import ColumnElement, RowMapping, String, and_, func, or_, select, update
+from sqlalchemy import String as SaString
 from sqlalchemy.dialects.postgresql import JSONB as PgJSONB
 from sqlalchemy.dialects.postgresql.base import PGDialect
 from tidaltolabs.agent_core import TextSanitizer
@@ -62,6 +63,7 @@ class EmbeddedJsonAuditStore:
         parent_join: ParentJoinSpec | None = None,
         naive_utc: bool | None = None,
         owner_codec: Callable[[Any], Any] | None = None,
+        id_codec: Callable[[Any], Any] | None = None,
         legacy_guard_source_aliases: Mapping[str, str] | None = None,
         sanitizer: TextSanitizer | None = None,
         post_sanitizer: Callable[[TurnAuditRecord], TurnAuditRecord] | None = None,
@@ -82,9 +84,30 @@ class EmbeddedJsonAuditStore:
         self._parent_join = parent_join
         self._naive_utc = naive_utc
         self._owner_codec = owner_codec
+        self._id_codec = id_codec
         self._legacy_aliases = dict(legacy_guard_source_aliases or {})
         self._sanitizer = sanitizer or TextSanitizer()
         self._post_sanitizer = post_sanitizer
+
+    def _encode_col_id(self, col_name: str, value: Any) -> tuple[bool, Any]:
+        """仅当目标列非字符串且配置了 `id_codec` 时编码 ID（失败返回 `(False, None)` 以 Fail-Closed）。"""
+        if value is None or self._id_codec is None or col_name not in self._tbl.c:
+            return True, value
+        if isinstance(self._tbl.c[col_name].type, SaString):
+            return True, value
+        try:
+            return True, self._id_codec(value)
+        except (ValueError, TypeError):
+            return False, None
+
+    def _pk_order_cols(self) -> list[Any]:
+        """返回完整主键倒序排序列（支持复合主键稳定排序，防同时间戳退化）。"""
+        pk_cols = list(self._tbl.primary_key.columns)
+        if pk_cols:
+            return [c.desc() for c in pk_cols]
+        if self._pk_col in self._tbl.c:
+            return [self._tbl.c[self._pk_col].desc()]
+        return []
 
     def adapt_datetime(self, col_name: str, dt: datetime | None) -> datetime | None:
         """按目标列 `timezone` 属性适配 datetime（列不存在且未显式指定 `naive_utc` 时默认返回 aware UTC）。"""
@@ -269,7 +292,14 @@ class EmbeddedJsonAuditStore:
         tbl = self._tbl
 
         async def _op(db: DbExecutor) -> TurnAuditRecord:
-            conds: list[ColumnElement[bool]] = [tbl.c[self._run_id_col] == cleaned.run_id, *self._base_where]
+            ok_rid, encoded_run_id = self._encode_col_id(self._run_id_col, cleaned.run_id)
+            if not ok_rid:
+                logger.warning(
+                    "EmbeddedJsonAuditStore.record_turn_audit: run_id=%r 无法按 id_codec 编码，跳过写入",
+                    cleaned.run_id,
+                )
+                return cleaned
+            conds: list[ColumnElement[bool]] = [tbl.c[self._run_id_col] == encoded_run_id, *self._base_where]
             pj = self._parent_join
             if pj is not None and pj.fk_column in tbl.c:
                 if not cleaned.conversation_uid or not cleaned.conversation_uid.strip():
@@ -309,8 +339,7 @@ class EmbeddedJsonAuditStore:
             order_cols: list[Any] = []
             if self._created_col and self._created_col in tbl.c:
                 order_cols.append(tbl.c[self._created_col].desc())
-            if self._pk_col in tbl.c:
-                order_cols.append(tbl.c[self._pk_col].desc())
+            order_cols.extend(self._pk_order_cols())
             if order_cols:
                 sel = sel.order_by(*order_cols)
             sel = sel.limit(1)
@@ -326,10 +355,17 @@ class EmbeddedJsonAuditStore:
                     bag.update(dumped)
                 if self._before_write_json is not None:
                     bag = dict(self._before_write_json(bag))
-                if self._pk_col in tbl.c and self._pk_col in row:
-                    upd_where: ColumnElement[bool] = tbl.c[self._pk_col] == row[self._pk_col]
+                # 完整主键精确锁定（修复复合主键仅按单列 _pk_col 更新导致多行误覆写）
+                pk_cols = list(tbl.primary_key.columns)
+                if pk_cols and all(c.name in row for c in pk_cols):
+                    upd_where: ColumnElement[bool] = and_(*(c == row[c.name] for c in pk_cols))
+                elif not pk_cols and self._pk_col in tbl.c and self._pk_col in row:
+                    upd_where = tbl.c[self._pk_col] == row[self._pk_col]
                 else:
-                    upd_where = and_(*conds)
+                    upd_clauses: list[ColumnElement[bool]] = list(conds)
+                    if self._pk_col in tbl.c and self._pk_col in row:
+                        upd_clauses.append(tbl.c[self._pk_col] == row[self._pk_col])
+                    upd_where = and_(*upd_clauses)
                 await db.execute(update(tbl).where(upd_where).values(**{self._json_col: bag}))
             else:
                 logger.warning(
@@ -414,9 +450,19 @@ class EmbeddedJsonAuditStore:
 
             if conversation_uid is not None:
                 if self._conv_col and self._conv_col in tbl.c:
-                    conds.append(tbl.c[self._conv_col] == conversation_uid)
+                    ok_cid, encoded_cid = self._encode_col_id(self._conv_col, conversation_uid)
+                    if not ok_cid:
+                        return []
+                    conds.append(tbl.c[self._conv_col] == encoded_cid)
                 elif use_join and pj is not None:
-                    conds.append(ptbl.c[pj.conversation_uid_column] == conversation_uid)
+                    conv_col = ptbl.c[pj.conversation_uid_column]
+                    if pj.id_codec is not None and not isinstance(conv_col.type, SaString):
+                        ok_cid, encoded_cid = pj.try_encode_id(conversation_uid)
+                        if not ok_cid:
+                            return []
+                        conds.append(conv_col == encoded_cid)
+                    else:
+                        conds.append(conv_col == conversation_uid)
                 elif is_json:
                     conds.append(
                         or_(
@@ -464,8 +510,7 @@ class EmbeddedJsonAuditStore:
             order_cols: list[Any] = []
             if self._created_col and self._created_col in tbl.c:
                 order_cols.append(tbl.c[self._created_col].desc())
-            if self._pk_col in tbl.c:
-                order_cols.append(tbl.c[self._pk_col].desc())
+            order_cols.extend(self._pk_order_cols())
             if order_cols:
                 stmt = stmt.order_by(*order_cols)
             stmt = stmt.offset(max(0, int(offset))).limit(max(0, int(limit)))

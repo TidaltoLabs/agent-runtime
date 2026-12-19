@@ -7,18 +7,13 @@ import hashlib
 import random
 import uuid
 import weakref
-from collections.abc import Sequence
-from datetime import datetime
-from typing import Any, cast
+from collections.abc import Awaitable, Callable, Sequence
+from typing import Any, TypeVar, cast
 
 from sqlalchemy import CursorResult, RowMapping, and_, delete, func, select, text, update
 from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.ext.asyncio import AsyncEngine
-from tidaltolabs.agent_protocol import (
-    CanonicalMessage,
-    ToolCallBlock,
-    ToolResultBlock,
-)
+from tidaltolabs.agent_protocol import CanonicalMessage
 from tidaltolabs.agent_runtime import (
     ConversationAccessError,
     ConversationRecord,
@@ -33,7 +28,13 @@ from tidaltolabs.agent_runtime_sqlalchemy.session import (
     coerce_session_provider,
     executor_dialect_name,
 )
+from tidaltolabs.agent_runtime_sqlalchemy.stores._conversation_pairing import (
+    repair_paused_siblings_in_tx,
+    upsert_tool_result_in_tx,
+)
 from tidaltolabs.agent_runtime_sqlalchemy.tables import AgentTableBundle
+
+_T = TypeVar("_T")
 
 
 class SqlAlchemyConversationStore:
@@ -50,6 +51,29 @@ class SqlAlchemyConversationStore:
             lock = asyncio.Lock()
             self._conv_locks[conversation_uid] = lock
         return lock
+
+    async def _run_write_with_retry(
+        self,
+        conversation_uid: str,
+        op_factory: Callable[[], Awaitable[_T]],
+        *,
+        max_attempts: int = 4,
+        retry_integrity: bool = False,
+        label: str = "write",
+    ) -> _T:
+        """统一会话级串行锁与指数退避重试辅助（消除各写方法重复重试样板）。"""
+        retry_exc: tuple[type[BaseException], ...] = (
+            (IntegrityError, OperationalError) if retry_integrity else (OperationalError,)
+        )
+        async with self._conv_lock(conversation_uid):
+            for attempt in range(max_attempts):
+                try:
+                    return await op_factory()
+                except retry_exc:
+                    if attempt >= max_attempts - 1:
+                        raise
+                    await asyncio.sleep(0.005 * (2**attempt) + random.uniform(0.0, 0.01))
+        raise RuntimeError(f"{label} 重试耗尽")
 
     def _row_to_conversation(self, row: RowMapping) -> ConversationRecord:
         return ConversationRecord(
@@ -168,15 +192,13 @@ class SqlAlchemyConversationStore:
             ).mappings().one()
             return self._row_to_conversation(fresh)
 
-        async with self._conv_lock(conversation_uid):
-            for attempt in range(4):
-                try:
-                    return await self._sp.run_write(_op)
-                except (IntegrityError, OperationalError):
-                    if attempt >= 3:
-                        raise
-                    await asyncio.sleep(0.005 * (2**attempt) + random.uniform(0.0, 0.01))
-        raise RuntimeError("create_conversation 重试耗尽")
+        return await self._run_write_with_retry(
+            conversation_uid,
+            lambda: self._sp.run_write(_op),
+            max_attempts=4,
+            retry_integrity=True,
+            label="create_conversation",
+        )
 
     async def get_conversation(
         self,
@@ -246,15 +268,13 @@ class SqlAlchemyConversationStore:
             ).mappings().one()
             return self._row_to_conversation(fresh)
 
-        async with self._conv_lock(conversation_uid):
-            for attempt in range(4):
-                try:
-                    return await self._sp.run_write(_op)
-                except OperationalError:
-                    if attempt >= 3:
-                        raise
-                    await asyncio.sleep(0.005 * (2**attempt) + random.uniform(0.0, 0.01))
-        raise RuntimeError("update_conversation 重试耗尽")
+        return await self._run_write_with_retry(
+            conversation_uid,
+            lambda: self._sp.run_write(_op),
+            max_attempts=4,
+            retry_integrity=False,
+            label="update_conversation",
+        )
 
     async def get_rolling_summary(self, conversation_uid: str) -> str | None:
         """读取指定会话的跨轮滚动摘要。"""
@@ -292,87 +312,98 @@ class SqlAlchemyConversationStore:
             return 0
         msg_tbl = self._tables.require("message")
         conv_tbl = self._tables.require("conversation")
-        max_attempts = 5
-        async with self._conv_lock(conversation_uid):
-            for attempt in range(max_attempts):
-                now = _utc_now()
 
-                async def _op(conn: DbExecutor, _now: datetime = now) -> int:
-                    # 行锁 / 咨询锁留在外层事务，保持到整个写事务提交
-                    await self._lock_conversation_row(conn, conversation_uid)
-                    await self._assert_conversation_owner(conn, conversation_uid, user_id)
-                    async with conn.begin_nested():
-                        max_seq_val = (
+        async def _attempt_once() -> int:
+            now = _utc_now()
+
+            async def _op(conn: DbExecutor) -> int:
+                # 行锁 / 咨询锁留在外层事务，保持到整个写事务提交
+                await self._lock_conversation_row(conn, conversation_uid)
+                await self._assert_conversation_owner(conn, conversation_uid, user_id)
+                async with conn.begin_nested():
+                    max_seq_val = (
+                        await conn.execute(
+                            select(func.coalesce(func.max(msg_tbl.c.seq), 0)).where(
+                                msg_tbl.c.conversation_uid == conversation_uid
+                            )
+                        )
+                    ).scalar_one()
+                    seq = int(max_seq_val or 0)
+                    rows_to_insert: list[dict[str, Any]] = []
+                    for msg in messages:
+                        seq += 1
+                        dumped = msg.model_dump(by_alias=True, mode="json")
+                        rows_to_insert.append(
+                            {
+                                "message_uid": msg.id or f"msg_{uuid.uuid4().hex[:12]}",
+                                "conversation_uid": conversation_uid,
+                                "seq": seq,
+                                "role": msg.role,
+                                "blocks": dumped.get("blocks", []),
+                                "task_uid": None,
+                                "metadata": dumped.get("metadata", {}),
+                                "created_at": _as_utc(msg.created_at) or now,
+                            }
+                        )
+                    await conn.execute(msg_tbl.insert(), rows_to_insert)
+                    total_count = int(
+                        (
                             await conn.execute(
-                                select(func.coalesce(func.max(msg_tbl.c.seq), 0)).where(
+                                select(func.count()).select_from(msg_tbl).where(
                                     msg_tbl.c.conversation_uid == conversation_uid
                                 )
                             )
                         ).scalar_one()
-                        seq = int(max_seq_val or 0)
-                        rows_to_insert: list[dict[str, Any]] = []
-                        for msg in messages:
-                            seq += 1
-                            dumped = msg.model_dump(by_alias=True, mode="json")
-                            rows_to_insert.append(
-                                {
-                                    "message_uid": msg.id or f"msg_{uuid.uuid4().hex[:12]}",
-                                    "conversation_uid": conversation_uid,
-                                    "seq": seq,
-                                    "role": msg.role,
-                                    "blocks": dumped.get("blocks", []),
-                                    "task_uid": None,
-                                    "metadata": dumped.get("metadata", {}),
-                                    "created_at": _as_utc(msg.created_at) or _now,
-                                }
-                            )
-                        await conn.execute(msg_tbl.insert(), rows_to_insert)
-                        total_count = int(
-                            (
-                                await conn.execute(
-                                    select(func.count()).select_from(msg_tbl).where(
-                                        msg_tbl.c.conversation_uid == conversation_uid
-                                    )
-                                )
-                            ).scalar_one()
-                        )
-                        await conn.execute(
-                            update(conv_tbl)
-                            .where(conv_tbl.c.conversation_uid == conversation_uid)
-                            .values(message_count=total_count, updated_at=_now)
-                        )
-                        return total_count
+                    )
+                    await conn.execute(
+                        update(conv_tbl)
+                        .where(conv_tbl.c.conversation_uid == conversation_uid)
+                        .values(message_count=total_count, updated_at=now)
+                    )
+                    return total_count
 
-                try:
-                    return await self._sp.run_write(_op)
-                except (IntegrityError, OperationalError):
-                    if attempt >= max_attempts - 1:
-                        raise
-                    await asyncio.sleep(0.005 * (2**attempt) + random.uniform(0.0, 0.01))
-        return 0
+            return await self._sp.run_write(_op)
+
+        return await self._run_write_with_retry(
+            conversation_uid,
+            _attempt_once,
+            max_attempts=5,
+            retry_integrity=True,
+            label="append_messages",
+        )
 
     async def get_messages(
         self,
         conversation_uid: str,
         *,
-        after_seq: int = 0,
+        after_seq: int | None = None,
+        before_seq: int | None = None,
         limit: int = 100,
     ) -> list[CanonicalMessage]:
+        """游标分页读取会话消息（P0-G：无游标默认按 seq DESC LIMIT N 取最新消息并反转为 ASC）。"""
+        eff_limit = max(0, int(limit))
+        if eff_limit == 0:
+            return []
         msg_tbl = self._tables.require("message")
-        stmt = (
-            select(msg_tbl)
-            .where(
-                and_(
-                    msg_tbl.c.conversation_uid == conversation_uid,
-                    msg_tbl.c.seq > max(0, after_seq),
-                )
-            )
-            .order_by(msg_tbl.c.seq.asc())
-            .limit(limit)
-        )
+        conds = [msg_tbl.c.conversation_uid == conversation_uid]
+        reverse_result = False
+        if before_seq is not None:
+            conds.append(msg_tbl.c.seq < int(before_seq))
+            if after_seq is not None:
+                conds.append(msg_tbl.c.seq > max(0, int(after_seq)))
+            order_col = msg_tbl.c.seq.desc()
+            reverse_result = True
+        elif after_seq is not None:
+            conds.append(msg_tbl.c.seq > max(0, int(after_seq)))
+            order_col = msg_tbl.c.seq.asc()
+        else:
+            order_col = msg_tbl.c.seq.desc()
+            reverse_result = True
+        stmt = select(msg_tbl).where(and_(*conds)).order_by(order_col).limit(eff_limit)
         async with self._sp.read_session() as conn:
             rows = (await conn.execute(stmt)).mappings().all()
-        return [self._row_to_message(row) for row in rows]
+        ordered = reversed(rows) if reverse_result else rows
+        return [self._row_to_message(row) for row in ordered]
 
     async def get_recent_messages(
         self,
@@ -410,15 +441,13 @@ class SqlAlchemyConversationStore:
             )
             return (int(conv_res.rowcount or 0) + int(msg_res.rowcount or 0)) > 0
 
-        async with self._conv_lock(conversation_uid):
-            for attempt in range(4):
-                try:
-                    return await self._sp.run_write(_op)
-                except OperationalError:
-                    if attempt >= 3:
-                        raise
-                    await asyncio.sleep(0.005 * (2**attempt) + random.uniform(0.0, 0.01))
-        raise RuntimeError("delete_conversation 重试耗尽")
+        return await self._run_write_with_retry(
+            conversation_uid,
+            lambda: self._sp.run_write(_op),
+            max_attempts=4,
+            retry_integrity=False,
+            label="delete_conversation",
+        )
 
     async def append_delivery_message_atomic(
         self,
@@ -428,14 +457,53 @@ class SqlAlchemyConversationStore:
     ) -> bool:
         msg_tbl = self._tables.require("message")
         conv_tbl = self._tables.require("conversation")
-        max_attempts = 5
-        async with self._conv_lock(conversation_uid):
-            for attempt in range(max_attempts):
-                now = _utc_now()
 
-                async def _op(conn: DbExecutor, _now: datetime = now) -> bool:
-                    await self._lock_conversation_row(conn, conversation_uid)
-                    existing = (
+        async def _attempt_once() -> bool:
+            now = _utc_now()
+
+            async def _op(conn: DbExecutor) -> bool:
+                await self._lock_conversation_row(conn, conversation_uid)
+                existing = (
+                    await conn.execute(
+                        select(msg_tbl.c.message_uid)
+                        .where(
+                            and_(
+                                msg_tbl.c.conversation_uid == conversation_uid,
+                                msg_tbl.c.task_uid == task_uid,
+                            )
+                        )
+                        .limit(1)
+                    )
+                ).first()
+                if existing is not None:
+                    return False
+
+                max_seq_val = (
+                    await conn.execute(
+                        select(func.coalesce(func.max(msg_tbl.c.seq), 0)).where(
+                            msg_tbl.c.conversation_uid == conversation_uid
+                        )
+                    )
+                ).scalar_one()
+                next_seq = int(max_seq_val or 0) + 1
+                dumped = message.model_dump(by_alias=True, mode="json")
+                try:
+                    # 仅包裹插入子操作，唯一键冲突时原位回查幂等键而不终止外层 PG 事务
+                    async with conn.begin_nested():
+                        await conn.execute(
+                            msg_tbl.insert().values(
+                                message_uid=message.id or f"msg_{uuid.uuid4().hex[:12]}",
+                                conversation_uid=conversation_uid,
+                                seq=next_seq,
+                                role=message.role,
+                                blocks=dumped.get("blocks", []),
+                                task_uid=task_uid,
+                                metadata=dumped.get("metadata", {}),
+                                created_at=_as_utc(message.created_at) or now,
+                            )
+                        )
+                except IntegrityError:
+                    dup = (
                         await conn.execute(
                             select(msg_tbl.c.message_uid)
                             .where(
@@ -447,72 +515,34 @@ class SqlAlchemyConversationStore:
                             .limit(1)
                         )
                     ).first()
-                    if existing is not None:
+                    if dup is not None:
                         return False
-
-                    max_seq_val = (
+                    raise
+                total_count = int(
+                    (
                         await conn.execute(
-                            select(func.coalesce(func.max(msg_tbl.c.seq), 0)).where(
+                            select(func.count()).select_from(msg_tbl).where(
                                 msg_tbl.c.conversation_uid == conversation_uid
                             )
                         )
                     ).scalar_one()
-                    next_seq = int(max_seq_val or 0) + 1
-                    dumped = message.model_dump(by_alias=True, mode="json")
-                    try:
-                        # 仅包裹插入子操作，唯一键冲突时原位回查幂等键而不终止外层 PG 事务
-                        async with conn.begin_nested():
-                            await conn.execute(
-                                msg_tbl.insert().values(
-                                    message_uid=message.id or f"msg_{uuid.uuid4().hex[:12]}",
-                                    conversation_uid=conversation_uid,
-                                    seq=next_seq,
-                                    role=message.role,
-                                    blocks=dumped.get("blocks", []),
-                                    task_uid=task_uid,
-                                    metadata=dumped.get("metadata", {}),
-                                    created_at=_as_utc(message.created_at) or _now,
-                                )
-                            )
-                    except IntegrityError:
-                        dup = (
-                            await conn.execute(
-                                select(msg_tbl.c.message_uid)
-                                .where(
-                                    and_(
-                                        msg_tbl.c.conversation_uid == conversation_uid,
-                                        msg_tbl.c.task_uid == task_uid,
-                                    )
-                                )
-                                .limit(1)
-                            )
-                        ).first()
-                        if dup is not None:
-                            return False
-                        raise
-                    total_count = int(
-                        (
-                            await conn.execute(
-                                select(func.count()).select_from(msg_tbl).where(
-                                    msg_tbl.c.conversation_uid == conversation_uid
-                                )
-                            )
-                        ).scalar_one()
-                    )
-                    await conn.execute(
-                        update(conv_tbl)
-                        .where(conv_tbl.c.conversation_uid == conversation_uid)
-                        .values(message_count=total_count, updated_at=_now)
-                    )
-                    return True
+                )
+                await conn.execute(
+                    update(conv_tbl)
+                    .where(conv_tbl.c.conversation_uid == conversation_uid)
+                    .values(message_count=total_count, updated_at=now)
+                )
+                return True
 
-                try:
-                    return await self._sp.run_write(_op)
-                except (IntegrityError, OperationalError):
-                    if attempt >= max_attempts - 1:
-                        raise
-                    await asyncio.sleep(0.005 * (2**attempt) + random.uniform(0.0, 0.01))
-        return False
+            return await self._sp.run_write(_op)
+
+        return await self._run_write_with_retry(
+            conversation_uid,
+            _attempt_once,
+            max_attempts=5,
+            retry_integrity=True,
+            label="append_delivery_message_atomic",
+        )
 
     async def repair_paused_siblings(
         self,
@@ -520,8 +550,10 @@ class SqlAlchemyConversationStore:
         *,
         paused_call_id: str | None = None,
         placeholder_content: str = "（该工具调用因人工确认暂停暂未执行。）",
+        scan_batch_size: int = 50,
+        max_scan_rows: int = 500,
     ) -> int:
-        """为最近一条含 tool_calls 的助手消息中尚未落库结果的兄弟调用补齐占位工具行。"""
+        """为最近一条含 tool_calls 的助手消息中尚未落库结果的兄弟调用补齐占位工具行（有界批扫防锁内全表）。"""
         msg_tbl = self._tables.require("message")
         conv_tbl = self._tables.require("conversation")
         async with self._conv_lock(conversation_uid):
@@ -529,83 +561,18 @@ class SqlAlchemyConversationStore:
 
             async def _op(conn: DbExecutor) -> int:
                 await self._lock_conversation_row(conn, conversation_uid)
-                rows = (
-                    await conn.execute(
-                        select(msg_tbl)
-                        .where(msg_tbl.c.conversation_uid == conversation_uid)
-                        .order_by(msg_tbl.c.seq.desc())
-                    )
-                ).mappings().all()
-                msgs = [self._row_to_message(r) for r in rows]
-                target_idx: int | None = None
-                target_calls: list[ToolCallBlock] = []
-                for idx, msg in enumerate(msgs):
-                    if msg.role == "assistant":
-                        calls = [b for b in msg.blocks if isinstance(b, ToolCallBlock)]
-                        if calls:
-                            target_idx = idx
-                            target_calls = calls
-                            break
-                if target_idx is None or not target_calls:
-                    return 0
-                existing_result_ids: set[str] = set()
-                for msg in msgs[:target_idx]:
-                    for blk in msg.blocks:
-                        if isinstance(blk, ToolResultBlock):
-                            existing_result_ids.add(blk.call_id)
-                missing_calls = [
-                    c for c in target_calls if c.call_id != paused_call_id and c.call_id not in existing_result_ids
-                ]
-                if not missing_calls:
-                    return 0
-                seq = int(rows[0]["seq"] or 0)
-                to_insert: list[dict[str, Any]] = []
-                for call in missing_calls:
-                    seq += 1
-                    placeholder = CanonicalMessage(
-                        id=f"msg_{uuid.uuid4().hex[:12]}",
-                        role="tool",
-                        blocks=[
-                            ToolResultBlock(
-                                call_id=call.call_id,
-                                name=call.name,
-                                content=placeholder_content,
-                                is_error=False,
-                            )
-                        ],
-                        metadata={"placeholder": True},
-                        created_at=now,
-                    )
-                    dumped = placeholder.model_dump(by_alias=True, mode="json")
-                    to_insert.append(
-                        {
-                            "message_uid": placeholder.id,
-                            "conversation_uid": conversation_uid,
-                            "seq": seq,
-                            "role": "tool",
-                            "blocks": dumped.get("blocks", []),
-                            "task_uid": None,
-                            "metadata": dumped.get("metadata", {}),
-                            "created_at": now,
-                        }
-                    )
-                async with conn.begin_nested():
-                    await conn.execute(msg_tbl.insert(), to_insert)
-                    total_count = int(
-                        (
-                            await conn.execute(
-                                select(func.count()).select_from(msg_tbl).where(
-                                    msg_tbl.c.conversation_uid == conversation_uid
-                                )
-                            )
-                        ).scalar_one()
-                    )
-                    await conn.execute(
-                        update(conv_tbl)
-                        .where(conv_tbl.c.conversation_uid == conversation_uid)
-                        .values(message_count=total_count, updated_at=now)
-                    )
-                return len(to_insert)
+                return await repair_paused_siblings_in_tx(
+                    conn,
+                    msg_tbl=msg_tbl,
+                    conv_tbl=conv_tbl,
+                    conversation_uid=conversation_uid,
+                    paused_call_id=paused_call_id,
+                    placeholder_content=placeholder_content,
+                    now=now,
+                    row_to_message=self._row_to_message,
+                    scan_batch_size=scan_batch_size,
+                    max_scan_rows=max_scan_rows,
+                )
 
             return await self._sp.run_write(_op)
 
@@ -617,51 +584,25 @@ class SqlAlchemyConversationStore:
         name: str,
         content: str,
         is_error: bool = False,
+        scan_batch_size: int = 50,
+        max_scan_rows: int = 500,
     ) -> bool | None:
-        """原地覆写匹配 call_id 的既有工具结果消息；未找到占位/旧行时返回 False 供调用方回退追加。"""
+        """原地覆写匹配 call_id 的既有工具结果消息（有界倒序游标扫描防锁内全表）。"""
         msg_tbl = self._tables.require("message")
         async with self._conv_lock(conversation_uid):
             async def _op(conn: DbExecutor) -> bool:
                 await self._lock_conversation_row(conn, conversation_uid)
-                rows = (
-                    await conn.execute(
-                        select(msg_tbl)
-                        .where(
-                            and_(
-                                msg_tbl.c.conversation_uid == conversation_uid,
-                                msg_tbl.c.role == "tool",
-                            )
-                        )
-                        .order_by(msg_tbl.c.seq.desc())
-                    )
-                ).mappings().all()
-                for row in rows:
-                    raw_blocks = list(row["blocks"] or [])
-                    replaced = False
-                    new_blocks: list[dict[str, Any]] = []
-                    for blk in raw_blocks:
-                        if isinstance(blk, dict) and (blk.get("callId") == call_id or blk.get("call_id") == call_id):
-                            if blk.get("type") == "tool_result":
-                                updated_blk = ToolResultBlock(
-                                    call_id=call_id,
-                                    name=name,
-                                    content=content,
-                                    is_error=is_error,
-                                ).model_dump(by_alias=True, mode="json")
-                                new_blocks.append(updated_blk)
-                                replaced = True
-                                continue
-                        new_blocks.append(blk)
-                    if replaced:
-                        meta = dict(row["metadata"] or {})
-                        meta.pop("placeholder", None)
-                        await conn.execute(
-                            update(msg_tbl)
-                            .where(msg_tbl.c.message_uid == row["message_uid"])
-                            .values(blocks=new_blocks, metadata=meta)
-                        )
-                        return True
-                return False
+                return await upsert_tool_result_in_tx(
+                    conn,
+                    msg_tbl=msg_tbl,
+                    conversation_uid=conversation_uid,
+                    call_id=call_id,
+                    name=name,
+                    content=content,
+                    is_error=is_error,
+                    scan_batch_size=scan_batch_size,
+                    max_scan_rows=max_scan_rows,
+                )
 
             return await self._sp.run_write(_op)
 

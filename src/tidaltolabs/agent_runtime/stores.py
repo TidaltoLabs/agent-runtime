@@ -100,7 +100,8 @@ class ConversationAdminPort(Protocol):
         self,
         conversation_uid: str,
         *,
-        after_seq: int = 0,
+        after_seq: int | None = None,
+        before_seq: int | None = None,
         limit: int = 100,
     ) -> list[CanonicalMessage]: ...
 
@@ -293,16 +294,35 @@ class InMemoryConversationStore:
         self,
         conversation_uid: str,
         *,
-        after_seq: int = 0,
+        after_seq: int | None = None,
+        before_seq: int | None = None,
         limit: int = 100,
     ) -> list[CanonicalMessage]:
+        """游标分页读取会话消息（P0-G：无游标默认返回最新 `limit` 条并按 seq ASC 返回）。"""
+        eff_limit = max(0, int(limit))
+        if eff_limit == 0:
+            return []
         async with self._lock:
             buf = self._messages.get(conversation_uid, [])
-            start = max(0, after_seq)
+            if not buf:
+                return []
+            if before_seq is not None:
+                end = max(0, int(before_seq) - 1)
+                start = max(0, int(after_seq)) if after_seq is not None else 0
+                pool = buf[start:end]
+                offset_base = start + max(0, len(pool) - eff_limit)
+                sliced = pool[max(0, len(pool) - eff_limit) :]
+            elif after_seq is not None:
+                start = max(0, int(after_seq))
+                offset_base = start
+                sliced = buf[start : start + eff_limit]
+            else:
+                offset_base = max(0, len(buf) - eff_limit)
+                sliced = buf[offset_base:]
             out: list[CanonicalMessage] = []
-            for offset, msg in enumerate(buf[start : start + limit]):
+            for offset, msg in enumerate(sliced):
                 copied = msg.model_copy(deep=True)
-                copied.metadata["seq"] = start + offset + 1
+                copied.metadata["seq"] = offset_base + offset + 1
                 out.append(copied)
             return out
 

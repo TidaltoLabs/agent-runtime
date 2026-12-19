@@ -12,7 +12,7 @@ import weakref
 from collections.abc import AsyncIterator, Awaitable, Callable
 from typing import Any
 
-from tidaltolabs.agent_core import AgentContext, AgentRuntimeApp, ToolAuditEvent
+from tidaltolabs.agent_core import AgentContext, AgentRuntimeApp, ToolAuditEvent, TurnInput
 from tidaltolabs.agent_core.state import BeforeStepCallback, OnStepPersistedCallback
 from tidaltolabs.agent_protocol import (
     CanonicalMessage,
@@ -41,7 +41,7 @@ from tidaltolabs.agent_runtime.runner.converters import (
     aclosing_iter,
     canonical_to_history_dicts,
     stringify_principal,
-    with_system_prefix_override,
+    strip_reserved_metadata_keys,
 )
 from tidaltolabs.agent_runtime.runner.loader import CanonicalHistoryLoader, validate_history_limit
 from tidaltolabs.agent_runtime.runner.session import RunnerExecutionSession
@@ -271,7 +271,18 @@ class TurnRunner:
             raise ValueError("TurnRunner.prepare_turn 需要提供 context_loader 或 history")
 
         prepared = await self.context_loader.load_turn(request)
-        prepared.turn_input = with_system_prefix_override(prepared.turn_input, prepared.system_prefix_override)
+        # P0-A：外部 TurnInput.metadata 剥离保留前缀键；可信 system_prefix_override 改为经 on_context_created 注入 ctx
+        if prepared.turn_input.metadata:
+            cleaned_meta = strip_reserved_metadata_keys(prepared.turn_input.metadata)
+            if len(cleaned_meta) != len(prepared.turn_input.metadata):
+                prepared.turn_input = TurnInput(
+                    message=prepared.turn_input.message,
+                    mode=prepared.turn_input.mode,
+                    history=prepared.turn_input.history,
+                    context_summary=prepared.turn_input.context_summary,
+                    hitl_resolution=prepared.turn_input.hitl_resolution,
+                    metadata=cleaned_meta,
+                )
         if prepared.fallback_since is None and request.fallback_since is not None:
             prepared.fallback_since = request.fallback_since
 
@@ -280,7 +291,7 @@ class TurnRunner:
                 id=f"msg_{uuid.uuid4().hex[:10]}",
                 role="user",
                 blocks=[TextBlock(text=request.message)],
-                metadata=dict(request.metadata or {}),
+                metadata=strip_reserved_metadata_keys(request.metadata),
             )
             await self.history.append_messages(
                 request.conversation_uid,
@@ -309,8 +320,19 @@ class TurnRunner:
     ) -> AsyncIterator[SseEventFrame]:
         """基于已装载的 `PreparedTurn` 驱动内核执行并直接异步产出 `SseEventFrame`。"""
         eff_run_id = run_id or f"run_{uuid.uuid4().hex[:12]}"
-        effective_turn_input = with_system_prefix_override(prepared.turn_input, prepared.system_prefix_override)
-        # 仅将 PreparedTurn.system_prefix_override 注入 metadata，避免 TurnSpec 静默遮蔽 PreTurnGuardHook 增量修订
+        effective_turn_input = prepared.turn_input
+        if effective_turn_input.metadata:
+            cleaned_meta = strip_reserved_metadata_keys(effective_turn_input.metadata)
+            if len(cleaned_meta) != len(effective_turn_input.metadata):
+                effective_turn_input = TurnInput(
+                    message=effective_turn_input.message,
+                    mode=effective_turn_input.mode,
+                    history=effective_turn_input.history,
+                    context_summary=effective_turn_input.context_summary,
+                    hitl_resolution=effective_turn_input.hitl_resolution,
+                    metadata=cleaned_meta,
+                )
+        # P0-A：仅经 on_context_created 写入受信任字段 ctx.system_prefix_override，绝不污染 metadata
         session = RunnerExecutionSession(
             runner=self,
             run_id=eff_run_id,
@@ -325,6 +347,7 @@ class TurnRunner:
             on_step_persisted=on_step_persisted,
             llm=llm,
             system_prompt_override=None,
+            system_prefix_override=prepared.system_prefix_override,
             context_window=prepared.context_window,
             micro_compact_trigger_tokens=prepared.micro_compact_trigger_tokens,
             overflow_hard_limit_tokens=prepared.overflow_hard_limit_tokens,

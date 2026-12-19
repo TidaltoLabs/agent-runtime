@@ -256,6 +256,7 @@ def build_agent_tables(
             Column("completion_tokens", Integer, nullable=False, default=0),
             Column("total_tokens", Integer, nullable=False, default=0),
             Column("cached_tokens", Integer, nullable=False, default=0),
+            Column("reasoning_tokens", Integer, nullable=False, default=0),
             Column("model_slot", String(128), nullable=True),
             Column("provider_id", String(128), nullable=True),
             Column("system1_ready", Boolean, nullable=False, default=False),

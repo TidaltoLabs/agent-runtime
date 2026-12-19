@@ -57,7 +57,7 @@ class MappedSqlToolAuditStore:
         if m.has_col("status"):
             raw = m.get_val(row, "status")
             if raw is not None and str(raw).strip():
-                return cast(ToolAuditStatus, str(raw))
+                return cast(ToolAuditStatus, m.decode_status(str(raw)))
         if self._status_resolver is not None:
             return self._status_resolver(row)
         ok_val = bool(m.get_val(row, "ok", True))
@@ -109,7 +109,7 @@ class MappedSqlToolAuditStore:
         m = self._m
         values: dict[str, Any] = {
             **m.fixed_values,
-            m.col_name("run_id"): cleaned.run_id,
+            m.col_name("run_id"): m.encode_id_for_col("run_id", cleaned.run_id),
             m.col_name("mode"): cleaned.mode,
             m.col_name("tool_name"): cleaned.tool_name,
         }
@@ -142,7 +142,7 @@ class MappedSqlToolAuditStore:
             ok_write_val = 1 if cleaned.ok else 0
         optional_fields: dict[str, Any] = {
             "audit_uid": audit_uid_val,
-            "conversation_uid": cleaned.conversation_uid,
+            "conversation_uid": m.encode_id_for_col("conversation_uid", cleaned.conversation_uid),
             "message_uid": message_uid_val,
             "step_id": cleaned.step_id,
             "parent_step_id": cleaned.parent_step_id,
@@ -150,7 +150,7 @@ class MappedSqlToolAuditStore:
             "phase": cleaned.phase,
             "pack": cleaned.pack,
             "risk_level": cleaned.risk_level,
-            "status": cleaned.status,
+            "status": m.encode_status(cleaned.status),
             "ok": ok_write_val,
             "masked": cleaned.masked,
             "guard_passed": cleaned.guard_passed,
@@ -304,9 +304,19 @@ class MappedSqlToolAuditStore:
                 return []
         if conversation_uid is not None:
             if m.has_col("conversation_uid"):
-                conds.append(m.col("conversation_uid") == conversation_uid)
+                ok_cid, enc_cid = m.try_encode_id_for_col("conversation_uid", conversation_uid)
+                if not ok_cid:
+                    return []
+                conds.append(m.col("conversation_uid") == enc_cid)
             elif use_join and pj is not None:
-                conds.append(ptbl.c[pj.conversation_uid_column] == conversation_uid)
+                conv_col = ptbl.c[pj.conversation_uid_column]
+                if pj.id_codec is not None and not isinstance(conv_col.type, SaString):
+                    ok_cid, enc_cid = pj.try_encode_id(conversation_uid)
+                    if not ok_cid:
+                        return []
+                    conds.append(conv_col == enc_cid)
+                else:
+                    conds.append(conv_col == conversation_uid)
             else:
                 logger.warning(
                     "MappedSqlToolAuditStore.list_tool_audits: 表 %s 缺少 conversation_uid 且无 parent_join，"
@@ -321,7 +331,10 @@ class MappedSqlToolAuditStore:
                     tbl.name,
                 )
                 return []
-            conds.append(m.col("run_id") == run_id)
+            ok_rid, enc_rid = m.try_encode_id_for_col("run_id", run_id)
+            if not ok_rid:
+                return []
+            conds.append(m.col("run_id") == enc_rid)
         if mode is not None:
             if not m.has_col("mode"):
                 logger.warning(
@@ -333,7 +346,7 @@ class MappedSqlToolAuditStore:
         need_mem_status_filter = status is not None and not m.has_col("status")
         if status is not None:
             if m.has_col("status"):
-                conds.append(m.col("status") == str(status))
+                conds.append(m.col("status") == m.encode_status(str(status)))
             elif self._status_resolver is None and m.has_col("ok"):
                 ok_col = m.col("ok")
                 is_ok_target = str(status) == "ok"

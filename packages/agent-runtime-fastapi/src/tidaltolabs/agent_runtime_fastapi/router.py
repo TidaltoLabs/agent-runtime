@@ -36,11 +36,12 @@ from tidaltolabs.agent_runtime_fastapi._helpers import (
     closing_async_iter,
     domain_error_boundary,
     http_error,
-    stream_sse_response,
+    open_sse_response,
     to_hitl_resolution,
     validate_stateless_history_port,
 )
 from tidaltolabs.agent_runtime_fastapi.schemas import (
+    RESERVED_METADATA_KEYS_FOLDED,
     ActiveRunResponse,
     CancelResponse,
     CapabilitiesResponse,
@@ -188,7 +189,12 @@ def create_fastapi_router(
         else:
             cid = cid or f"conv_{uuid.uuid4().hex[:12]}"
 
-        # 4. 启动后台异步运行流
+        # 4. 剥离任何可能绕过 Pydantic 的保留系统元数据键并启动后台异步运行流
+        safe_metadata = {
+            k: v
+            for k, v in (body.metadata or {}).items()
+            if not (isinstance(k, str) and k.casefold() in RESERVED_METADATA_KEYS_FOLDED)
+        }
         return await coord.start_turn(
             conversation_uid=cid,
             message=body.message,
@@ -197,7 +203,7 @@ def create_fastapi_router(
             mode=body.mode,
             principal=user.principal,
             hitl_resolution=to_hitl_resolution(body.hitl_resolution),
-            metadata=body.metadata,
+            metadata=safe_metadata,
         )
 
     @router.post("/runs", response_model=StartTurnResponse)
@@ -215,10 +221,19 @@ def create_fastapi_router(
         body: StartTurnBody,
         user: RequestUser = Depends(_current_user),  # noqa: B008
     ) -> StreamingResponse:
-        """一步直连启动对话轮次并即时返回标准 SSE 事件流。"""
+        """一步直连启动对话轮次并即时返回标准 SSE 事件流（客户端断连自动取消后台流）。"""
         async with domain_error_boundary():
             _, rid = await _start_turn_for_user(body, user)
-        return stream_sse_response(coord, rid, after_seq=0)
+
+            async def _cancel_on_disconnect() -> None:
+                await coord.cancel_run(rid, user_id=user.user_id)
+
+            return await open_sse_response(
+                coord,
+                rid,
+                after_seq=0,
+                on_disconnect=_cancel_on_disconnect,
+            )
 
     @router.get("/runs/{run_id}/stream")
     async def stream_run_endpoint(
@@ -243,7 +258,7 @@ def create_fastapi_router(
                         eff_after = parsed_id
                 except ValueError:
                     pass
-        return stream_sse_response(coord, run_id, after_seq=eff_after)
+            return await open_sse_response(coord, run_id, after_seq=eff_after)
 
     @router.post("/runs/{run_id}/cancel", response_model=CancelResponse)
     async def cancel_run_endpoint(
@@ -294,6 +309,7 @@ def create_fastapi_router(
                     stream_direct=True,
                     hitl=True,
                     async_jobs=ledger_port is not None and job_mgr is not None,
+                    conversations=conv_port is not None,
                 ),
             )
 
@@ -343,18 +359,33 @@ def create_fastapi_router(
         @router.get("/conversations/{conversation_uid}", response_model=ConversationDetailResponse)
         async def get_conversation_detail_endpoint(
             conversation_uid: str,
-            after_seq: int = Query(default=0, ge=0, alias="afterSeq"),
+            after_seq: int | None = Query(default=None, ge=0, alias="afterSeq"),
+            before_seq: int | None = Query(default=None, ge=1, alias="beforeSeq"),
             limit: int = Query(default=100, ge=1, le=500),
             user: RequestUser = Depends(_current_user),  # noqa: B008
         ) -> ConversationDetailResponse:
-            """读取指定会话元信息、历史 CanonicalMessage（含 turnSnapshot）与当前活跃 run。"""
+            """读取指定会话元信息、游标分页历史 CanonicalMessage（无参默认返回最新 limit 条）与活跃 run。"""
             async with domain_error_boundary():
                 conv = await _conv.get_conversation(conversation_uid)
                 if conv is None:
                     raise http_error(404, "CONVERSATION_NOT_FOUND", f"会话 {conversation_uid} 不存在。")
                 if str(conv.user_id) != str(user.user_id):
                     raise http_error(403, "CONVERSATION_FORBIDDEN", "无权访问其他用户的会话资源。")
-                msgs = await _conv.get_messages(conversation_uid, after_seq=after_seq, limit=limit)
+                get_msg_sig = inspect.signature(_conv.get_messages)
+                has_var_kw = any(p.kind is inspect.Parameter.VAR_KEYWORD for p in get_msg_sig.parameters.values())
+                if has_var_kw or "before_seq" in get_msg_sig.parameters:
+                    msgs = await _conv.get_messages(
+                        conversation_uid,
+                        after_seq=after_seq,
+                        before_seq=before_seq,
+                        limit=limit,
+                    )
+                else:
+                    msgs = await _conv.get_messages(
+                        conversation_uid,
+                        after_seq=after_seq or 0,
+                        limit=limit,
+                    )
                 active_run_id = await coord.get_active_run_id(conversation_uid)
                 if active_run_id:
                     meta = await coord.get_run_meta(active_run_id)
@@ -524,23 +555,14 @@ def create_fastapi_router(
     if art_port is not None:
         _artifacts = art_port
 
-        @router.get("/artifacts/{artifact_uid}")
-        async def download_artifact_endpoint(
-            artifact_uid: str,
-            user: RequestUser = Depends(_current_user),  # noqa: B008
-        ) -> StreamingResponse:
-            """按归属校验流式分块下载异步任务产物内容，并在断连时确保关闭底层流句柄。"""
-            async with domain_error_boundary():
-                try:
-                    ref = await _artifacts.get_ref(artifact_uid)
-                    if ref is None:
-                        raise http_error(404, "ARTIFACT_NOT_FOUND", f"产物 {artifact_uid} 不存在。")
-                    stored_ref, chunk_iter = await _artifacts.open_stream(
-                        ref.storage_key,
-                        expected_owner_id=str(user.user_id),
-                    )
-                except FileNotFoundError as exc:
-                    raise http_error(404, "ARTIFACT_NOT_FOUND", "产物文件内容缺失或已过期。") from exc
+        async def _stream_artifact_by_key(storage_key: str, user: RequestUser) -> StreamingResponse:
+            try:
+                stored_ref, chunk_iter = await _artifacts.open_stream(
+                    storage_key,
+                    expected_owner_id=str(user.user_id),
+                )
+            except FileNotFoundError as exc:
+                raise http_error(404, "ARTIFACT_NOT_FOUND", "产物文件内容缺失或已过期。") from exc
 
             async def _safe_chunk_stream() -> AsyncIterator[bytes]:
                 async with closing_async_iter(chunk_iter) as stream:
@@ -554,6 +576,44 @@ def create_fastapi_router(
                 "X-Content-Type-Options": "nosniff",
             }
             return StreamingResponse(_safe_chunk_stream(), media_type=stored_ref.mime_type, headers=headers)
+
+        @router.get("/artifacts/{artifact_uid}")
+        async def download_artifact_endpoint(
+            artifact_uid: str,
+            user: RequestUser = Depends(_current_user),  # noqa: B008
+        ) -> StreamingResponse:
+            """按归属校验流式分块下载异步任务产物内容，并在断连时确保关闭底层流句柄。"""
+            async with domain_error_boundary():
+                ref = await _artifacts.get_ref(artifact_uid)
+                if ref is None:
+                    raise http_error(404, "ARTIFACT_NOT_FOUND", f"产物 {artifact_uid} 不存在。")
+                return await _stream_artifact_by_key(ref.storage_key, user)
+
+        if ledger_port is not None:
+            _ledger_for_dl = ledger_port
+
+            @router.get("/tasks/{task_uid}/artifact/download")
+            async def download_task_artifact_endpoint(
+                task_uid: str,
+                user: RequestUser = Depends(_current_user),  # noqa: B008
+            ) -> StreamingResponse:
+                """按任务属主校验并复用流式分块下载对应异步任务产物（P0-F 对齐）。"""
+                async with domain_error_boundary():
+                    task = await _ledger_for_dl.get_task(task_uid)
+                    if task is None:
+                        raise http_error(404, "TASK_NOT_FOUND", f"异步任务 {task_uid} 不存在。")
+                    if task.owner_id is not None:
+                        if str(task.owner_id) != str(user.user_id):
+                            raise http_error(403, "TASK_FORBIDDEN", "无权下载其他用户的异步任务产物。")
+                    elif task.conversation_uid and conv_port is not None:
+                        conv = await conv_port.get_conversation(task.conversation_uid)
+                        if conv is None or str(conv.user_id) != str(user.user_id):
+                            raise http_error(403, "TASK_FORBIDDEN", "无权下载归属缺失或非本人会话的任务产物。")
+                    else:
+                        raise http_error(403, "TASK_FORBIDDEN", "无归属者标识的无会话任务禁止下载。")
+                    if task.artifact is None or not task.artifact.storage_key:
+                        raise http_error(404, "ARTIFACT_NOT_FOUND", f"任务 {task_uid} 尚无可下载产物。")
+                    return await _stream_artifact_by_key(task.artifact.storage_key, user)
 
     return router
 

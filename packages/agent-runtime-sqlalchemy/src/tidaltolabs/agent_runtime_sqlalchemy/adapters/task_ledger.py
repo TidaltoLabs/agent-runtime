@@ -7,6 +7,7 @@ from collections.abc import Mapping
 from typing import Any, cast
 
 from sqlalchemy import ColumnElement, CursorResult, RowMapping, and_, func, select, update
+from sqlalchemy import String as SaString
 from tidaltolabs.agent_protocol import ArtifactRef, AsyncTaskRecord, TaskStatus
 
 from tidaltolabs.agent_runtime_sqlalchemy._utils import (
@@ -61,7 +62,11 @@ class MappedSqlTaskLedgerStore:
         m = self._m
         raw_db_status = str(m.get_val(row, "status"))
         stage_val = str(m.get_val(row, "stage") or "") if m.has_col("stage") else ""
-        if raw_db_status == "failed" and stage_val == "interrupted" and "interrupted" not in m.db_to_status:
+        if (
+            raw_db_status == m.encode_status("failed")
+            and stage_val == "interrupted"
+            and "interrupted" not in m.db_to_status
+        ):
             logical_status = "interrupted"
         else:
             logical_status = m.decode_status(raw_db_status)
@@ -201,14 +206,15 @@ class MappedSqlTaskLedgerStore:
         tbl = m.sa_table
         now = _utc_now()
         owner_norm = _normalize_owner_for_write(record.owner_id)
+        encoded_task_uid = m.encode_id_for_col("task_uid", record.task_uid)
         values: dict[str, Any] = {
             **m.fixed_values,
-            m.col_name("task_uid"): record.task_uid,
+            m.col_name("task_uid"): encoded_task_uid,
             m.col_name("task_type"): record.task_type,
             m.col_name("title"): record.title,
             m.col_name("status"): m.encode_status(record.status),
         }
-        m.put_optional(values, "conversation_uid", record.conversation_uid)
+        m.put_optional(values, "conversation_uid", m.encode_id_for_col("conversation_uid", record.conversation_uid))
         m.put_optional(values, "owner_id", m.encode_owner(owner_norm))
         m.put_optional(values, "worker_id", record.worker_id)
         m.put_optional(values, "stage", record.stage or "queued")
@@ -227,7 +233,7 @@ class MappedSqlTaskLedgerStore:
                 )
             if not m.has_col("artifact") and m.has_col("storage_key"):
                 self._check_flat_artifact_uid_column(record.task_uid)
-            m.put_optional(values, "artifact_uid", record.artifact.artifact_uid)
+            m.put_optional(values, "artifact_uid", m.encode_id_for_col("artifact_uid", record.artifact.artifact_uid))
             m.put_optional(values, "storage_key", record.artifact.storage_key)
             m.put_optional(values, "file_name", record.artifact.filename)
             m.put_optional(values, "file_mime", record.artifact.mime_type)
@@ -256,9 +262,8 @@ class MappedSqlTaskLedgerStore:
                 elif tbl.c[pj.fk_column].nullable is False:
                     raise KeyError("任务缺少 conversation_uid，无法解析非空父会话外键")
             await db.execute(tbl.insert().values(**values))
-            fresh = (
-                await db.execute(self._select_stmt().where(self._where_with_base(m.col("task_uid") == record.task_uid)))
-            ).mappings().one()
+            stmt_fresh = self._select_stmt().where(self._where_with_base(m.col("task_uid") == encoded_task_uid))
+            fresh = (await db.execute(stmt_fresh)).mappings().one()
             return self._row_to_task(fresh)
 
         return await self._sp.run_write(_op)
@@ -272,11 +277,14 @@ class MappedSqlTaskLedgerStore:
         m = self._m
         if self._owner_unverifiable(owner_id):
             return None
+        ok_tid, encoded_task_uid = m.try_encode_id_for_col("task_uid", task_uid)
+        if not ok_tid:
+            return None
         owner_ok, owner_conds = self._owner_filter_clauses(owner_id, for_update=False)
         if not owner_ok:
             return None
         conds: list[ColumnElement[bool]] = [
-            m.col("task_uid") == task_uid,
+            m.col("task_uid") == encoded_task_uid,
             *owner_conds,
         ]
         async with self._sp.read_session() as db:
@@ -301,9 +309,19 @@ class MappedSqlTaskLedgerStore:
         conds: list[ColumnElement[bool]] = []
         if conversation_uid is not None:
             if m.has_col("conversation_uid"):
-                conds.append(m.col("conversation_uid") == conversation_uid)
+                ok_cid, enc_cid = m.try_encode_id_for_col("conversation_uid", conversation_uid)
+                if not ok_cid:
+                    return []
+                conds.append(m.col("conversation_uid") == enc_cid)
             elif pj is not None and pj.fk_column in tbl.c:
-                conds.append(pj.sa_table.c[pj.conversation_uid_column] == conversation_uid)
+                conv_col = pj.sa_table.c[pj.conversation_uid_column]
+                if pj.id_codec is not None and not isinstance(conv_col.type, SaString):
+                    ok_cid, enc_cid = pj.try_encode_id(conversation_uid)
+                    if not ok_cid:
+                        return []
+                    conds.append(conv_col == enc_cid)
+                else:
+                    conds.append(conv_col == conversation_uid)
             else:
                 logger.warning(
                     "MappedSqlTaskLedgerStore.list_tasks: 表 %s 缺少 conversation_uid 且无 parent_join，返回空列表",
@@ -316,7 +334,11 @@ class MappedSqlTaskLedgerStore:
         conds.extend(owner_conds)
         if status is not None:
             encoded_status = m.encode_status(status)
-            if status == "interrupted" and encoded_status == "failed" and "interrupted" not in m.db_to_status:
+            if (
+                status == "interrupted"
+                and encoded_status == m.encode_status("failed")
+                and "interrupted" not in m.db_to_status
+            ):
                 if not m.has_col("stage"):
                     logger.warning(
                         "MappedSqlTaskLedgerStore.list_tasks: 表 %s 将 interrupted 映射为 failed 但缺少 stage 列，"
@@ -352,13 +374,18 @@ class MappedSqlTaskLedgerStore:
         tbl = m.sa_table
         if self._owner_unverifiable(owner_id):
             raise KeyError(f"任务不存在或无权操作: {task_uid}")
+        ok_tid, encoded_task_uid = m.try_encode_id_for_col("task_uid", task_uid)
+        if not ok_tid:
+            raise KeyError(f"任务不存在或无权操作: {task_uid}")
         ok_sel, owner_select_conds = self._owner_filter_clauses(owner_id, for_update=False)
         ok_upd, owner_update_conds = self._owner_filter_clauses(owner_id, for_update=True)
         if not ok_sel or not ok_upd:
             raise KeyError(f"任务不存在或无权操作: {task_uid}")
 
         async def _op(db: DbExecutor) -> AsyncTaskRecord:
-            stmt = self._select_stmt().where(self._where_with_base(m.col("task_uid") == task_uid, *owner_select_conds))
+            stmt = self._select_stmt().where(
+                self._where_with_base(m.col("task_uid") == encoded_task_uid, *owner_select_conds)
+            )
             existing = (await db.execute(stmt)).mappings().first()
             if existing is None:
                 raise KeyError(f"任务不存在或无权操作: {task_uid}")
@@ -389,7 +416,7 @@ class MappedSqlTaskLedgerStore:
                     update(tbl)
                     .where(
                         self._where_with_base(
-                            m.col("task_uid") == task_uid,
+                            m.col("task_uid") == encoded_task_uid,
                             m.col("status").in_(self._active_db_statuses()),
                             *owner_update_conds,
                         )
@@ -413,13 +440,18 @@ class MappedSqlTaskLedgerStore:
         tbl = m.sa_table
         if self._owner_unverifiable(owner_id):
             raise KeyError(f"任务不存在或无权操作: {task_uid}")
+        ok_tid, encoded_task_uid = m.try_encode_id_for_col("task_uid", task_uid)
+        if not ok_tid:
+            raise KeyError(f"任务不存在或无权操作: {task_uid}")
         ok_sel, owner_select_conds = self._owner_filter_clauses(owner_id, for_update=False)
         ok_upd, owner_update_conds = self._owner_filter_clauses(owner_id, for_update=True)
         if not ok_sel or not ok_upd:
             raise KeyError(f"任务不存在或无权操作: {task_uid}")
 
         async def _op(db: DbExecutor) -> AsyncTaskRecord:
-            stmt = self._select_stmt().where(self._where_with_base(m.col("task_uid") == task_uid, *owner_select_conds))
+            stmt = self._select_stmt().where(
+                self._where_with_base(m.col("task_uid") == encoded_task_uid, *owner_select_conds)
+            )
             existing = (await db.execute(stmt)).mappings().first()
             if existing is None:
                 raise KeyError(f"任务不存在或无权操作: {task_uid}")
@@ -442,7 +474,7 @@ class MappedSqlTaskLedgerStore:
                 if not m.has_col("artifact") and m.has_col("storage_key"):
                     self._check_flat_artifact_uid_column(task_uid)
                 if m.has_col("artifact_uid"):
-                    values[m.col_name("artifact_uid")] = artifact.artifact_uid
+                    values[m.col_name("artifact_uid")] = m.encode_id_for_col("artifact_uid", artifact.artifact_uid)
                 if m.has_col("storage_key"):
                     values[m.col_name("storage_key")] = artifact.storage_key
                 if m.has_col("file_name"):
@@ -465,7 +497,7 @@ class MappedSqlTaskLedgerStore:
                 update(tbl)
                 .where(
                     self._where_with_base(
-                        m.col("task_uid") == task_uid,
+                        m.col("task_uid") == encoded_task_uid,
                         m.col("status").in_(self._active_db_statuses()),
                         *owner_update_conds,
                     )
@@ -489,13 +521,18 @@ class MappedSqlTaskLedgerStore:
         tbl = m.sa_table
         if self._owner_unverifiable(owner_id):
             raise KeyError(f"任务不存在或无权操作: {task_uid}")
+        ok_tid, encoded_task_uid = m.try_encode_id_for_col("task_uid", task_uid)
+        if not ok_tid:
+            raise KeyError(f"任务不存在或无权操作: {task_uid}")
         ok_sel, owner_select_conds = self._owner_filter_clauses(owner_id, for_update=False)
         ok_upd, owner_update_conds = self._owner_filter_clauses(owner_id, for_update=True)
         if not ok_sel or not ok_upd:
             raise KeyError(f"任务不存在或无权操作: {task_uid}")
 
         async def _op(db: DbExecutor) -> AsyncTaskRecord:
-            stmt = self._select_stmt().where(self._where_with_base(m.col("task_uid") == task_uid, *owner_select_conds))
+            stmt = self._select_stmt().where(
+                self._where_with_base(m.col("task_uid") == encoded_task_uid, *owner_select_conds)
+            )
             existing = (await db.execute(stmt)).mappings().first()
             if existing is None:
                 raise KeyError(f"任务不存在或无权操作: {task_uid}")
@@ -504,7 +541,11 @@ class MappedSqlTaskLedgerStore:
                 return current
             now = _utc_now()
             values: dict[str, Any] = {m.col_name("status"): m.encode_status(status)}
-            if status == "interrupted" and m.has_col("stage") and m.encode_status("interrupted") == "failed":
+            if (
+                status == "interrupted"
+                and m.has_col("stage")
+                and m.encode_status("interrupted") == m.encode_status("failed")
+            ):
                 values[m.col_name("stage")] = "interrupted"
             if m.has_col("error_message"):
                 values[m.col_name("error_message")] = error_message
@@ -516,7 +557,7 @@ class MappedSqlTaskLedgerStore:
                 update(tbl)
                 .where(
                     self._where_with_base(
-                        m.col("task_uid") == task_uid,
+                        m.col("task_uid") == encoded_task_uid,
                         m.col("status").in_(self._active_db_statuses()),
                         *owner_update_conds,
                     )
@@ -543,7 +584,7 @@ class MappedSqlTaskLedgerStore:
                 return 0
             conds.append(m.col("worker_id") == worker_id)
         values: dict[str, Any] = {m.col_name("status"): m.encode_status("interrupted")}
-        if m.has_col("stage") and m.encode_status("interrupted") == "failed":
+        if m.has_col("stage") and m.encode_status("interrupted") == m.encode_status("failed"):
             values[m.col_name("stage")] = "interrupted"
         if m.has_col("error_message"):
             values[m.col_name("error_message")] = func.coalesce(

@@ -32,6 +32,22 @@
 - **`agent-runtime-fastapi`（`C73`）**：
   - `GET /capabilities` 按 `access_policy` 过滤模式；`POST /conversations` / `POST /runs` / `POST /runs/stream` 先鉴权后建会话（零脏会话）；全 16 路由统一 `domain_error_boundary()`；SSE 断连 `aclose()` 与流内异常脱敏 `event: error` 帧；产物下载增 `X-Content-Type-Options: nosniff` 与分块流 `aclose()`。
 
+### M36a 生产红线闭合与加固（增量）
+- **破坏性变更**：
+  - `RedisStreamBroker(..., auto_fallback=False)` 默认值由 `True` 改为 **`False`**（Fail-Closed 防多 Pod 脑裂；仅单机开发场景须显式传 `auto_fallback=True`）。
+  - `StartTurnBody.metadata` 在入口拒绝保留系统前缀键（`system_prefix_override`、`guard_system_prefix_append`，`casefold` 比较 → HTTP 422）。
+  - `SessionFactoryProvider(commit_on_write=False)` 默认抛 `ValueError` 防止退出 session 上下文静默丢写（须显式改用 `BoundSessionProvider` 或传 `allow_uncommitted_write=True`）。
+  - `ConversationAdminPort.get_messages` / `InMemoryConversationStore.get_messages` / `SqlAlchemyConversationStore.get_messages` 无游标默认改为返回最新 `limit` 条（按 `seq DESC LIMIT N` 后反转为 `ASC`），并支持 `before_seq` / `after_seq`。
+- **修复与加固**：
+  - **P0-A（防远程提示词劫持）**：`runner/converters.py` 以 `strip_reserved_metadata_keys` 取代 `with_system_prefix_override`；`TurnRunner` 与 `RunnerExecutionSession` 改为经 `on_context_created` 直接写入受信任字段 `ctx.system_prefix_override`。
+  - **P0-D（Thinking 签名与 `reasoningTokens`）**：`llm_messages_to_canonical` 与 `canonical_to_history_dicts` 完整往返保留多段 `thinking` / `redacted_thinking` 签名、`tool_call.signature` 与 `metadata.{thought_signatures, source_model, source_api}`；`TurnAuditRecord`、`to_protocol_usage` 与 `turn_audit` 表（含 `migrations.py` 对旧 v1 表的幂等 `ALTER TABLE` 补列）打通 `reasoning_tokens` / `reasoningTokens`。
+  - **P0-E（`circuit_breaker` 终态统一）**：新增 `map_terminal_state` 并统一 `circuit_breaker` 收敛为 `status="error"` / `phase="failed"` / `audit.status="failed"`，且禁止触发空正文兜底。
+  - **P0-F（FastAPI 产物/任务路由与 SSE 404/断连取消）**：新增 `GET /tasks/{task_uid}/artifact/download`（严格属主校验并复用流式下载）；新增 `open_sse_response` 对 `RunNotFoundError` 返回 HTTP 404、对 `RunStreamGapError` 返回 HTTP 410；`POST /runs/stream` 断连自动取消后台流任务。
+  - **P0-G（长会话游标分页与能力声明）**：`GET /conversations/{conversation_uid}` 新增 `beforeSeq` / `afterSeq` / `limit` 游标参数；`CapabilityFeatures` 新增 `conversations` 并在无表模式明确声明 `false`。
+  - **SQLAlchemy 加固**：打通 `TableMappingSpec.id_codec`、`ParentJoinSpec.id_codec` 与 `status_to_db`（`MappedSqlToolAuditStore` 读写补调，`MappedSqlTaskLedgerStore` 去硬编码 `"failed"`）；修复 `EmbeddedJsonAuditStore` 复合主键退化多行覆写；`BoundSessionProvider` 新增任务可重入串行锁与 `mark_closed()` 防后台撞车；抽取 `SqlAlchemyConversationStore._run_write_with_retry` 并有界化 `repair_paused_siblings` / `upsert_tool_result` 批扫（拆出 `stores/_conversation_pairing.py`）。
+  - **Redis / 产物 / 调度**：`RedisStreamBroker` 新增 `MAXLEN` 裁剪缺口检测（抛 `RunStreamGapError` 410）；`LocalFsArtifactStore` 新增 `fcntl.flock` 跨进程文件锁（统一收口至 `.locks/` 不污染业务目录）与 O(#scopes) / 有界 `os.scandir`；`ScheduleRunner` 续约失锁取消执行任务，并在 `record_execution` 增加 `worker_id` Fencing 校验；`to_protocol_task_card` 透传 `artifactUid` 与 `metadata`。
+  - **模块化瘦身**：拆出 `_artifact_io.py`、`runner/_audit_helper.py`、`broker/_redis_helpers.py`、`stores/_conversation_pairing.py`。
+
 ## [1.0.0] - 2026-12-19
 
 - **正式版 GA 发布**：全 3 包（主包、`sqlalchemy`、`fastapi`）基于 `v1.0.0-rc.3` 正式升版至 `1.0.0`（PyPI `1.0.0`），内部依赖统一为 `>=1.0.0,<2.0`。

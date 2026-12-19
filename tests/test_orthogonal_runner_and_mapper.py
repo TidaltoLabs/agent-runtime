@@ -690,17 +690,27 @@ async def test_extract_paused_call_id_reused_fallback_snapshot_and_coordinator_p
     app2.register_mode(ModeSpec(name="im", system_prompt="sys", model_slots={"main": "chat.main"}))
     runner2 = TurnRunner(app=app2, history=history, audits=audits, auto_compact_history=False)
 
-    captured_prefix: list[Any] = []
+    captured_meta_prefix: list[Any] = []
+    captured_ctx_prefix: list[Any] = []
     orig_run_turn = app2.run_turn
 
     def _spy_run_turn(turn: TurnInput, **kwargs: Any) -> AsyncIterator[SseEventFrame]:
-        captured_prefix.append(turn.metadata.get("system_prefix_override"))
+        captured_meta_prefix.append(turn.metadata.get("system_prefix_override"))
         return orig_run_turn(turn, **kwargs)
 
     app2.run_turn = _spy_run_turn  # type: ignore[method-assign]
     prep = PreparedTurn(turn_input=TurnInput(message="m", mode="im"), system_prefix_override="CUSTOM_PREFIX")
-    _ = [frm async for frm in runner2.stream_prepared_turn(prep, conversation_uid="conv_prep", user_id="u1")]
-    assert captured_prefix == ["CUSTOM_PREFIX"]
+    _ = [
+        frm
+        async for frm in runner2.stream_prepared_turn(
+            prep,
+            conversation_uid="conv_prep",
+            user_id="u1",
+            on_context_created=lambda ctx: captured_ctx_prefix.append(ctx.system_prefix_override),
+        )
+    ]
+    assert captured_meta_prefix == [None]
+    assert captured_ctx_prefix == ["CUSTOM_PREFIX"]
 
     await runner2.shutdown()
     await app2.aclose()

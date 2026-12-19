@@ -98,7 +98,7 @@ def map_finish_reason(
 
 
 def to_protocol_usage(usage: Mapping[str, Any] | None) -> dict[str, int]:
-    """将蛇形/驼峰混合的 Token usage 统计统一归一化为标准 camelCase 协议字典。"""
+    """将蛇形/驼峰混合的 Token usage 统计统一归一化为标准 camelCase 协议字典（含 reasoningTokens）。"""
     u = usage or {}
     return {
         "promptTokens": _as_int(u.get("promptTokens") if "promptTokens" in u else u.get("prompt_tokens")),
@@ -107,11 +107,28 @@ def to_protocol_usage(usage: Mapping[str, Any] | None) -> dict[str, int]:
         ),
         "totalTokens": _as_int(u.get("totalTokens") if "totalTokens" in u else u.get("total_tokens")),
         "cachedTokens": _as_int(u.get("cachedTokens") if "cachedTokens" in u else u.get("cached_tokens")),
+        "reasoningTokens": _as_int(
+            u.get("reasoningTokens") if "reasoningTokens" in u else u.get("reasoning_tokens")
+        ),
     }
 
 
+def map_terminal_state(finish_reason: str | None) -> tuple[str, str]:
+    """将终态 finish_reason 统一映射为快照 `(status, phase)`（对齐 P0-E：circuit_breaker → error/failed）。"""
+    norm = map_finish_reason(finish_reason)
+    if norm == "circuit_breaker":
+        return "error", "failed"
+    if norm == "cancelled":
+        return "cancelled", "cancelled"
+    if norm in {"hitl_paused", "disambiguation_required"}:
+        return "awaiting_hitl", "parked_hitl"
+    if norm == "refused":
+        return "refused", "done"
+    return "completed", "done"
+
+
 def to_protocol_task_card(card: Mapping[str, Any]) -> dict[str, Any]:
-    """将内部异步任务卡片字典归一化为符合 `AsyncTaskCreatedPayload` 的 camelCase 载荷。"""
+    """将内部异步任务卡片字典归一化为符合 `AsyncTaskCreatedPayload` 的 camelCase 载荷（透传扩展字段）。"""
     raw_status = str(card.get("status") or "queued").strip().lower()
     norm_status = "queued" if raw_status == "pending" else raw_status
     if norm_status not in _VALID_TASK_STATUSES:
@@ -136,12 +153,16 @@ def to_protocol_task_card(card: Mapping[str, Any]) -> dict[str, Any]:
         ("errorMessage", "error_message"),
         ("expiresAt", "expires_at"),
         ("triggerSource", "trigger_source"),
+        ("artifactUid", "artifact_uid"),
+        ("metadata", "metadata"),
     )
     for camel_k, snake_k in passthrough_pairs:
         if camel_k in card and card[camel_k] is not None:
-            out[camel_k] = card[camel_k]
+            val = card[camel_k]
+            out[camel_k] = dict(val) if isinstance(val, Mapping) else val
         elif snake_k in card and card[snake_k] is not None:
-            out[camel_k] = card[snake_k]
+            val = card[snake_k]
+            out[camel_k] = dict(val) if isinstance(val, Mapping) else val
     return out
 
 
@@ -224,6 +245,10 @@ class EventToFrameMapper:
             payload=synced_payload,
         )
 
+    def _emit(self, event: SseEventType, payload_cls: Any, **fields: Any) -> SseEventFrame:
+        seq = self.next_seq()
+        return SseEventFrame(event=event, seq=seq, payload=payload_cls(seq=seq, **fields))
+
     def run_started(
         self,
         *,
@@ -233,17 +258,10 @@ class EventToFrameMapper:
         resumed_from_seq: int | None = None,
     ) -> SseEventFrame:
         """构建 `run_started` 运行开始帧。"""
-        seq = self.next_seq()
-        return SseEventFrame(
-            event="run_started",
-            seq=seq,
-            payload=RunStartedPayload(
-                seq=seq,
-                run_id=run_id or self.run_id,
-                conversation_uid=conversation_uid,
-                mode=mode,
-                resumed_from_seq=resumed_from_seq,
-            ),
+        return self._emit(
+            "run_started", RunStartedPayload,
+            run_id=run_id or self.run_id, conversation_uid=conversation_uid,
+            mode=mode, resumed_from_seq=resumed_from_seq,
         )
 
     def thinking_delta(
@@ -255,36 +273,18 @@ class EventToFrameMapper:
         done: bool = False,
     ) -> SseEventFrame:
         """构建 `thinking_delta` 深度思考增量帧。"""
-        seq = self.next_seq()
-        return SseEventFrame(
-            event="thinking_delta",
-            seq=seq,
-            payload=ThinkingDeltaPayload(
-                seq=seq,
-                delta=delta,
-                step_id=step_id,
-                elapsed_ms=elapsed_ms,
-                done=done,
-            ),
+        return self._emit(
+            "thinking_delta", ThinkingDeltaPayload,
+            delta=delta, step_id=step_id, elapsed_ms=elapsed_ms, done=done,
         )
 
     def content_delta(self, delta: str) -> SseEventFrame:
         """构建 `content_delta` 增量文本帧。"""
-        seq = self.next_seq()
-        return SseEventFrame(
-            event="content_delta",
-            seq=seq,
-            payload=ContentDeltaPayload(seq=seq, delta=delta),
-        )
+        return self._emit("content_delta", ContentDeltaPayload, delta=delta)
 
     def content_reset(self, *, reason: str | None = None) -> SseEventFrame:
         """构建 `content_reset` 正文缓冲重置帧。"""
-        seq = self.next_seq()
-        return SseEventFrame(
-            event="content_reset",
-            seq=seq,
-            payload=ContentResetPayload(seq=seq, reason=reason),
-        )
+        return self._emit("content_reset", ContentResetPayload, reason=reason)
 
     def context_compacted(
         self,
@@ -294,16 +294,9 @@ class EventToFrameMapper:
         kept_messages: int = 0,
     ) -> SseEventFrame:
         """构建 `context_compacted` 上下文微压缩通知帧。"""
-        seq = self.next_seq()
-        return SseEventFrame(
-            event="context_compacted",
-            seq=seq,
-            payload=ContextCompactedPayload(
-                seq=seq,
-                before_tokens=before_tokens,
-                after_tokens=after_tokens,
-                kept_messages=kept_messages,
-            ),
+        return self._emit(
+            "context_compacted", ContextCompactedPayload,
+            before_tokens=before_tokens, after_tokens=after_tokens, kept_messages=kept_messages,
         )
 
     def step_start(
@@ -325,27 +318,13 @@ class EventToFrameMapper:
         is_meta: bool = False,
     ) -> SseEventFrame:
         """构建 `step_start` 步骤开始帧。"""
-        seq = self.next_seq()
-        return SseEventFrame(
-            event="step_start",
-            seq=seq,
-            payload=StepStartPayload(
-                seq=seq,
-                step_id=step_id,
-                tool_name=tool_name,
-                title=title,
-                stage=stage,
-                step_index=step_index,
-                phase=phase,
-                category=category,
-                tool_call_id=tool_call_id,
-                args_summary=dict(args_summary) if args_summary is not None else None,
-                parent_step_id=parent_step_id,
-                subagent_id=subagent_id,
-                subagent_title=subagent_title,
-                hidden=hidden,
-                is_meta=is_meta,
-            ),
+        return self._emit(
+            "step_start", StepStartPayload,
+            step_id=step_id, tool_name=tool_name, title=title, stage=stage,
+            step_index=step_index, phase=phase, category=category, tool_call_id=tool_call_id,
+            args_summary=dict(args_summary) if args_summary is not None else None,
+            parent_step_id=parent_step_id, subagent_id=subagent_id,
+            subagent_title=subagent_title, hidden=hidden, is_meta=is_meta,
         )
 
     def step_retry(
@@ -359,19 +338,10 @@ class EventToFrameMapper:
         fix_hint: str = "",
     ) -> SseEventFrame:
         """构建 `step_retry` 步骤自愈重试通知帧。"""
-        seq = self.next_seq()
-        return SseEventFrame(
-            event="step_retry",
-            seq=seq,
-            payload=StepRetryPayload(
-                seq=seq,
-                step_id=step_id,
-                attempt=attempt,
-                max_attempts=max_attempts,
-                reason_code=reason_code,
-                reason_text=reason_text,
-                fix_hint=fix_hint,
-            ),
+        return self._emit(
+            "step_retry", StepRetryPayload,
+            step_id=step_id, attempt=attempt, max_attempts=max_attempts,
+            reason_code=reason_code, reason_text=reason_text, fix_hint=fix_hint,
         )
 
     def step_end(
@@ -391,25 +361,13 @@ class EventToFrameMapper:
         subagent_title: str | None = None,
     ) -> SseEventFrame:
         """构建 `step_end` 步骤结束帧。"""
-        seq = self.next_seq()
-        return SseEventFrame(
-            event="step_end",
-            seq=seq,
-            payload=StepEndPayload(
-                seq=seq,
-                step_id=step_id,
-                status=status,
-                latency_ms=latency_ms,
-                summary=summary,
-                error_code=error_code,
-                ok=ok,
-                tool_call_id=tool_call_id,
-                result_summary=dict(result_summary) if result_summary is not None else None,
-                masked=masked,
-                parent_step_id=parent_step_id,
-                subagent_id=subagent_id,
-                subagent_title=subagent_title,
-            ),
+        return self._emit(
+            "step_end", StepEndPayload,
+            step_id=step_id, status=status, latency_ms=latency_ms, summary=summary,
+            error_code=error_code, ok=ok, tool_call_id=tool_call_id,
+            result_summary=dict(result_summary) if result_summary is not None else None,
+            masked=masked, parent_step_id=parent_step_id,
+            subagent_id=subagent_id, subagent_title=subagent_title,
         )
 
     def subagent_step(
@@ -433,29 +391,14 @@ class EventToFrameMapper:
         result_summary: Mapping[str, Any] | None = None,
     ) -> SseEventFrame:
         """构建 `subagent_step` 子代理嵌套步骤透传帧。"""
-        seq = self.next_seq()
-        return SseEventFrame(
-            event="subagent_step",
-            seq=seq,
-            payload=SubagentStepPayload(
-                seq=seq,
-                parent_step_id=parent_step_id,
-                subagent_id=subagent_id,
-                subagent_title=subagent_title,
-                step_id=step_id,
-                status=status,
-                title=title,
-                step_index=step_index,
-                phase=phase,
-                category=category,
-                summary=summary,
-                tool_name=tool_name,
-                latency_ms=latency_ms,
-                ok=ok,
-                error_code=error_code,
-                args_summary=dict(args_summary) if args_summary is not None else None,
-                result_summary=dict(result_summary) if result_summary is not None else None,
-            ),
+        return self._emit(
+            "subagent_step", SubagentStepPayload,
+            parent_step_id=parent_step_id, subagent_id=subagent_id, subagent_title=subagent_title,
+            step_id=step_id, status=status, title=title, step_index=step_index, phase=phase,
+            category=category, summary=summary, tool_name=tool_name, latency_ms=latency_ms,
+            ok=ok, error_code=error_code,
+            args_summary=dict(args_summary) if args_summary is not None else None,
+            result_summary=dict(result_summary) if result_summary is not None else None,
         )
 
     def custom_artifact(
@@ -470,20 +413,11 @@ class EventToFrameMapper:
         metadata: Mapping[str, Any] | None = None,
     ) -> SseEventFrame:
         """构建 `custom_artifact` 开放自定义交付物帧。"""
-        seq = self.next_seq()
-        return SseEventFrame(
-            event="custom_artifact",
-            seq=seq,
-            payload=CustomArtifactPayload(
-                seq=seq,
-                artifact_id=artifact_id,
-                artifact_type=artifact_type,
-                title=title,
-                mode=mode,
-                data=dict(data) if data is not None else {},
-                schema_version=schema_version,
-                metadata=dict(metadata) if metadata is not None else {},
-            ),
+        return self._emit(
+            "custom_artifact", CustomArtifactPayload,
+            artifact_id=artifact_id, artifact_type=artifact_type, title=title, mode=mode,
+            data=dict(data) if data is not None else {}, schema_version=schema_version,
+            metadata=dict(metadata) if metadata is not None else {},
         )
 
     def evidence_meta(
@@ -493,15 +427,10 @@ class EventToFrameMapper:
         metadata: Mapping[str, Any] | None = None,
     ) -> SseEventFrame:
         """构建 `evidence_meta` 引用溯源元数据帧。"""
-        seq = self.next_seq()
-        return SseEventFrame(
-            event="evidence_meta",
-            seq=seq,
-            payload=EvidenceMetaPayload(
-                seq=seq,
-                citations=[dict(item) for item in citations],
-                metadata=dict(metadata) if metadata is not None else {},
-            ),
+        return self._emit(
+            "evidence_meta", EvidenceMetaPayload,
+            citations=[dict(item) for item in citations],
+            metadata=dict(metadata) if metadata is not None else {},
         )
 
     def hitl_request(
@@ -522,32 +451,20 @@ class EventToFrameMapper:
         metadata: Mapping[str, Any] | None = None,
     ) -> SseEventFrame:
         """构建 `hitl_request` 人机协同暂停卡帧。"""
-        seq = self.next_seq()
         norm_options = [
             opt if isinstance(opt, HitlOption) else HitlOption.model_validate(dict(opt)) for opt in options
         ]
         norm_fields = [
             fld if isinstance(fld, HitlFormField) else HitlFormField.model_validate(dict(fld)) for fld in fields
         ]
-        return SseEventFrame(
-            event="hitl_request",
-            seq=seq,
-            payload=HitlRequestEventPayload(
-                seq=seq,
-                request_id=request_id,
-                kind=kind,
-                prompt=prompt,
-                entity_type=entity_type,
-                options=norm_options,
-                multi_select=multi_select,
-                fields=norm_fields,
-                initial_values=dict(initial_values) if initial_values is not None else {},
-                submit_label=submit_label,
-                allow_custom_input=allow_custom_input,
-                custom_input_label=custom_input_label,
-                custom_input_placeholder=custom_input_placeholder,
-                metadata=dict(metadata) if metadata is not None else {},
-            ),
+        return self._emit(
+            "hitl_request", HitlRequestEventPayload,
+            request_id=request_id, kind=kind, prompt=prompt, entity_type=entity_type,
+            options=norm_options, multi_select=multi_select, fields=norm_fields,
+            initial_values=dict(initial_values) if initial_values is not None else {},
+            submit_label=submit_label, allow_custom_input=allow_custom_input,
+            custom_input_label=custom_input_label, custom_input_placeholder=custom_input_placeholder,
+            metadata=dict(metadata) if metadata is not None else {},
         )
 
     def async_task_updated(
@@ -561,24 +478,14 @@ class EventToFrameMapper:
         error_message: str | None = None,
     ) -> SseEventFrame:
         """构建 `async_task_updated` 异步任务进度/终态更新帧。"""
-        seq = self.next_seq()
-        norm_artifact: ArtifactRef | None
-        if artifact is None or isinstance(artifact, ArtifactRef):
-            norm_artifact = artifact
-        else:
-            norm_artifact = ArtifactRef.model_validate(dict(artifact))
-        return SseEventFrame(
-            event="async_task_updated",
-            seq=seq,
-            payload=AsyncTaskUpdatedPayload(
-                seq=seq,
-                task_uid=task_uid,
-                status=status,
-                stage=stage,
-                progress_pct=progress_pct,
-                artifact=norm_artifact,
-                error_message=error_message,
-            ),
+        norm_artifact = (
+            artifact if (artifact is None or isinstance(artifact, ArtifactRef))
+            else ArtifactRef.model_validate(dict(artifact))
+        )
+        return self._emit(
+            "async_task_updated", AsyncTaskUpdatedPayload,
+            task_uid=task_uid, status=status, stage=stage,
+            progress_pct=progress_pct, artifact=norm_artifact, error_message=error_message,
         )
 
     def phase_changed(
@@ -594,41 +501,27 @@ class EventToFrameMapper:
         metadata: Mapping[str, Any] | None = None,
     ) -> SseEventFrame:
         """构建 `phase_changed` 状态机阶段跃迁帧。"""
-        seq = self.next_seq()
-        return SseEventFrame(
-            event="phase_changed",
-            seq=seq,
-            payload=PhaseChangedPayload(
-                seq=seq,
-                from_phase=from_phase,
-                to_phase=to_phase,
-                step=step,
-                reason=reason,
-                is_subagent=is_subagent,
-                subagent_id=subagent_id,
-                timestamp_ms=timestamp_ms,
-                metadata=dict(metadata) if metadata is not None else {},
-            ),
+        return self._emit(
+            "phase_changed", PhaseChangedPayload,
+            from_phase=from_phase, to_phase=to_phase, step=step, reason=reason,
+            is_subagent=is_subagent, subagent_id=subagent_id, timestamp_ms=timestamp_ms,
+            metadata=dict(metadata) if metadata is not None else {},
         )
 
     def chart(self, chart_data: Mapping[str, Any]) -> SseEventFrame:
         """从蛇形或驼峰图表字典构建标准 `chart` 帧。"""
         seq = self.next_seq()
-        norm = to_protocol_chart(chart_data)
         return SseEventFrame(
-            event="chart",
-            seq=seq,
-            payload=ChartArtifactPayload.model_validate({"seq": seq, **norm}),
+            event="chart", seq=seq,
+            payload=ChartArtifactPayload.model_validate({"seq": seq, **to_protocol_chart(chart_data)}),
         )
 
     def table(self, table_data: Mapping[str, Any], *, table_id: str = "tbl_1") -> SseEventFrame:
         """从蛇形或驼峰表格字典构建标准 `evidence_table` 帧。"""
         seq = self.next_seq()
-        norm = to_protocol_table(table_data, table_id)
         return SseEventFrame(
-            event="evidence_table",
-            seq=seq,
-            payload=EvidenceTablePayload.model_validate({"seq": seq, **norm}),
+            event="evidence_table", seq=seq,
+            payload=EvidenceTablePayload.model_validate({"seq": seq, **to_protocol_table(table_data, table_id)}),
         )
 
     def task_created(
@@ -643,8 +536,7 @@ class EventToFrameMapper:
         if not task_card.get("status"):
             norm["status"] = default_status
         return SseEventFrame(
-            event="async_task_created",
-            seq=seq,
+            event="async_task_created", seq=seq,
             payload=AsyncTaskCreatedPayload.model_validate({"seq": seq, **norm}),
         )
 
@@ -661,41 +553,17 @@ class EventToFrameMapper:
         audit_id: int | None = None,
     ) -> SseEventFrame:
         """构建标准化 `done` 终态帧。"""
-        seq = self.next_seq()
-        return SseEventFrame(
-            event="done",
-            seq=seq,
-            payload=DonePayload(
-                seq=seq,
-                finish_reason=map_finish_reason(finish_reason, reason_overrides=reason_overrides),
-                reason_detail=reason_detail,
-                usage=to_protocol_usage(usage),
-                telemetry=dict(telemetry) if telemetry is not None else None,
-                total_ms=total_ms,
-                total_steps=total_steps,
-                audit_id=audit_id,
-            ),
+        return self._emit(
+            "done", DonePayload,
+            finish_reason=map_finish_reason(finish_reason, reason_overrides=reason_overrides),
+            reason_detail=reason_detail, usage=to_protocol_usage(usage),
+            telemetry=dict(telemetry) if telemetry is not None else None,
+            total_ms=total_ms, total_steps=total_steps, audit_id=audit_id,
         )
 
-    def error(
-        self,
-        error_code: str,
-        message: str,
-        *,
-        retryable: bool = False,
-    ) -> SseEventFrame:
+    def error(self, error_code: str, message: str, *, retryable: bool = False) -> SseEventFrame:
         """构建标准化 `error` 异常终态帧。"""
-        seq = self.next_seq()
-        return SseEventFrame(
-            event="error",
-            seq=seq,
-            payload=ErrorPayload(
-                seq=seq,
-                error_code=error_code,
-                message=message,
-                retryable=retryable,
-            ),
-        )
+        return self._emit("error", ErrorPayload, error_code=error_code, message=message, retryable=retryable)
 
     def map_tables(self, tables: Sequence[Mapping[str, Any]]) -> list[SseEventFrame]:
         """批量生成多张明细表帧，按 1-based 序号兜底分配 `table_id`。"""
@@ -706,6 +574,7 @@ __all__ = [
     "DoneFinishReason",
     "EventToFrameMapper",
     "map_finish_reason",
+    "map_terminal_state",
     "to_protocol_chart",
     "to_protocol_table",
     "to_protocol_task_card",

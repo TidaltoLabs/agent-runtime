@@ -7,7 +7,7 @@ import contextlib
 import inspect
 import json
 import logging
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Awaitable, Callable
 from typing import Any, Literal, Protocol, TypeVar, runtime_checkable
 
 from fastapi import HTTPException
@@ -20,6 +20,7 @@ from tidaltolabs.agent_protocol import (
 )
 from tidaltolabs.agent_runtime import (
     RunNotFoundError,
+    RunStreamGapError,
     RuntimeErrorBase,
     TurnLifecycleCoordinator,
 )
@@ -215,31 +216,139 @@ def stream_sse_response(
     run_id: str,
     *,
     after_seq: int = 0,
+    on_disconnect: Callable[[], Awaitable[Any]] | None = None,
+    first_chunk: str | None = None,
+    preopened_stream: AsyncIterator[str] | None = None,
+    pending_first_task: asyncio.Task[str] | None = None,
 ) -> StreamingResponse:
-    """构建防句柄/任务泄漏的共享 SSE StreamingResponse。"""
+    """构建防句柄/任务泄漏的共享 SSE StreamingResponse（支持断连取消与预探针首帧）。"""
 
     async def _sse_generator() -> AsyncIterator[str]:
         last_seq = max(0, int(after_seq))
+        saw_terminal = False
+        disconnected = False
+        raw_stream: AsyncIterator[str] = (
+            preopened_stream if preopened_stream is not None else coord.stream_sse(run_id, after_seq=after_seq)
+        )
         try:
-            async with closing_async_iter(coord.stream_sse(run_id, after_seq=after_seq)) as stream:
+            async with closing_async_iter(raw_stream) as stream:
+                if pending_first_task is not None:
+                    try:
+                        waited_chunk = await pending_first_task
+                    except StopAsyncIteration:
+                        saw_terminal = True
+                        return
+                    parsed_seq = extract_sse_seq(waited_chunk)
+                    if parsed_seq is not None and parsed_seq > last_seq:
+                        last_seq = parsed_seq
+                    if waited_chunk.startswith(("event: done\n", "event: error\n")):
+                        saw_terminal = True
+                    yield waited_chunk
+                elif first_chunk is not None:
+                    parsed_seq = extract_sse_seq(first_chunk)
+                    if parsed_seq is not None and parsed_seq > last_seq:
+                        last_seq = parsed_seq
+                    if first_chunk.startswith(("event: done\n", "event: error\n")):
+                        saw_terminal = True
+                    yield first_chunk
                 async for chunk in stream:
                     parsed_seq = extract_sse_seq(chunk)
                     if parsed_seq is not None and parsed_seq > last_seq:
                         last_seq = parsed_seq
+                    if chunk.startswith(("event: done\n", "event: error\n")):
+                        saw_terminal = True
                     yield chunk
-        except RunNotFoundError:
-            return
+        except (RunNotFoundError, RunStreamGapError) as exc:
+            saw_terminal = True
+            yield build_sanitized_sse_error_frame(exc, seq=last_seq + 1)
         except asyncio.CancelledError:
+            disconnected = True
             raise
         except Exception as exc:
             logger.warning("SSE 运行流异常中断（run_id=%s）: %s", run_id, exc, exc_info=True)
+            saw_terminal = True
             yield build_sanitized_sse_error_frame(exc, seq=last_seq + 1)
+        finally:
+            if pending_first_task is not None and not pending_first_task.done():
+                pending_first_task.cancel()
+                with contextlib.suppress(BaseException):
+                    await pending_first_task
+            if disconnected and not saw_terminal and on_disconnect is not None:
+                with contextlib.suppress(Exception):
+                    await asyncio.shield(on_disconnect())
 
     return StreamingResponse(
         _sse_generator(),
         media_type="text/event-stream",
         headers=dict(SSE_RESPONSE_HEADERS),
     )
+
+
+async def open_sse_response(
+    coord: TurnLifecycleCoordinator,
+    run_id: str,
+    *,
+    after_seq: int = 0,
+    on_disconnect: Callable[[], Awaitable[Any]] | None = None,
+    first_chunk_timeout_seconds: float = 0.3,
+) -> StreamingResponse:
+    """返回 StreamingResponse 前短超时探测首帧：遇 404/410 直抛 HTTP 错误，无新帧超时不阻塞响应头。"""
+    if await coord.get_run_meta(run_id) is None:
+        raise http_error(404, "RUN_NOT_FOUND", f"运行 {run_id} 不存在或已过期。")
+    raw_stream = coord.stream_sse(run_id, after_seq=after_seq)
+
+    async def _pull_first() -> str:
+        return await raw_stream.__anext__()
+
+    first_task: asyncio.Task[str] = asyncio.create_task(_pull_first())
+    timeout_s = max(0.05, float(first_chunk_timeout_seconds))
+    try:
+        done, _ = await asyncio.wait({first_task}, timeout=timeout_s)
+        if not done:
+            # 运行中但暂未产生新帧：立即返回 HTTP 200 SSE 并交由 _sse_generator 续等 first_task
+            return stream_sse_response(
+                coord,
+                run_id,
+                after_seq=after_seq,
+                on_disconnect=on_disconnect,
+                preopened_stream=raw_stream,
+                pending_first_task=first_task,
+            )
+        first_chunk = await first_task
+    except StopAsyncIteration:
+        if isinstance(raw_stream, _AsyncClosable):
+            await raw_stream.aclose()
+        return StreamingResponse(
+            _empty_sse_iter(),
+            media_type="text/event-stream",
+            headers=dict(SSE_RESPONSE_HEADERS),
+        )
+    except (RunNotFoundError, RunStreamGapError) as exc:
+        if isinstance(raw_stream, _AsyncClosable):
+            await raw_stream.aclose()
+        raise raise_http_for_domain_error(exc) from exc
+    except BaseException:
+        if not first_task.done():
+            first_task.cancel()
+            with contextlib.suppress(BaseException):
+                await first_task
+        if isinstance(raw_stream, _AsyncClosable):
+            with contextlib.suppress(BaseException):
+                await asyncio.shield(raw_stream.aclose())
+        raise
+    return stream_sse_response(
+        coord,
+        run_id,
+        after_seq=after_seq,
+        on_disconnect=on_disconnect,
+        first_chunk=first_chunk,
+        preopened_stream=raw_stream,
+    )
+
+
+async def _empty_sse_iter() -> AsyncIterator[str]:
+    if False:  # pragma: no cover
+        yield ""
 
 
 __all__ = [
@@ -249,6 +358,7 @@ __all__ = [
     "domain_error_boundary",
     "extract_sse_seq",
     "http_error",
+    "open_sse_response",
     "raise_http_for_domain_error",
     "stream_sse_response",
     "to_hitl_resolution",

@@ -24,19 +24,17 @@ from tidaltolabs.agent_protocol import (
     StepEndPayload,
     TextBlock,
     TurnAuditRecord,
-    TurnAuditStatus,
     TurnFrameAccumulator,
     TurnSnapshot,
-    normalize_guard_source,
 )
 
 from tidaltolabs.agent_runtime.ports import ToolResultUpsertItem, TurnRunOutcome
+from tidaltolabs.agent_runtime.runner._audit_helper import build_turn_audit_record
 from tidaltolabs.agent_runtime.runner.converters import (
     aclosing_iter,
     extract_paused_call_id,
     filter_optional_kwargs,
     llm_messages_to_canonical,
-    stringify_principal,
 )
 
 if TYPE_CHECKING:
@@ -64,6 +62,7 @@ class RunnerExecutionSession:
         on_step_persisted: OnStepPersistedCallback | None,
         llm: Any | None = None,
         system_prompt_override: str | None = None,
+        system_prefix_override: str | None = None,
         context_window: int | None = None,
         micro_compact_trigger_tokens: int | None = None,
         overflow_hard_limit_tokens: int | None = None,
@@ -83,6 +82,7 @@ class RunnerExecutionSession:
         self._user_on_step_persisted = on_step_persisted
         self._llm = llm
         self._system_prompt_override = system_prompt_override
+        self._system_prefix_override = system_prefix_override
         self._context_window = context_window
         self._micro_compact_trigger_tokens = micro_compact_trigger_tokens
         self._overflow_hard_limit_tokens = overflow_hard_limit_tokens
@@ -221,92 +221,28 @@ class RunnerExecutionSession:
                 await self._user_on_step_persisted(forward_msgs, kind)
 
     def _build_turn_audit(self, snap: TurnSnapshot, elapsed_ms: int) -> TurnAuditRecord:
-        telem = snap.telemetry or {}
-        usage = snap.usage or {}
-        err = snap.error or {}
-        guard_verdict = telem.get("guardVerdict")
-        if self._was_cancelled or self._timed_out or snap.status == "cancelled" or snap.phase == "cancelled":
-            audit_status: TurnAuditStatus = "cancelled"
-        elif snap.status == "awaiting_hitl" or snap.phase == "parked_hitl":
-            audit_status = "hitl_paused"
-        elif (
-            snap.status == "refused"
-            or snap.finish_reason in {"guard_blocked", "refused", "policy_refused"}
-            or str(guard_verdict or "").lower() in {"block", "refuse", "deny"}
-        ):
-            audit_status = "refused"
-        elif (
-            snap.finish_reason in {"circuit_breaker", "error"}
-            or not self._saw_terminal_frame
-            or snap.status in {"error", "streaming"}
-            or snap.phase == "failed"
-            or self._unhandled_exc is not None
-        ):
-            audit_status = "failed"
-        else:
-            audit_status = "succeeded"
-
-        err_code = err.get("errorCode")
-        err_msg = err.get("message")
-        reason_detail = snap.reason_detail
-        if self._timed_out and audit_status == "cancelled":
-            if not reason_detail:
-                reason_detail = "TURN_TIMEOUT"
-            if not err_code:
-                err_code = "TURN_TIMEOUT"
-            if not err_msg:
-                err_msg = "轮次执行超过墙钟超时上限"
-        if audit_status == "failed" and self._unhandled_exc is not None:
-            if not err_code:
-                err_code = type(self._unhandled_exc).__name__
-            if not err_msg:
-                err_msg = str(self._unhandled_exc)
-
-        subagent_ids = {sub.subagent_id for s in snap.steps for sub in s.subagent_steps if sub.subagent_id}
-        tool_call_count = sum(1 for s in snap.steps if not s.is_meta)
-        compacted = telem.get("compactedLayers") or []
-        tripped = telem.get("breakerTrippedScopes") or []
-        guard_lat = telem.get("guardLatencyMs") or 0
-        raw_gs = telem.get("guardSource")
-        norm_gs = normalize_guard_source(raw_gs) if raw_gs is not None else None
-        raw_model_slot = telem.get("modelSlot")
-        raw_provider_id = telem.get("providerId")
-        raw_fast_lane = telem.get("fastLaneRoute")
-        return TurnAuditRecord(
+        return build_turn_audit_record(
             run_id=self._run_id,
             conversation_uid=self._conversation_uid,
-            user_id=str(self._user_id),
-            principal=stringify_principal(self._principal),
+            user_id=self._user_id,
+            principal=self._principal,
             mode=self._mode,
-            status=audit_status,
-            finish_reason=snap.finish_reason,
-            reason_detail=reason_detail,
-            phase=snap.phase,
-            transition_count=len(snap.transitions),
-            total_steps=snap.total_steps if snap.total_steps is not None else len(snap.steps),
-            tool_call_count=tool_call_count,
-            subagent_count=len(subagent_ids),
-            latency_ms=snap.total_ms if snap.total_ms is not None else elapsed_ms,
+            snap=snap,
+            elapsed_ms=elapsed_ms,
             ttft_ms=self._ttft_ms,
-            prompt_tokens=int(usage.get("promptTokens") or 0),
-            completion_tokens=int(usage.get("completionTokens") or 0),
-            total_tokens=int(usage.get("totalTokens") or 0),
-            cached_tokens=int(usage.get("cachedTokens") or 0),
-            model_slot=str(raw_model_slot) if raw_model_slot is not None else None,
-            provider_id=str(raw_provider_id) if raw_provider_id is not None else None,
-            system1_ready=bool(telem.get("system1Ready") or False),
-            guard_verdict=str(guard_verdict) if guard_verdict is not None else None,
-            guard_source=norm_gs,
-            guard_latency_ms=int(guard_lat),
-            fast_lane_route=str(raw_fast_lane) if raw_fast_lane is not None else None,
-            compacted_layers=[str(x) for x in compacted] if isinstance(compacted, list) else [],
-            tripped_scopes=[str(x) for x in tripped] if isinstance(tripped, list) else [],
-            error_code=str(err_code) if err_code is not None else None,
-            error_message=str(err_msg) if err_msg is not None else None,
-            telemetry=dict(telem),
+            was_cancelled=self._was_cancelled,
+            timed_out=self._timed_out,
+            saw_terminal_frame=self._saw_terminal_frame,
+            unhandled_exc=self._unhandled_exc,
         )
 
     def _normalize_incomplete_snapshot(self, snap: TurnSnapshot) -> TurnSnapshot:
+        if (
+            self._saw_terminal_frame
+            and snap.finish_reason == "circuit_breaker"
+            and (snap.status != "error" or snap.phase != "failed")
+        ):
+            return snap.model_copy(update={"status": "error", "phase": "failed"})
         if self._saw_terminal_frame:
             return snap
         if self._was_cancelled or self._timed_out:
@@ -387,7 +323,12 @@ class RunnerExecutionSession:
             or snap.finish_reason in {"guard_blocked", "refused", "policy_refused"}
             or guard_verdict in {"block", "refuse", "deny"}
         )
-        is_failed = snap.status == "error" or snap.phase == "failed" or snap.error is not None
+        is_failed = (
+            snap.status == "error"
+            or snap.phase == "failed"
+            or snap.finish_reason == "circuit_breaker"
+            or snap.error is not None
+        )
 
         # 空正文规范化兜底：协同取消/拒答/失败/HITL 暂停时严禁触发空正文兜底与复用
         if not final_text and not is_cancelled and not is_refused and not is_hitl_paused and not is_failed:
@@ -530,6 +471,9 @@ class RunnerExecutionSession:
 
     async def _capture_context(self, ctx: AgentContext) -> None:
         self._ctx = ctx
+        # P0-A：经受信任回调直接写入 AgentContext.system_prefix_override，不再走外部 metadata
+        if self._system_prefix_override and not ctx.system_prefix_override:
+            ctx.system_prefix_override = self._system_prefix_override
         if self._user_on_context_created is not None:
             res = self._user_on_context_created(ctx)
             if inspect.isawaitable(res):

@@ -92,6 +92,13 @@ def _upgrade_on_connection(
             )
         current_version = 1
 
+    # 幂等补齐 1.1.0-rc.1 新增的 turn_audit.reasoning_tokens 列（兼容既有 v1 库且不破版本号契约）
+    if bundle.turn_audit is not None and inspector.has_table(bundle.turn_audit.name, schema=schema):
+        existing_cols = {c["name"] for c in inspector.get_columns(bundle.turn_audit.name, schema=schema)}
+        if "reasoning_tokens" not in existing_cols:
+            tbl_ref = conn.dialect.identifier_preparer.format_table(bundle.turn_audit)
+            conn.execute(text(f"ALTER TABLE {tbl_ref} ADD COLUMN reasoning_tokens INTEGER NOT NULL DEFAULT 0"))
+
     return current_version
 
 

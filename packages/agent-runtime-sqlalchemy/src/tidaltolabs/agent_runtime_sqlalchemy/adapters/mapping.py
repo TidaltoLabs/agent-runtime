@@ -8,6 +8,7 @@ from datetime import datetime
 from typing import Any
 
 from sqlalchemy import ColumnElement, RowMapping, Table, and_, select
+from sqlalchemy import String as SaString
 from tidaltolabs.agent_protocol import normalize_guard_source
 
 from tidaltolabs.agent_runtime_sqlalchemy._utils import _adapt_dt_for_column, _resolve_sa_table
@@ -24,6 +25,7 @@ class ParentJoinSpec:
     conversation_uid_column: str = "conversation_uid"
     user_id_column: str | None = None
     owner_codec: Callable[[Any], Any] | None = None
+    id_codec: Callable[[Any], Any] | None = None
 
     @property
     def sa_table(self) -> Table:
@@ -45,6 +47,21 @@ class ParentJoinSpec:
         except (ValueError, TypeError):
             return False, None
 
+    def encode_id(self, value: Any) -> Any:
+        """使用 `id_codec` 转换非字符串父表主键或业务键；值为 `None` 或未配置时原样返回。"""
+        if value is None:
+            return None
+        return self.id_codec(value) if self.id_codec is not None else value
+
+    def try_encode_id(self, value: Any) -> tuple[bool, Any]:
+        """安全尝试编码父表键（仅查询/过滤路径使用，编码失败返回 `(False, None)` 以 Fail-Closed）。"""
+        if value is None:
+            return True, None
+        try:
+            return True, self.encode_id(value)
+        except (ValueError, TypeError):
+            return False, None
+
 
 async def _resolve_parent_pk(
     db: DbExecutor,
@@ -55,9 +72,19 @@ async def _resolve_parent_pk(
 ) -> Any | None:
     """根据外部业务会话 UID（可选叠加属主校验）查询父表主键，用于子表插入自动回填外键。"""
     ptbl = pj.sa_table
-    conds: list[ColumnElement[bool]] = [ptbl.c[pj.conversation_uid_column] == conversation_uid]
+    conv_col = ptbl.c[pj.conversation_uid_column]
+    lookup_conv: Any = conversation_uid
+    if pj.id_codec is not None and not isinstance(conv_col.type, SaString):
+        ok_id, encoded_id = pj.try_encode_id(conversation_uid)
+        if not ok_id:
+            return None
+        lookup_conv = encoded_id
+    conds: list[ColumnElement[bool]] = [conv_col == lookup_conv]
     if user_id is not None and pj.user_id_column and pj.user_id_column in ptbl.c:
-        conds.append(ptbl.c[pj.user_id_column] == pj.encode_owner(user_id))
+        ok_owner, encoded_owner = pj.try_encode_owner(user_id)
+        if not ok_owner:
+            return None
+        conds.append(ptbl.c[pj.user_id_column] == encoded_owner)
     stmt = select(ptbl.c[pj.parent_pk_column]).where(and_(*conds)).limit(1)
     return (await db.execute(stmt)).scalar_one_or_none()
 
@@ -125,6 +152,31 @@ class TableMappingSpec:
         if value is None:
             return None
         return self.id_codec(value) if self.id_codec is not None else value
+
+    def try_encode_id(self, value: Any) -> tuple[bool, Any]:
+        """安全尝试编码查询 ID（编码失败返回 `(False, None)` 以 Fail-Closed）。"""
+        if value is None:
+            return True, None
+        try:
+            return True, self.encode_id(value)
+        except (ValueError, TypeError):
+            return False, None
+
+    def encode_id_for_col(self, logical: str, value: Any) -> Any:
+        """仅当映射目标列非字符串类型时应用 `id_codec`，避免误转字符串业务键。"""
+        if value is None or self.id_codec is None or not self.has_col(logical):
+            return value
+        if isinstance(self.col(logical).type, SaString):
+            return value
+        return self.encode_id(value)
+
+    def try_encode_id_for_col(self, logical: str, value: Any) -> tuple[bool, Any]:
+        """仅当映射目标列非字符串类型时安全尝试应用 `id_codec`（失败返回 `(False, None)`）。"""
+        if value is None or self.id_codec is None or not self.has_col(logical):
+            return True, value
+        if isinstance(self.col(logical).type, SaString):
+            return True, value
+        return self.try_encode_id(value)
 
     def encode_datetime(self, logical: str, dt: datetime | None) -> datetime | None:
         """按映射目标列的 `timezone` 声明编码 datetime（无列时默认返回 aware UTC）。"""

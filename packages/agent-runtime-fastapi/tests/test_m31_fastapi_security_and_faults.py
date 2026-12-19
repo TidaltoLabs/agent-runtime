@@ -452,6 +452,7 @@ async def test_all_16_routes_mounted_and_run_conversation_error_boundaries() -> 
         ("GET", "/audits/tools"),
         ("GET", "/tasks"),
         ("POST", "/tasks/{task_uid}/cancel"),
+        ("GET", "/tasks/{task_uid}/artifact/download"),
         ("GET", "/artifacts/{artifact_uid}"),
     }
     mounted_routes = {
@@ -781,7 +782,8 @@ async def test_sse_stream_disconnect_aclosing_and_sanitized_error_frames() -> No
 
     resp_nf = stream_sse_response(cast(TurnLifecycleCoordinator, _NotFoundCoord()), "r_missing")
     chunks_nf = [c async for c in cast(AsyncIterator[str], resp_nf.body_iterator)]
-    assert chunks_nf == []
+    assert len(chunks_nf) == 1
+    assert "event: error" in chunks_nf[0] and "RUN_NOT_FOUND" in chunks_nf[0]
 
     # 3. 流内 CancelledError 必须原样抛出（严禁 yield）
     class _CancelCoord:

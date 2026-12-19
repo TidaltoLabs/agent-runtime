@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 from pydantic.alias_generators import to_camel
 from tidaltolabs.agent_protocol import (
     AsyncTaskRecord,
@@ -13,6 +13,10 @@ from tidaltolabs.agent_protocol import (
     TurnAuditRecord,
 )
 from tidaltolabs.agent_runtime import ConversationRecord
+
+RESERVED_METADATA_KEYS_FOLDED: frozenset[str] = frozenset(
+    {"system_prefix_override", "guard_system_prefix_append"}
+)
 
 
 class _CamelModel(BaseModel):
@@ -48,6 +52,19 @@ class StartTurnBody(_CamelModel):
     conversation_uid: str | None = None
     hitl_resolution: HitlResolutionBody | None = None
     metadata: dict[str, Any] = Field(default_factory=dict)
+
+    @field_validator("metadata")
+    @classmethod
+    def _reject_reserved_metadata_keys(cls, value: dict[str, Any]) -> dict[str, Any]:
+        """P0-A：在 HTTP 入口拒绝保留系统提示词覆盖键（casefold 比较），防止远程提示词劫持。"""
+        bad = [
+            k
+            for k in value
+            if isinstance(k, str) and k.casefold() in RESERVED_METADATA_KEYS_FOLDED
+        ]
+        if bad:
+            raise ValueError(f"metadata 不允许包含保留系统键: {bad}")
+        return value
 
 
 class CreateConversationBody(_CamelModel):
@@ -109,6 +126,7 @@ class CapabilityFeatures(_CamelModel):
     stream_direct: bool
     hitl: bool
     async_jobs: bool
+    conversations: bool = False
 
 
 class CapabilitiesResponse(_CamelModel):

@@ -19,35 +19,38 @@ from tidaltolabs.agent_protocol import (
     SseEventFrame,
 )
 
-from tidaltolabs.agent_runtime.broker.memory import InMemoryRunBroker
-from tidaltolabs.agent_runtime.broker.redis_codec import (
+from tidaltolabs.agent_runtime.broker._redis_helpers import (
     build_new_run_meta,
+    build_redis_url_client,
     cancel_and_await_task,
-    decode_meta_hash,
-    encode_meta_mapping,
     finalize_redis_run,
     lru_put,
     make_terminal_done_frame,
     make_terminal_error_frame,
-    publish_frame_to_redis,
+    publish_terminal_frame_with_retry,
+    release_active_run_lock,
     resolve_broker_client,
     resolve_broker_sub_client,
     resolve_conv_from_redis,
     resolve_redis_key,
-    stream_redis_events,
+    start_remote_cancel_watcher_task,
     wait_or_cancel_task,
+)
+from tidaltolabs.agent_runtime.broker.memory import InMemoryRunBroker
+from tidaltolabs.agent_runtime.broker.redis_codec import (
+    decode_meta_hash,
+    encode_meta_mapping,
+    publish_frame_to_redis,
+    stream_redis_events,
     watch_remote_cancel,
 )
 from tidaltolabs.agent_runtime.broker.redis_lua import (
-    LUA_CLEAR_ACTIVE_RUN,
     RedisHGetAllClient,
     RedisPublishClient,
-    RedisPubSubClient,
     RedisXReadClient,
     WeakClientCache,
     close_redis_resource,
     decode_redis_text,
-    eval_lua_cached,
     maybe_await,
 )
 from tidaltolabs.agent_runtime.broker.types import (
@@ -82,8 +85,9 @@ class _LocalRedisRunState:
 class RedisStreamBroker:
     """基于 Redis Streams 的跨 Worker SSE 断点续流经纪人。
 
-    特性：运行期懒解析与自动降级回切、EVALSHA/NOSCRIPT 缓存、Pub/Sub 跨 Worker 取消、
-    `xread` 指数退避、分段 `xrange` 回放、LRU 会话缓存及 `shutdown` 内部连接回收。
+    特性：默认 Fail-Closed（`auto_fallback=False` 防多 Pod 脑裂；仅单机开发可显式开启）、
+    运行期懒解析、EVALSHA/NOSCRIPT 缓存、Pub/Sub 跨 Worker 取消、
+    `xread` 指数退避、MAXLEN 裁剪缺口检测、分段 `xrange` 回放、LRU 会话缓存及 `shutdown` 内部连接回收。
     """
 
     def __init__(
@@ -102,7 +106,7 @@ class RedisStreamBroker:
         poll_interval_seconds: float = 0.05,
         xread_block_ms: int = 5000,
         heartbeat_interval_seconds: float = 15.0,
-        auto_fallback: bool = True,
+        auto_fallback: bool = False,
         stream_maxlen: int = 5000,
         cancel_check_interval_seconds: float = 0.2,
         cancel_grace_seconds: float = 0.2,
@@ -150,9 +154,7 @@ class RedisStreamBroker:
 
         if self._static_client is None and self._redis_url:
             try:
-                import redis.asyncio as aioredis
-
-                self._url_client = aioredis.from_url(self._redis_url, decode_responses=True)
+                self._url_client = build_redis_url_client(self._redis_url)
             except Exception:
                 if self._redis_provider is None:
                     if not self._auto_fallback:
@@ -160,13 +162,11 @@ class RedisStreamBroker:
                     self._static_fallback = self._last_fallback_state = True
         elif self._static_client is None and self._redis_provider is None:
             if not self._auto_fallback:
-                raise ValueError("未提供 redis_client、redis_provider 或 redis_url，且禁用了 auto_fallback。")
+                raise ValueError("未提供 redis_client、redis_provider 或 redis_url，且默认禁用了 auto_fallback。")
             self._static_fallback = self._last_fallback_state = True
 
     def _resolve_stream_ttl(self) -> int:
-        if self._ttl_provider is not None:
-            return max(1, int(self._ttl_provider()))
-        return self._stream_ttl
+        return max(1, int(self._ttl_provider())) if self._ttl_provider is not None else self._stream_ttl
 
     def _resolve_active_ttl(self) -> int:
         if self._active_ttl_provider is not None:
@@ -188,32 +188,20 @@ class RedisStreamBroker:
         return client
 
     async def _resolve_sub_client(self, main_client: Any) -> Any:
-        """按需解析订阅专用 Redis 客户端，未配置或不可用时回退主客户端。"""
         return await resolve_broker_sub_client(
-            main_client,
-            static_sub_client=self._static_sub_client,
-            sub_redis_provider=self._sub_redis_provider,
+            main_client, static_sub_client=self._static_sub_client, sub_redis_provider=self._sub_redis_provider
         )
 
     async def _release_active_lock(self, conversation_uid: str, run_id: str, *, client: Any = None) -> None:
         if not conversation_uid:
             return
         target = client if client is not None else await self._resolve_client()
-        if target is None:
-            return
-        with contextlib.suppress(Exception):
-            await eval_lua_cached(target, LUA_CLEAR_ACTIVE_RUN, 1, self._key("active", conversation_uid), run_id)
+        await release_active_run_lock(target, self._key("active", conversation_uid), run_id)
 
     async def _publish_terminal_with_retry(self, run_id: str, frame: SseEventFrame, *, client: Any = None) -> int:
-        last_exc: Exception | None = None
-        for attempt in range(3):
-            try:
-                return await self._publish_with_client(run_id, frame, client=client)
-            except Exception as exc:
-                last_exc = exc
-                await asyncio.sleep(0.02 * (attempt + 1))
-        assert last_exc is not None
-        raise last_exc
+        return await publish_terminal_frame_with_retry(
+            lambda: self._publish_with_client(run_id, frame, client=client)
+        )
 
     @property
     def is_using_fallback(self) -> bool:
@@ -464,31 +452,26 @@ class RedisStreamBroker:
     async def _start_cancel_watcher(
         self, rid: str, client: Any, stop_event: asyncio.Event
     ) -> asyncio.Task[None] | None:
-        cur_task = asyncio.current_task()
         main_client = client if client is not None else await self._resolve_client()
-        if main_client is None or cur_task is None:
+        if main_client is None:
             return None
         sub_client = await self._resolve_sub_client(main_client)
-        if not isinstance(sub_client, RedisPubSubClient):
-            return None
 
         def _mark() -> None:
             self._set_cancel_cache(rid, time.monotonic(), True)
             self._wake_subscribers(rid)
 
-        return asyncio.create_task(
-            watch_remote_cancel(
-                run_id=rid,
-                channel=self._key("cancel_ch", rid),
-                cancel_key=self._key("cancel", rid),
-                main_client=main_client,
-                sub_client=sub_client,
-                driver_task=cur_task,
-                stop_event=stop_event,
-                grace_seconds=self._cancel_grace_seconds,
-                on_cancelled=_mark,
-            ),
-            name=f"redis-cancel-watch-{rid}",
+        return start_remote_cancel_watcher_task(
+            rid=rid,
+            channel=self._key("cancel_ch", rid),
+            cancel_key=self._key("cancel", rid),
+            main_client=main_client,
+            sub_client=sub_client,
+            driver_task=asyncio.current_task(),
+            stop_event=stop_event,
+            grace_seconds=self._cancel_grace_seconds,
+            on_cancelled=_mark,
+            watch_coro_factory=watch_remote_cancel,
         )
 
     async def _bind_late_conv(self, meta: RunMeta, cid: str, *, client: Any) -> None:

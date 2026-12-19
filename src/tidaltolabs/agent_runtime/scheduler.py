@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import logging
 import uuid
 from collections.abc import Awaitable, Callable
 from datetime import datetime, timedelta, timezone
@@ -12,6 +13,8 @@ from zoneinfo import ZoneInfo
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 from pydantic.alias_generators import to_camel
+
+logger = logging.getLogger(__name__)
 
 
 def _utc_now() -> datetime:
@@ -325,7 +328,8 @@ class ScheduleStore(Protocol):
         next_run_at: datetime,
         error: str | None = None,
         now: datetime | None = None,
-    ) -> None: ...
+        worker_id: str | None = None,
+    ) -> bool | None: ...
 
 
 class InMemoryScheduleStore:
@@ -424,7 +428,7 @@ class InMemoryScheduleStore:
         cur = now or _utc_now()
         async with self._lock:
             lease = self._leases.get(job_uid)
-            if lease is None or lease[0] != worker_id:
+            if lease is None or lease[0] != worker_id or lease[1] <= cur:
                 return False
             self._leases[job_uid] = (worker_id, cur + timedelta(seconds=max(1, ttl_seconds)))
             return True
@@ -437,12 +441,18 @@ class InMemoryScheduleStore:
         next_run_at: datetime,
         error: str | None = None,
         now: datetime | None = None,
-    ) -> None:
+        worker_id: str | None = None,
+    ) -> bool:
         cur = now or _utc_now()
         async with self._lock:
             rec = self._jobs.get(job_uid)
             if rec is None:
-                return
+                return False
+            # Fencing 校验：传入 worker_id 时仅允许仍持有效租约锁的节点写回执行结果
+            if worker_id is not None:
+                lease = self._leases.get(job_uid)
+                if lease is None or lease[0] != worker_id or lease[1] <= cur:
+                    return False
             self._jobs[job_uid] = rec.model_copy(
                 update={
                     "last_run_at": cur,
@@ -451,6 +461,7 @@ class InMemoryScheduleStore:
                     "next_run_at": next_run_at,
                 }
             )
+            return True
 
 
 JobTriggerFn = Callable[[ScheduledJobRecord], Awaitable[None]]
@@ -511,32 +522,66 @@ class ScheduleRunner:
                     return base_after + timedelta(seconds=_job.interval_seconds)
 
                 renew_stop = asyncio.Event()
+                lease_lost = asyncio.Event()
                 interval = max(0.05, min(float(self._lock_ttl) / 2.0, 30.0))
+                async def _run_trigger(_job: ScheduledJobRecord = latest) -> None:
+                    await self._trigger_fn(_job)
+
+                trigger_task: asyncio.Task[None] = asyncio.create_task(
+                    _run_trigger(), name=f"sched-job-{latest.job_uid[:8]}"
+                )
 
                 async def _keep_lease_alive(
                     _job_uid: str = latest.job_uid,
                     _stop: asyncio.Event = renew_stop,
+                    _lost: asyncio.Event = lease_lost,
                     _interval: float = interval,
+                    _trigger: asyncio.Task[None] = trigger_task,
                 ) -> None:
                     while not _stop.is_set():
                         try:
                             await asyncio.wait_for(_stop.wait(), timeout=_interval)
                             break
                         except asyncio.TimeoutError:
-                            with contextlib.suppress(Exception):
-                                await self._store.renew_due_lock(
+                            try:
+                                renewed = await self._store.renew_due_lock(
                                     _job_uid,
                                     self._worker_id,
                                     ttl_seconds=self._lock_ttl,
+                                    now=None if now is None else cur,
                                 )
+                            except Exception:
+                                logger.warning(
+                                    "定时任务续约异常，判定失锁并中断执行 job_uid=%s worker_id=%s",
+                                    _job_uid,
+                                    self._worker_id,
+                                    exc_info=True,
+                                )
+                                renewed = False
+                            if not renewed:
+                                logger.warning(
+                                    "定时任务租约锁已丢失，取消本地执行任务 job_uid=%s worker_id=%s",
+                                    _job_uid,
+                                    self._worker_id,
+                                )
+                                _lost.set()
+                                if not _trigger.done():
+                                    _trigger.cancel()
+                                return
 
                 renew_task = asyncio.create_task(
                     _keep_lease_alive(), name=f"sched-renew-{latest.job_uid[:8]}"
                 )
 
                 try:
-                    await self._trigger_fn(latest)
+                    await trigger_task
+                except asyncio.CancelledError:
+                    if lease_lost.is_set():
+                        continue
+                    raise
                 except Exception as exc:
+                    if lease_lost.is_set():
+                        continue
                     next_at = _calc_next_at()
                     await self._store.record_execution(
                         latest.job_uid,
@@ -544,23 +589,29 @@ class ScheduleRunner:
                         next_run_at=next_at,
                         error=str(exc),
                         now=max(cur, _utc_now()) if now is None else cur,
+                        worker_id=self._worker_id,
                     )
                 else:
+                    if lease_lost.is_set():
+                        continue
                     next_at = _calc_next_at()
-                    await self._store.record_execution(
+                    recorded = await self._store.record_execution(
                         latest.job_uid,
                         status="succeeded",
                         next_run_at=next_at,
                         error=None,
                         now=max(cur, _utc_now()) if now is None else cur,
+                        worker_id=self._worker_id,
                     )
-                    executed.append(latest.job_uid)
+                    if recorded is not False:
+                        executed.append(latest.job_uid)
                 finally:
                     renew_stop.set()
+                    if not trigger_task.done():
+                        trigger_task.cancel()
                     if not renew_task.done():
                         renew_task.cancel()
-                    with contextlib.suppress(BaseException):
-                        await asyncio.gather(renew_task, return_exceptions=True)
+                    await asyncio.gather(trigger_task, renew_task, return_exceptions=True)
             finally:
                 with contextlib.suppress(Exception):
                     await asyncio.shield(self._store.release_due_lock(job.job_uid, self._worker_id))

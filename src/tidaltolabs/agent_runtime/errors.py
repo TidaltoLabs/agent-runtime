@@ -34,6 +34,27 @@ class RunNotFoundError(RuntimeErrorBase):
         self.run_id = run_id
 
 
+class RunStreamGapError(RuntimeErrorBase):
+    """请求的 after_seq 落后于 Redis Stream 最早保留序号，存在裁剪缺口。"""
+
+    def __init__(
+        self,
+        run_id: str,
+        *,
+        requested_after_seq: int,
+        earliest_seq: int,
+    ) -> None:
+        super().__init__(
+            "STREAM_SEQ_GAP",
+            f"运行 {run_id} 的事件流存在裁剪缺口：请求 after_seq={requested_after_seq}，"
+            f"最早保留 seq={earliest_seq}，请改从会话历史全量拉取快照。",
+            status_code=410,
+        )
+        self.run_id = run_id
+        self.requested_after_seq = requested_after_seq
+        self.earliest_seq = earliest_seq
+
+
 class ArtifactSecurityError(RuntimeErrorBase):
     """产物存取发生路径穿越或越权访问。"""
 
