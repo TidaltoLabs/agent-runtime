@@ -150,14 +150,15 @@ class SqlAlchemyScheduleStore:
         return await self._sp.run_write(_op)
 
     async def list_due_jobs(self, now: datetime | None = None) -> list[ScheduledJobRecord]:
-        cutoff = _as_utc_req(now) if now is not None else _utc_now()
         tbl = self._tables.require("scheduled_job")
-        stmt = (
-            select(tbl)
-            .where(and_(tbl.c.enabled.is_(True), tbl.c.next_run_at <= cutoff))
-            .order_by(tbl.c.next_run_at.asc())
-        )
         async with self._sp.read_session() as conn:
+            use_db_now = now is None and executor_dialect_name(conn, self._sp.dialect_name) == "postgresql"
+            cutoff_expr: Any = func.now() if use_db_now else (_as_utc_req(now) if now is not None else _utc_now())
+            stmt = (
+                select(tbl)
+                .where(and_(tbl.c.enabled.is_(True), tbl.c.next_run_at <= cutoff_expr))
+                .order_by(tbl.c.next_run_at.asc())
+            )
             rows = (await conn.execute(stmt)).mappings().all()
         return [self._row_to_job(row) for row in rows]
 
@@ -169,11 +170,16 @@ class SqlAlchemyScheduleStore:
         ttl_seconds: int = 60,
         now: datetime | None = None,
     ) -> bool:
-        cur = _as_utc_req(now) if now is not None else _utc_now()
-        expires_at = cur + timedelta(seconds=ttl_seconds)
         tbl = self._tables.require("scheduled_job")
 
         async def _op(conn: DbExecutor) -> bool:
+            use_db_now = now is None and executor_dialect_name(conn, self._sp.dialect_name) == "postgresql"
+            cur_expr: Any = func.now() if use_db_now else (_as_utc_req(now) if now is not None else _utc_now())
+            expires_expr: Any = (
+                func.now() + timedelta(seconds=ttl_seconds)
+                if use_db_now
+                else cur_expr + timedelta(seconds=ttl_seconds)
+            )
             res = await conn.execute(
                 update(tbl)
                 .where(
@@ -182,11 +188,11 @@ class SqlAlchemyScheduleStore:
                         or_(
                             tbl.c.lease_owner.is_(None),
                             tbl.c.lease_owner == worker_id,
-                            tbl.c.lease_expires_at <= cur,
+                            tbl.c.lease_expires_at <= cur_expr,
                         ),
                     )
                 )
-                .values(lease_owner=worker_id, lease_expires_at=expires_at)
+                .values(lease_owner=worker_id, lease_expires_at=expires_expr)
             )
             return int(cast(CursorResult[Any], res).rowcount or 0) > 0
 

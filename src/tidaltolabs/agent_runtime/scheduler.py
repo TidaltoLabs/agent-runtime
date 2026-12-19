@@ -496,14 +496,14 @@ class ScheduleRunner:
         """执行单次到期扫描与抢锁调度，返回本轮实际执行成功的 job_uid 列表。"""
         cur = now or _utc_now()
         executed: list[str] = []
-        due_jobs = await self._store.list_due_jobs(now=cur)
+        due_jobs = await self._store.list_due_jobs(now=None if now is None else cur)
 
         for job in due_jobs:
             locked = await self._store.acquire_due_lock(
                 job.job_uid,
                 self._worker_id,
                 ttl_seconds=self._lock_ttl,
-                now=cur,
+                now=None if now is None else cur,
             )
             if not locked:
                 continue
