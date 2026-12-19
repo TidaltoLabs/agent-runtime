@@ -2,7 +2,7 @@
 
 所有重要变更都将记录在本文件中。格式遵循 Keep a Changelog。
 
-## [Unreleased]
+## [1.1.0-rc.1] - 2026-12-19
 
 ### 破坏性变更
 - **删除冗余壳与兼容垫片（`D34` / `C72`）**：物理移除 `service.py`（`AgentSessionService`）、`tidaltolabs.agent_runtime.fastapi` 与 `tidaltolabs.agent_runtime.sqlalchemy`（及空目录），移除覆盖率 `omit`；Web 宿主须直接从规范包导入 `tidaltolabs.agent_runtime_sqlalchemy` / `tidaltolabs.agent_runtime_fastapi` 并直接传入 `TurnLifecycleCoordinator` 与显式窄端口。

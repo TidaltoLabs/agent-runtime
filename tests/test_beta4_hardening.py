@@ -54,7 +54,7 @@ async def test_session_service_audit_dedup_meta_exclusion_and_async_compaction()
         body = json.loads(req.content.decode("utf-8"))
         if body.get("model") == "cmp":
             compactor_started.set()
-            await compactor_release.wait()
+            await asyncio.wait_for(compactor_release.wait(), timeout=5.0)
             return httpx.Response(
                 200,
                 json={"choices": [{"finish_reason": "stop", "message": {"content": "异步摘要结果"}}]},

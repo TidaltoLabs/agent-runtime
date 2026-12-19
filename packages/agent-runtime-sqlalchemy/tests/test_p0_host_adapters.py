@@ -551,8 +551,8 @@ async def test_parent_join_owner_isolation_fail_closed_and_non_nullable_fk_guard
     await engine.dispose()
 
 
-async def test_b11_p0_parent_user_id_backfill_id_codec_and_mark_interrupted_stage() -> None:
-    """验证 b11 P0：EmbeddedJsonAuditStore 回填 user_id/FK 收口、encode_id 与 mark_interrupted 写 stage。"""
+async def _setup_b11_env() -> tuple[Any, async_sessionmaker[AsyncSession], Table, Table, Table, Table, datetime]:
+    """构建 b11 宿主演练表结构与初始会话/消息种子数据。"""
     md = MetaData()
     t_conv = Table(
         "conv_b11",
@@ -600,18 +600,15 @@ async def test_b11_p0_parent_user_id_backfill_id_codec_and_mark_interrupted_stag
         Column("created_at", DateTime(timezone=False), nullable=False),
         Column("updated_at", DateTime(timezone=False), nullable=False),
     )
-
     engine = create_async_engine("sqlite+aiosqlite:///:memory:")
     async with engine.begin() as conn:
         await conn.run_sync(md.create_all)
     sf = async_sessionmaker(engine, expire_on_commit=False, class_=AsyncSession)
     now_naive = datetime.now(timezone.utc).replace(tzinfo=None)
-
     async with sf() as session:
         async with session.begin():
             await session.execute(t_conv.insert().values(id=1, conversation_uid="c_101", user_id=101))
             await session.execute(t_conv.insert().values(id=2, conversation_uid="c_202", user_id=202))
-            # 同 run_id 存在两个会话的两行（均无内嵌 userId 与 conversationUid）
             await session.execute(
                 t_msg.insert().values(
                     id=11,
@@ -632,185 +629,188 @@ async def test_b11_p0_parent_user_id_backfill_id_codec_and_mark_interrupted_stag
                     created_at=now_naive,
                 )
             )
+    return engine, sf, t_conv, t_msg, t_tool, t_task, now_naive
 
-    pj = ParentJoinSpec(
-        parent_table=t_conv,
-        fk_column="conversation_id",
-        parent_pk_column="id",
-        conversation_uid_column="conversation_uid",
-        user_id_column="user_id",
-        owner_codec=int,
-    )
-    emb = EmbeddedJsonAuditStore(
-        sf,
-        table=t_msg,
-        conversation_uid_column=None,
-        base_where=[t_msg.c.role == "assistant"],
-        parent_join=pj,
-    )
 
-    # 1. list_turn_audits 从父表回填 user_id 与 conversation_uid（不再抛 ValidationError）
-    listed = await emb.list_turn_audits(user_id=101)
-    assert len(listed) == 1
-    assert listed[0].user_id == "101" and listed[0].conversation_uid == "c_101"
-
-    # 2. record_turn_audit 经 parent_join 收口 FK（且找不到父会话时 fail-closed 不误改 c_202 行）
-    await emb.record_turn_audit(
-        TurnAuditRecord(
-            run_id="r_shared",
-            conversation_uid="c_101",
-            user_id="101",
-            mode="default",
-            status="succeeded",
+async def test_b11_p0_parent_user_id_backfill_and_fk_guard() -> None:
+    """验证 b11 P0：EmbeddedJsonAuditStore 回填 user_id、FK 收口与 user_id=0 不丢。"""
+    engine, sf, t_conv, t_msg, _t_tool, _t_task, now_naive = await _setup_b11_env()
+    try:
+        pj = ParentJoinSpec(
+            parent_table=t_conv,
+            fk_column="conversation_id",
+            parent_pk_column="id",
+            conversation_uid_column="conversation_uid",
+            user_id_column="user_id",
+            owner_codec=int,
         )
-    )
-    await emb.record_turn_audit(
-        TurnAuditRecord(
-            run_id="r_shared",
-            conversation_uid="c_not_exists",
-            user_id="999",
-            mode="default",
-            status="succeeded",
-        )
-    )
-    async with sf() as session:
-        row_22 = (await session.execute(select(t_msg.c.evidence).where(t_msg.c.id == 22))).scalar_one()
-        assert row_22 == {"charts": ["keep_202"]}
-
-    # 3. TableMappingSpec.encode_id 接线 message_uid -> BigInt message_id，且不误伤 String audit_uid
-    tool_store = MappedSqlToolAuditStore(
-        sf,
-        TableMappingSpec(
-            table=t_tool,
-            columns={"message_uid": "message_id"},
-            id_codec=int,
+        emb = EmbeddedJsonAuditStore(
+            sf,
+            table=t_msg,
+            conversation_uid_column=None,
+            base_where=[t_msg.c.role == "assistant"],
             parent_join=pj,
-        ),
-    )
-    await tool_store.record_tool_audit(
-        ToolAuditRecord(
-            audit_uid="aud_keep_str",
-            run_id="r_shared",
-            conversation_uid="c_101",
-            message_uid="456",
-            user_id="101",
-            mode="default",
-            phase="act_tools",
-            tool_name="sql",
-            status="ok",
-            ok=True,
         )
-    )
-    async with sf() as session:
-        t_row = (await session.execute(select(t_tool))).mappings().one()
-        assert t_row["message_id"] == 456
-        assert t_row["audit_uid"] == "aud_keep_str"
 
-    # 4. mark_interrupted_running_tasks 补写 stage="interrupted"，回读状态为 interrupted
-    ledger = MappedSqlTaskLedgerStore(
-        sf,
-        TableMappingSpec(
-            table=t_task,
-            status_to_db={"interrupted": "failed"},
-        ),
-    )
-    await ledger.create_task(
-        AsyncTaskRecord(
-            task_uid="t_run_int",
-            task_type="pdf",
-            title="导出",
-            status="running",
-            worker_id="w1",
-        )
-    )
-    affected = await ledger.mark_interrupted_running_tasks(worker_id="w1")
-    assert affected == 1
-    reloaded = await ledger.get_task("t_run_int")
-    assert reloaded is not None and reloaded.status == "interrupted" and reloaded.stage == "interrupted"
+        # list_turn_audits 从父表回填 user_id 与 conversation_uid
+        listed = await emb.list_turn_audits(user_id=101)
+        assert len(listed) == 1
+        assert listed[0].user_id == "101" and listed[0].conversation_uid == "c_101"
 
-    # 5. 回归边界：record_turn_audit 空 conversation_uid 在 parent_join 下 Fail-Closed、
-    #    user_id=0 不丢、SaString/空白 message_uid 不误编码
-    await emb.record_turn_audit(
-        TurnAuditRecord(
-            run_id="r_shared",
-            conversation_uid="   ",
-            user_id="101",
-            mode="default",
-            status="succeeded",
-        )
-    )
-    async with sf() as session:
-        async with session.begin():
-            await session.execute(t_conv.insert().values(id=3, conversation_uid="c_zero", user_id=0))
-            await session.execute(
-                t_msg.insert().values(
-                    id=33,
-                    conversation_id=3,
-                    run_id="r_zero",
-                    role="assistant",
-                    evidence={"turn_audit": {"runId": "r_zero", "mode": "default", "status": "succeeded"}},
-                    created_at=now_naive,
-                )
+        # record_turn_audit 经 parent_join 收口 FK（找不到父会话或空串时 fail-closed 不误改 c_202 行）
+        await emb.record_turn_audit(
+            TurnAuditRecord(
+                run_id="r_shared", conversation_uid="c_101", user_id="101", mode="default", status="succeeded"
             )
-    zero_turns = await emb.list_turn_audits(user_id=0)
-    assert len(zero_turns) == 1 and zero_turns[0].user_id == "0"
-
-    t_tool_str_msg = Table(
-        "tool_str_msg_b11",
-        md,
-        Column("id", Integer, primary_key=True, autoincrement=True),
-        Column("conversation_id", Integer, ForeignKey("conv_b11.id"), nullable=False),
-        Column("message_uid", String(64), nullable=True),
-        Column("run_id", String(64), nullable=False),
-        Column("mode", String(32), nullable=False),
-        Column("tool_name", String(64), nullable=False),
-        Column("created_at", DateTime(timezone=False), nullable=False),
-    )
-    async with engine.begin() as conn:
-        await conn.run_sync(md.create_all)
-    str_msg_store = MappedSqlToolAuditStore(
-        sf,
-        TableMappingSpec(table=t_tool_str_msg, id_codec=int, parent_join=pj),
-    )
-    await str_msg_store.record_tool_audit(
-        ToolAuditRecord(
-            audit_uid="aud_str_msg",
-            run_id="r_str",
-            conversation_uid="c_101",
-            message_uid="msg_non_numeric",
-            user_id="101",
-            mode="default",
-            phase="act_tools",
-            tool_name="sql",
-            status="ok",
-            ok=True,
         )
-    )
-    # message_id 为 BigInt 但 message_uid 为空串时安全跳过/写 NULL，不抛 ValueError
-    await tool_store.record_tool_audit(
-        ToolAuditRecord(
-            audit_uid="aud_blank_msg",
-            run_id="r_blank",
-            conversation_uid="c_101",
-            message_uid="  ",
-            user_id="101",
-            mode="default",
-            phase="act_tools",
-            tool_name="sql",
-            status="ok",
-            ok=True,
+        await emb.record_turn_audit(
+            TurnAuditRecord(
+                run_id="r_shared", conversation_uid="c_not_exists", user_id="999", mode="default", status="succeeded"
+            )
         )
-    )
-    async with sf() as session:
-        str_row = (await session.execute(select(t_tool_str_msg))).mappings().one()
-        assert str_row["message_uid"] == "msg_non_numeric"
+        await emb.record_turn_audit(
+            TurnAuditRecord(
+                run_id="r_shared", conversation_uid="   ", user_id="101", mode="default", status="succeeded"
+            )
+        )
+        async with sf() as session:
+            row_22 = (await session.execute(select(t_msg.c.evidence).where(t_msg.c.id == 22))).scalar_one()
+            assert row_22 == {"charts": ["keep_202"]}
 
-    await engine.dispose()
+        # user_id=0 不丢
+        async with sf() as session:
+            async with session.begin():
+                await session.execute(t_conv.insert().values(id=3, conversation_uid="c_zero", user_id=0))
+                await session.execute(
+                    t_msg.insert().values(
+                        id=33,
+                        conversation_id=3,
+                        run_id="r_zero",
+                        role="assistant",
+                        evidence={"turn_audit": {"runId": "r_zero", "mode": "default", "status": "succeeded"}},
+                        created_at=now_naive,
+                    )
+                )
+        zero_turns = await emb.list_turn_audits(user_id=0)
+        assert len(zero_turns) == 1 and zero_turns[0].user_id == "0"
+    finally:
+        await engine.dispose()
 
 
-@pytest.mark.asyncio
-async def test_b12_sqlalchemy_adapters_batch_status_created_at_and_contract() -> None:
-    """校验 verify_audit_store_contract(check_audit_uid=False)、status_resolver、批量写入与 created_at 回填。"""
+async def test_b11_p0_id_codec_and_mark_interrupted_stage() -> None:
+    """验证 b11 P0：encode_id 接线、String/空白 message_uid 不误编码及 mark_interrupted 写 stage。"""
+    engine, sf, t_conv, _t_msg, t_tool, t_task, _now_naive = await _setup_b11_env()
+    try:
+        pj = ParentJoinSpec(
+            parent_table=t_conv,
+            fk_column="conversation_id",
+            parent_pk_column="id",
+            conversation_uid_column="conversation_uid",
+            user_id_column="user_id",
+            owner_codec=int,
+        )
+        tool_store = MappedSqlToolAuditStore(
+            sf,
+            TableMappingSpec(
+                table=t_tool,
+                columns={"message_uid": "message_id"},
+                id_codec=int,
+                parent_join=pj,
+            ),
+        )
+        await tool_store.record_tool_audit(
+            ToolAuditRecord(
+                audit_uid="aud_keep_str",
+                run_id="r_shared",
+                conversation_uid="c_101",
+                message_uid="456",
+                user_id="101",
+                mode="default",
+                phase="act_tools",
+                tool_name="sql",
+                status="ok",
+                ok=True,
+            )
+        )
+        async with sf() as session:
+            t_row = (await session.execute(select(t_tool))).mappings().one()
+            assert t_row["message_id"] == 456
+            assert t_row["audit_uid"] == "aud_keep_str"
+
+        ledger = MappedSqlTaskLedgerStore(
+            sf,
+            TableMappingSpec(table=t_task, status_to_db={"interrupted": "failed"}),
+        )
+        await ledger.create_task(
+            AsyncTaskRecord(task_uid="t_run_int", task_type="pdf", title="导出", status="running", worker_id="w1")
+        )
+        assert await ledger.mark_interrupted_running_tasks(worker_id="w1") == 1
+        reloaded = await ledger.get_task("t_run_int")
+        assert reloaded is not None and reloaded.status == "interrupted" and reloaded.stage == "interrupted"
+
+        t_tool_str_msg = Table(
+            "tool_str_msg_b11",
+            t_conv.metadata,
+            Column("id", Integer, primary_key=True, autoincrement=True),
+            Column("conversation_id", Integer, ForeignKey("conv_b11.id"), nullable=False),
+            Column("message_uid", String(64), nullable=True),
+            Column("run_id", String(64), nullable=False),
+            Column("mode", String(32), nullable=False),
+            Column("tool_name", String(64), nullable=False),
+            Column("created_at", DateTime(timezone=False), nullable=False),
+        )
+        async with engine.begin() as conn:
+            await conn.run_sync(t_conv.metadata.create_all)
+        str_msg_store = MappedSqlToolAuditStore(
+            sf,
+            TableMappingSpec(table=t_tool_str_msg, id_codec=int, parent_join=pj),
+        )
+        await str_msg_store.record_tool_audit(
+            ToolAuditRecord(
+                audit_uid="aud_str_msg",
+                run_id="r_str",
+                conversation_uid="c_101",
+                message_uid="msg_non_numeric",
+                user_id="101",
+                mode="default",
+                phase="act_tools",
+                tool_name="sql",
+                status="ok",
+                ok=True,
+            )
+        )
+        await tool_store.record_tool_audit(
+            ToolAuditRecord(
+                audit_uid="aud_blank_msg",
+                run_id="r_blank",
+                conversation_uid="c_101",
+                message_uid="  ",
+                user_id="101",
+                mode="default",
+                phase="act_tools",
+                tool_name="sql",
+                status="ok",
+                ok=True,
+            )
+        )
+        async with sf() as session:
+            str_row = (await session.execute(select(t_tool_str_msg))).mappings().one()
+            assert str_row["message_uid"] == "msg_non_numeric"
+    finally:
+        await engine.dispose()
+
+
+async def _setup_b12_env() -> tuple[
+    Any,
+    async_sessionmaker[AsyncSession],
+    MetaData,
+    Table,
+    Table,
+    Table,
+    ParentJoinSpec,
+    datetime,
+]:
+    """构建 b12 批量写入、status_resolver 与契约测试表结构。"""
     engine = create_async_engine("sqlite+aiosqlite:///:memory:")
     md = MetaData()
     t_conv = Table(
@@ -879,7 +879,6 @@ async def test_b12_sqlalchemy_adapters_batch_status_created_at_and_contract() ->
                     created_at=msg_dt,
                 )
             )
-
     pj = ParentJoinSpec(
         parent_table=t_conv,
         fk_column="conversation_id",
@@ -888,182 +887,190 @@ async def test_b12_sqlalchemy_adapters_batch_status_created_at_and_contract() ->
         user_id_column="user_id",
         owner_codec=int,
     )
-    emb = EmbeddedJsonAuditStore(
-        sf,
-        table=t_msg,
-        json_column="evidence",
-        nested_key="turn_audit",
-        base_where=[t_msg.c.role == "assistant"],
-        parent_join=pj,
-    )
-    legacy_turns = await emb.list_turn_audits(user_id=42, conversation_uid="c_b12")
-    assert len(legacy_turns) == 1
-    assert legacy_turns[0].user_id == "42"
-    assert legacy_turns[0].created_at == msg_dt.replace(tzinfo=timezone.utc)
+    return engine, sf, md, t_conv, t_msg, t_tool, pj, msg_dt
 
-    tool_store = MappedSqlToolAuditStore(
-        sf,
-        TableMappingSpec(
-            table=t_tool,
-            columns={"message_uid": "message_id"},
-            parent_join=pj,
-            id_codec=int,
-        ),
-    )
-    composite = CompositeAuditStore(turn_store=emb, tool_store=tool_store)
-    await verify_audit_store_contract(
-        composite,
-        user_id=42,
-        conversation_uid="c_b12",
-        run_id="r_b12_contract",
-        check_audit_uid=False,
-    )
 
-    # 统计批量插入期间对父会话表的 SELECT 次数（5 条同会话工具审计仅查 1 次父表）
-    parent_queries = 0
+def _build_b12_batch_records() -> list[ToolAuditRecord]:
+    base_t = datetime(2026, 2, 1, 0, 0, 0, tzinfo=timezone.utc)
+    return [
+        ToolAuditRecord(
+            audit_uid=f"aud_b_{i}",
+            run_id="r_batch",
+            conversation_uid="c_b12",
+            message_uid="10",
+            user_id="42",
+            mode="default",
+            step_id=f"s{i}",
+            phase="act_tools",
+            tool_name="sql",
+            status="ok" if i == 0 else "blocked" if i in (1, 2, 3) else "error",
+            ok=(i == 0),
+            error_code="FORBIDDEN_SCOPE" if i in (1, 2, 3) else ("SQL_ERR" if i == 4 else None),
+            created_at=base_t + timedelta(seconds=i),
+        )
+        for i in range(5)
+    ]
 
-    def _count_parent_select(_conn: Any, _cursor: Any, statement: str, *_rest: Any) -> None:
-        nonlocal parent_queries
-        sql_upper = statement.lstrip().upper()
-        if sql_upper.startswith("SELECT") and "CONV_B12" in sql_upper and "JOIN" not in sql_upper:
-            parent_queries += 1
 
-    event.listen(engine.sync_engine, "before_cursor_execute", _count_parent_select)
+@pytest.mark.asyncio
+async def test_b12_embedded_backfill_contract_and_batch_parent_query_count() -> None:
+    """校验 verify_audit_store_contract(check_audit_uid=False)、created_at 回填与批量父表查询合并。"""
+    engine, sf, _md, _t_conv, t_msg, t_tool, pj, msg_dt = await _setup_b12_env()
     try:
-        base_t = datetime(2026, 2, 1, 0, 0, 0, tzinfo=timezone.utc)
-        batch_inputs = [
-            ToolAuditRecord(
-                audit_uid=f"aud_b_{i}",
-                run_id="r_batch",
-                conversation_uid="c_b12",
-                message_uid="10",
-                user_id="42",
-                mode="default",
-                step_id=f"s{i}",
-                phase="act_tools",
-                tool_name="sql",
-                status="ok" if i == 0 else "blocked" if i in (1, 2, 3) else "error",
-                ok=(i == 0),
-                error_code="FORBIDDEN_SCOPE" if i in (1, 2, 3) else ("SQL_ERR" if i == 4 else None),
-                created_at=base_t + timedelta(seconds=i),
-            )
-            for i in range(5)
-        ]
-        inserted = await composite.record_tool_audits_batch(batch_inputs)
-        assert len(inserted) == 5
-        assert parent_queries == 1
+        emb = EmbeddedJsonAuditStore(
+            sf,
+            table=t_msg,
+            json_column="evidence",
+            nested_key="turn_audit",
+            base_where=[t_msg.c.role == "assistant"],
+            parent_join=pj,
+        )
+        legacy_turns = await emb.list_turn_audits(user_id=42, conversation_uid="c_b12")
+        assert len(legacy_turns) == 1
+        assert legacy_turns[0].user_id == "42"
+        assert legacy_turns[0].created_at == msg_dt.replace(tzinfo=timezone.utc)
+
+        tool_store = MappedSqlToolAuditStore(
+            sf,
+            TableMappingSpec(table=t_tool, columns={"message_uid": "message_id"}, parent_join=pj, id_codec=int),
+        )
+        composite = CompositeAuditStore(turn_store=emb, tool_store=tool_store)
+        await verify_audit_store_contract(
+            composite,
+            user_id=42,
+            conversation_uid="c_b12",
+            run_id="r_b12_contract",
+            check_audit_uid=False,
+        )
+
+        # 统计批量插入期间对父会话表的 SELECT 次数（5 条同会话工具审计仅查 1 次父表）
+        parent_queries = 0
+
+        def _count_parent_select(_conn: Any, _cursor: Any, statement: str, *_rest: Any) -> None:
+            nonlocal parent_queries
+            sql_upper = statement.lstrip().upper()
+            if sql_upper.startswith("SELECT") and "CONV_B12" in sql_upper and "JOIN" not in sql_upper:
+                parent_queries += 1
+
+        event.listen(engine.sync_engine, "before_cursor_execute", _count_parent_select)
+        try:
+            inserted = await composite.record_tool_audits_batch(_build_b12_batch_records())
+            assert len(inserted) == 5
+            assert parent_queries == 1
+        finally:
+            event.remove(engine.sync_engine, "before_cursor_execute", _count_parent_select)
+
+        blocked_page = await composite.list_tool_audits(
+            user_id=42, run_id="r_batch", status="blocked", offset=1, limit=1
+        )
+        assert len(blocked_page) == 1
+        assert blocked_page[0].step_id == "s2" and blocked_page[0].status == "blocked"
     finally:
-        event.remove(engine.sync_engine, "before_cursor_execute", _count_parent_select)
+        await engine.dispose()
 
-    blocked_page = await composite.list_tool_audits(
-        user_id=42,
-        run_id="r_batch",
-        status="blocked",
-        offset=1,
-        limit=1,
-    )
-    assert len(blocked_page) == 1
-    assert blocked_page[0].step_id == "s2" and blocked_page[0].status == "blocked"
 
-    # 验证自定义 status_resolver 映射 warn / cached 状态（含 ok=True 映射为 cached 不被 SQL 粗筛漏掉）
-    resolver_store = MappedSqlToolAuditStore(
-        sf,
-        TableMappingSpec(table=t_tool, columns={"message_uid": "message_id"}, parent_join=pj, id_codec=int),
-        status_resolver=lambda r: (
-            "cached"
-            if r["ok"]
-            else ("warn" if r["error_code"] == "SQL_ERR" else "blocked")
-        ),
-    )
-    warn_rows = await resolver_store.list_tool_audits(user_id=42, run_id="r_batch", status="warn")
-    assert len(warn_rows) == 1 and warn_rows[0].step_id == "s4" and warn_rows[0].status == "warn"
-    cached_rows = await resolver_store.list_tool_audits(user_id=42, run_id="r_batch", status="cached")
-    assert len(cached_rows) == 1 and cached_rows[0].step_id == "s0" and cached_rows[0].status == "cached"
-
-    # 验证异构列键字典（部分含 message_id / error_code、部分为 nullable=False 省略）+ Integer ok 列批量写入与粗筛
-    t_tool_int_ok = Table(
-        "tool_b12_int_ok",
-        md,
-        Column("id", Integer, primary_key=True, autoincrement=True),
-        Column("conversation_id", Integer, ForeignKey("conv_b12.id"), nullable=False),
-        Column("run_id", String(64), nullable=False),
-        Column("mode", String(32), nullable=False),
-        Column("step_id", String(64), nullable=True),
-        Column("tool_name", String(64), nullable=False),
-        Column("ok", Integer, nullable=False),
-        Column("error_code", String(64), nullable=False, server_default=""),
-        Column("created_at", DateTime(timezone=False), nullable=False),
-    )
-    async with engine.begin() as conn:
-        await conn.run_sync(md.create_all)
-    int_ok_store = MappedSqlToolAuditStore(sf, TableMappingSpec(table=t_tool_int_ok, parent_join=pj))
-    het_res = await int_ok_store.record_tool_audits_batch(
-        [
-            ToolAuditRecord(
-                audit_uid="aud_het_1",
-                run_id="r_het",
-                conversation_uid="c_b12",
-                user_id="42",
-                mode="default",
-                step_id="h1",
-                phase="act_tools",
-                tool_name="sql",
-                status="error",
-                ok=False,
-                error_code="E_FAIL",
+@pytest.mark.asyncio
+async def test_b12_status_resolver_heterogeneous_batch_and_std_audit_batch() -> None:
+    """校验自定义 status_resolver、异构字典批量写入与标准 SqlAlchemyAuditStore.record_tool_audits_batch。"""
+    engine, sf, md, _t_conv, _t_msg, t_tool, pj, _msg_dt = await _setup_b12_env()
+    try:
+        resolver_store = MappedSqlToolAuditStore(
+            sf,
+            TableMappingSpec(table=t_tool, columns={"message_uid": "message_id"}, parent_join=pj, id_codec=int),
+            status_resolver=lambda r: (
+                "cached" if r["ok"] else ("warn" if r["error_code"] == "SQL_ERR" else "blocked")
             ),
-            ToolAuditRecord(
-                audit_uid="aud_het_2",
-                run_id="r_het",
-                conversation_uid="c_b12",
-                user_id="42",
-                mode="default",
-                step_id="h2",
-                phase="act_tools",
-                tool_name="sql",
-                status="error",
-                ok=False,
-                error_code=None,
-            ),
-        ]
-    )
-    assert len(het_res) == 2
-    assert len(await int_ok_store.list_tool_audits(user_id=42, run_id="r_het", status="error")) == 2
+        )
+        await resolver_store.record_tool_audits_batch(_build_b12_batch_records())
+        warn_rows = await resolver_store.list_tool_audits(user_id=42, run_id="r_batch", status="warn")
+        assert len(warn_rows) == 1 and warn_rows[0].step_id == "s4" and warn_rows[0].status == "warn"
+        cached_rows = await resolver_store.list_tool_audits(user_id=42, run_id="r_batch", status="cached")
+        assert len(cached_rows) == 1 and cached_rows[0].step_id == "s0" and cached_rows[0].status == "cached"
 
-    # 验证标准 SqlAlchemyAuditStore.record_tool_audits_batch
-    suite = SqlAlchemyStoreSuite.from_engine(engine, table_prefix="std_b12_")
-    await suite.upgrade_schema()
-    std_batch = await suite.audits.record_tool_audits_batch(
-        [
-            ToolAuditRecord(
-                audit_uid="std_aud_1",
-                run_id="std_r1",
-                conversation_uid="std_c1",
-                user_id="42",
-                mode="default",
-                step_id="s1",
-                phase="act_tools",
-                tool_name="sql",
-                status="ok",
-                ok=True,
-            ),
-            ToolAuditRecord(
-                audit_uid="std_aud_2",
-                run_id="std_r1",
-                conversation_uid="std_c1",
-                user_id="42",
-                mode="default",
-                step_id="s2",
-                phase="act_tools",
-                tool_name="sql",
-                status="ok",
-                ok=True,
-            ),
-        ]
-    )
-    assert [r.audit_uid for r in std_batch] == ["std_aud_1", "std_aud_2"]
+        # 异构列键字典 + Integer ok 列批量写入与粗筛
+        t_tool_int_ok = Table(
+            "tool_b12_int_ok",
+            md,
+            Column("id", Integer, primary_key=True, autoincrement=True),
+            Column("conversation_id", Integer, ForeignKey("conv_b12.id"), nullable=False),
+            Column("run_id", String(64), nullable=False),
+            Column("mode", String(32), nullable=False),
+            Column("step_id", String(64), nullable=True),
+            Column("tool_name", String(64), nullable=False),
+            Column("ok", Integer, nullable=False),
+            Column("error_code", String(64), nullable=False, server_default=""),
+            Column("created_at", DateTime(timezone=False), nullable=False),
+        )
+        async with engine.begin() as conn:
+            await conn.run_sync(md.create_all)
+        int_ok_store = MappedSqlToolAuditStore(sf, TableMappingSpec(table=t_tool_int_ok, parent_join=pj))
+        het_res = await int_ok_store.record_tool_audits_batch(
+            [
+                ToolAuditRecord(
+                    audit_uid="aud_het_1",
+                    run_id="r_het",
+                    conversation_uid="c_b12",
+                    user_id="42",
+                    mode="default",
+                    step_id="h1",
+                    phase="act_tools",
+                    tool_name="sql",
+                    status="error",
+                    ok=False,
+                    error_code="E_FAIL",
+                ),
+                ToolAuditRecord(
+                    audit_uid="aud_het_2",
+                    run_id="r_het",
+                    conversation_uid="c_b12",
+                    user_id="42",
+                    mode="default",
+                    step_id="h2",
+                    phase="act_tools",
+                    tool_name="sql",
+                    status="error",
+                    ok=False,
+                    error_code=None,
+                ),
+            ]
+        )
+        assert len(het_res) == 2
+        assert len(await int_ok_store.list_tool_audits(user_id=42, run_id="r_het", status="error")) == 2
 
-    await engine.dispose()
+        # 验证标准 SqlAlchemyAuditStore.record_tool_audits_batch
+        suite = SqlAlchemyStoreSuite.from_engine(engine, table_prefix="std_b12_")
+        await suite.upgrade_schema()
+        std_batch = await suite.audits.record_tool_audits_batch(
+            [
+                ToolAuditRecord(
+                    audit_uid="std_aud_1",
+                    run_id="std_r1",
+                    conversation_uid="std_c1",
+                    user_id="42",
+                    mode="default",
+                    step_id="s1",
+                    phase="act_tools",
+                    tool_name="sql",
+                    status="ok",
+                    ok=True,
+                ),
+                ToolAuditRecord(
+                    audit_uid="std_aud_2",
+                    run_id="std_r1",
+                    conversation_uid="std_c1",
+                    user_id="42",
+                    mode="default",
+                    step_id="s2",
+                    phase="act_tools",
+                    tool_name="sql",
+                    status="ok",
+                    ok=True,
+                ),
+            ]
+        )
+        assert [r.audit_uid for r in std_batch] == ["std_aud_1", "std_aud_2"]
+    finally:
+        await engine.dispose()
 
 
 async def test_rc2_owner_codec_fail_closed_enricher_and_mode_backfill(

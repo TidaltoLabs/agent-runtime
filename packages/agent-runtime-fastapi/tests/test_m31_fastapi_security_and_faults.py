@@ -391,12 +391,19 @@ def test_raise_http_for_domain_error_complete_matrix() -> None:
     assert "password123" not in str(unknown_exc.detail)
 
 
-async def test_all_16_routes_error_boundary_and_race_conditions() -> None:
-    """校验全部 16 条路由完整挂载且均受域异常边界保护（含新异常与删除/取消竞态）。"""
+async def _build_route_boundary_env() -> tuple[
+    FastAPI,
+    TurnLifecycleCoordinator,
+    InMemoryConversationStore,
+    InMemoryAuditStore,
+    InMemoryTaskLedgerStore,
+    LocalFsArtifactStore,
+    Any,
+]:
+    """构建挂载全部 16 条路由的 FastAPI 异常边界测试环境。"""
     llm = _build_llm()
     app = AgentRuntimeApp(llm=llm)
     app.register_mode(ModeSpec(name="default", system_prompt="sys"))
-
     conversations = InMemoryConversationStore()
     audits = InMemoryAuditStore()
     ledger = InMemoryTaskLedgerStore()
@@ -407,7 +414,6 @@ async def test_all_16_routes_error_boundary_and_race_conditions() -> None:
         history=conversations,
         audits=audits,
     )
-
     api = FastAPI()
     api.include_router(
         create_fastapi_router(
@@ -419,6 +425,16 @@ async def test_all_16_routes_error_boundary_and_race_conditions() -> None:
             audits=audits,
         )
     )
+    await conversations.create_conversation("c_race", user_id="u1", mode="default", title="t")
+    await ledger.create_task(
+        AsyncTaskRecord(task_uid="t_race", task_type="job", title="竞态", status="running", owner_id="u1")
+    )
+    return api, coord, conversations, audits, ledger, artifacts, llm
+
+
+async def test_all_16_routes_mounted_and_run_conversation_error_boundaries() -> None:
+    """校验 16 条路由完整挂载及 runs / capabilities / conversations 路由域异常边界。"""
+    api, coord, conversations, _audits, _ledger, _artifacts, llm = await _build_route_boundary_env()
 
     expected_routes = {
         ("POST", "/runs"),
@@ -446,7 +462,6 @@ async def test_all_16_routes_error_boundary_and_race_conditions() -> None:
     }
     assert expected_routes == mounted_routes
 
-    # 模拟 coord / store 抛新域异常与竞态
     async def _raise_timeout(**_kwargs: Any) -> tuple[str, str]:
         raise TurnTimeoutError("准备超时", run_id="r_to")
 
@@ -462,9 +477,6 @@ async def test_all_16_routes_error_boundary_and_race_conditions() -> None:
 
     async def _raise_perm(*_args: Any, **_kwargs: Any) -> list[Any]:
         raise PermissionError("无权列出")
-
-    async def _raise_proto(*_args: Any, **_kwargs: Any) -> list[Any]:
-        raise ProtocolValidationError("INVALID_JSON_PAYLOAD", "坏数据")
 
     async def _raise_val(*_args: Any, **_kwargs: Any) -> list[Any]:
         raise ValueError("secret_tbl_col")
@@ -493,37 +505,6 @@ async def test_all_16_routes_error_boundary_and_race_conditions() -> None:
     def _raise_list_modes_core() -> dict[str, ModeSpec]:
         raise CoreError("CAPS_UNAVAILABLE", "能力列表暂不可用", status_code=503)
 
-    async def _raise_task_list_conflict(*_args: Any, **_kwargs: Any) -> list[AsyncTaskRecord]:
-        raise TaskConflictError("任务查询冲突")
-
-    async def _raise_task_conflict(*_args: Any, **_kwargs: Any) -> AsyncTaskRecord:
-        raise TaskConflictError("任务已终结")
-
-    async def _raise_key_error(*_args: Any, **_kwargs: Any) -> AsyncTaskRecord:
-        raise KeyError("task_missing_race")
-
-    async def _get_ref_dummy(artifact_uid: str) -> ArtifactRef | None:
-        _ = artifact_uid
-        return ArtifactRef(
-            artifact_uid="a_big",
-            filename="big.bin",
-            mime_type="application/octet-stream",
-            size_bytes=99999,
-            storage_key="k/big.bin",
-        )
-
-    async def _open_too_large(*_args: Any, **_kwargs: Any) -> tuple[ArtifactRef, AsyncIterator[bytes]]:
-        raise ArtifactTooLargeError("超出限制", size_bytes=99999, max_size_bytes=1024)
-
-    async def _open_missing(*_args: Any, **_kwargs: Any) -> tuple[ArtifactRef, AsyncIterator[bytes]]:
-        raise FileNotFoundError("missing")
-
-    # 预先创建一条会话与任务
-    await conversations.create_conversation("c_race", user_id="u1", mode="default", title="t")
-    await ledger.create_task(
-        AsyncTaskRecord(task_uid="t_race", task_type="job", title="竞态", status="running", owner_id="u1")
-    )
-
     orig_start = coord.start_turn
     orig_cancel = coord.cancel_run
     orig_active = coord.get_active_run_id
@@ -533,12 +514,6 @@ async def test_all_16_routes_error_boundary_and_race_conditions() -> None:
     orig_create_conv = conversations.create_conversation
     orig_get_msgs = conversations.get_messages
     orig_update_conv = conversations.update_conversation
-    orig_list_turn_audits = audits.list_turn_audits
-    orig_list_tool_audits = audits.list_tool_audits
-    orig_list_tasks = ledger.list_tasks
-    orig_fail_task = ledger.fail_task
-    orig_get_ref = artifacts.get_ref
-    orig_open_stream = artifacts.open_stream
 
     try:
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=api), base_url="http://test") as client:
@@ -605,6 +580,65 @@ async def test_all_16_routes_error_boundary_and_race_conditions() -> None:
             coord.cancel_run = _raise_run_not_found  # type: ignore[method-assign]
             r_del = await client.delete("/conversations/c_race", headers=headers)
             assert r_del.status_code == 200 and r_del.json() == {"deleted": True}
+    finally:
+        coord.start_turn = orig_start  # type: ignore[method-assign]
+        coord.cancel_run = orig_cancel  # type: ignore[method-assign]
+        coord.get_active_run_id = orig_active  # type: ignore[method-assign]
+        coord.get_run_meta = orig_get_meta  # type: ignore[method-assign]
+        coord.app.list_modes = orig_list_modes  # type: ignore[method-assign]
+        conversations.list_conversations = orig_list_conv  # type: ignore[method-assign]
+        conversations.create_conversation = orig_create_conv  # type: ignore[method-assign]
+        conversations.get_messages = orig_get_msgs  # type: ignore[method-assign]
+        conversations.update_conversation = orig_update_conv  # type: ignore[method-assign]
+        await coord.shutdown()
+        await llm.aclose()
+
+
+async def test_all_16_routes_audit_task_artifact_error_boundaries() -> None:
+    """校验 audits / tasks / artifacts 路由域异常边界与竞态处理。"""
+    api, coord, _conversations, audits, ledger, artifacts, llm = await _build_route_boundary_env()
+
+    async def _raise_proto(*_args: Any, **_kwargs: Any) -> list[Any]:
+        raise ProtocolValidationError("INVALID_JSON_PAYLOAD", "坏数据")
+
+    async def _raise_val(*_args: Any, **_kwargs: Any) -> list[Any]:
+        raise ValueError("secret_tbl_col")
+
+    async def _raise_task_list_conflict(*_args: Any, **_kwargs: Any) -> list[AsyncTaskRecord]:
+        raise TaskConflictError("任务查询冲突")
+
+    async def _raise_task_conflict(*_args: Any, **_kwargs: Any) -> AsyncTaskRecord:
+        raise TaskConflictError("任务已终结")
+
+    async def _raise_key_error(*_args: Any, **_kwargs: Any) -> AsyncTaskRecord:
+        raise KeyError("task_missing_race")
+
+    async def _get_ref_dummy(artifact_uid: str) -> ArtifactRef | None:
+        _ = artifact_uid
+        return ArtifactRef(
+            artifact_uid="a_big",
+            filename="big.bin",
+            mime_type="application/octet-stream",
+            size_bytes=99999,
+            storage_key="k/big.bin",
+        )
+
+    async def _open_too_large(*_args: Any, **_kwargs: Any) -> tuple[ArtifactRef, AsyncIterator[bytes]]:
+        raise ArtifactTooLargeError("超出限制", size_bytes=99999, max_size_bytes=1024)
+
+    async def _open_missing(*_args: Any, **_kwargs: Any) -> tuple[ArtifactRef, AsyncIterator[bytes]]:
+        raise FileNotFoundError("missing")
+
+    orig_list_turn_audits = audits.list_turn_audits
+    orig_list_tool_audits = audits.list_tool_audits
+    orig_list_tasks = ledger.list_tasks
+    orig_fail_task = ledger.fail_task
+    orig_get_ref = artifacts.get_ref
+    orig_open_stream = artifacts.open_stream
+
+    try:
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=api), base_url="http://test") as client:
+            headers = {"x-user-id": "u1"}
 
             # 12. GET /audits/turns：ProtocolValidationError -> 400
             audits.list_turn_audits = _raise_proto  # type: ignore[method-assign]
@@ -640,15 +674,6 @@ async def test_all_16_routes_error_boundary_and_race_conditions() -> None:
             r_404 = await client.get("/artifacts/a_big", headers=headers)
             assert r_404.status_code == 404 and r_404.headers["x-error-code"] == "ARTIFACT_NOT_FOUND"
     finally:
-        coord.start_turn = orig_start  # type: ignore[method-assign]
-        coord.cancel_run = orig_cancel  # type: ignore[method-assign]
-        coord.get_active_run_id = orig_active  # type: ignore[method-assign]
-        coord.get_run_meta = orig_get_meta  # type: ignore[method-assign]
-        coord.app.list_modes = orig_list_modes  # type: ignore[method-assign]
-        conversations.list_conversations = orig_list_conv  # type: ignore[method-assign]
-        conversations.create_conversation = orig_create_conv  # type: ignore[method-assign]
-        conversations.get_messages = orig_get_msgs  # type: ignore[method-assign]
-        conversations.update_conversation = orig_update_conv  # type: ignore[method-assign]
         audits.list_turn_audits = orig_list_turn_audits  # type: ignore[method-assign]
         audits.list_tool_audits = orig_list_tool_audits  # type: ignore[method-assign]
         ledger.list_tasks = orig_list_tasks  # type: ignore[method-assign]

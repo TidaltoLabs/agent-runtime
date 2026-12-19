@@ -6,13 +6,16 @@ import asyncio
 import importlib.util
 import os
 import uuid
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
 import pytest
-from sqlalchemy import Column, DateTime, Integer, MetaData, String, Table, UniqueConstraint, select
+from sqlalchemy import JSON, Column, DateTime, Integer, MetaData, String, Table, UniqueConstraint, select
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
+from sqlalchemy.types import TypeDecorator
 from tidaltolabs.agent_protocol import CanonicalMessage, TextBlock, ToolAuditRecord, TurnAuditRecord
 from tidaltolabs.agent_runtime import ConversationAccessError, ScheduledJobRecord
 
@@ -37,8 +40,20 @@ def _pg_url() -> str:
     return url
 
 
-async def test_postgres_bound_session_conflicts_advisory_lock_and_utc() -> None:
-    """在真实 PostgreSQL 上验证 SAVEPOINT 冲突、FOR UPDATE 并发、咨询锁与 asyncpg UTC 读写。"""
+@asynccontextmanager
+async def _pg_infra_env() -> AsyncIterator[
+    tuple[
+        Any,
+        async_sessionmaker[AsyncSession],
+        SqlAlchemyStoreSuite,
+        Table,
+        Table,
+        Table,
+        str,
+        datetime,
+    ]
+]:
+    """创建隔离表前缀的真实 PostgreSQL 测试环境并在退出时完整清理。"""
     prefix = f"m31pg_{uuid.uuid4().hex[:6]}_"
     engine = create_async_engine(_pg_url())
     suite = SqlAlchemyStoreSuite.from_engine(engine, table_prefix=prefix)
@@ -77,9 +92,23 @@ async def test_postgres_bound_session_conflicts_advisory_lock_and_utc() -> None:
 
     sf = async_sessionmaker(engine, expire_on_commit=False, class_=AsyncSession)
     now = datetime.now(timezone.utc)
-
     try:
-        # 1. BoundSessionProvider 下 6+ 冲突路径绝不中止外层 PG 事务
+        yield engine, sf, suite, outer_tbl, msg_tbl, m_conv_tbl, prefix, now
+    finally:
+        async with engine.begin() as conn:
+            for tbl in reversed(suite.tables.all_tables):
+
+                def _drop_tbl(sc: Any, _t: Table = tbl) -> None:
+                    _t.drop(sc, checkfirst=True)
+
+                await conn.run_sync(_drop_tbl)
+            await conn.run_sync(md.drop_all)
+        await engine.dispose()
+
+
+async def test_postgres_bound_session_savepoint_conflicts() -> None:
+    """在真实 PostgreSQL 上验证 BoundSessionProvider SAVEPOINT 冲突绝不中止外层事务。"""
+    async with _pg_infra_env() as (engine, sf, _suite, outer_tbl, _msg_tbl, m_conv_tbl, prefix, now):
         async with sf() as ext_sess:
             async with ext_sess.begin():
                 await ext_sess.execute(outer_tbl.insert().values(id=1, val="pg_ok"))
@@ -157,7 +186,10 @@ async def test_postgres_bound_session_conflicts_advisory_lock_and_utc() -> None:
         async with engine.connect() as conn:
             assert (await conn.execute(select(outer_tbl.c.val).where(outer_tbl.c.id == 1))).scalar_one() == "pg_ok"
 
-        # 2. 多协程 pg_advisory_xact_lock 并发写入唯一无空洞 seq + asyncpg aware/naive UTC
+
+async def test_postgres_concurrent_append_messages_advisory_lock_and_utc() -> None:
+    """在真实 PostgreSQL 上压测并发 append_messages 的 pg_advisory_xact_lock 唯一 seq 与 UTC 读写。"""
+    async with _pg_infra_env() as (_engine, sf, suite, _outer_tbl, msg_tbl, _m_conv_tbl, _prefix, now):
         codec = MessageCodecAdapter(
             sf,
             table=msg_tbl,
@@ -189,18 +221,90 @@ async def test_postgres_bound_session_conflicts_advisory_lock_and_utc() -> None:
         loaded = await codec.get_messages("pg_conc", limit=20)
         assert [m.metadata.get("seq") for m in loaded] == list(range(1, 9))
 
-        # 3. EmbeddedJsonAuditStore 并发 FOR UPDATE 不丢失其他键
+        # 同时压测标准 SqlAlchemyConversationStore.append_messages 并发咨询锁无冲突、无空洞
+        await suite.conversations.create_conversation("pg_std_conc", user_id="u1", title="conc")
+        await asyncio.gather(
+            *[
+                suite.conversations.append_messages(
+                    "pg_std_conc",
+                    [CanonicalMessage(id=f"sc_{i}", role="user", blocks=[TextBlock(text=f"sm{i}")])],
+                )
+                for i in range(8)
+            ]
+        )
+        std_loaded = await suite.conversations.get_messages("pg_std_conc", limit=20)
+        assert len(std_loaded) == 8
+        assert [m.metadata.get("seq") for m in std_loaded] == list(range(1, 9))
+
+
+async def test_postgres_embedded_jsonb_for_update_pushdown_and_typeof_guard() -> None:
+    """在真实 PostgreSQL 上验证 FOR UPDATE 并发、#>> 下推、双引号键与 jsonb_typeof 脏数据防护。"""
+    async with _pg_infra_env() as (engine, sf, _suite, _outer_tbl, msg_tbl, _m_conv_tbl, _prefix, now):
         async with engine.begin() as conn:
             await conn.execute(
-                msg_tbl.insert().values(
-                    conversation_uid="pg_emb",
-                    seq=1,
-                    role="assistant",
-                    content="x",
-                    evidence={"charts": ["keep"]},
-                    aware_ts=now,
-                    naive_ts=now.replace(tzinfo=None),
-                )
+                msg_tbl.insert(),
+                [
+                    {
+                        "conversation_uid": "pg_emb",
+                        "seq": 1,
+                        "role": "assistant",
+                        "content": "x",
+                        "evidence": {"charts": ["keep"]},
+                        "aware_ts": now,
+                        "naive_ts": now.replace(tzinfo=None),
+                    },
+                    {
+                        "conversation_uid": "pg_dirty_bool",
+                        "seq": 1,
+                        "role": "assistant",
+                        "content": "d1",
+                        "evidence": {
+                            'a"b': {
+                                "runId": True,
+                                "conversationUid": "pg_dirty_bool",
+                                "userId": "u1",
+                                "mode": "default",
+                                "status": "succeeded",
+                            }
+                        },
+                        "aware_ts": now,
+                        "naive_ts": now.replace(tzinfo=None),
+                    },
+                    {
+                        "conversation_uid": "pg_dirty_arr",
+                        "seq": 1,
+                        "role": "assistant",
+                        "content": "d2",
+                        "evidence": {
+                            'a"b': {
+                                "runId": [],
+                                "conversationUid": "pg_dirty_arr",
+                                "userId": "u1",
+                                "mode": "default",
+                                "status": "succeeded",
+                            }
+                        },
+                        "aware_ts": now,
+                        "naive_ts": now.replace(tzinfo=None),
+                    },
+                    {
+                        "conversation_uid": "pg_quote_ok",
+                        "seq": 1,
+                        "role": "assistant",
+                        "content": "ok",
+                        "evidence": {
+                            'a"b': {
+                                "runId": "pg_quote_ok",
+                                "conversationUid": "pg_quote_ok",
+                                "userId": "0",
+                                "mode": "default",
+                                "status": "succeeded",
+                            }
+                        },
+                        "aware_ts": now,
+                        "naive_ts": now.replace(tzinfo=None),
+                    },
+                ],
             )
         emb = EmbeddedJsonAuditStore(
             sf,
@@ -231,23 +335,113 @@ async def test_postgres_bound_session_conflicts_advisory_lock_and_utc() -> None:
         assert ev["charts"] == ["keep"]
         assert "turn_audit" in ev
 
-        # 4. 真实 PG JSONB #>> 路径下推过滤断言
         pg_found = await emb.list_turn_audits(
-            user_id="u1",
-            conversation_uid="pg_emb",
-            mode="default",
-            status="succeeded",
-            limit=10,
+            user_id="u1", conversation_uid="pg_emb", mode="default", status="succeeded", limit=10
         )
         assert len(pg_found) == 1 and pg_found[0].run_id == "pg_emb"
         assert await emb.list_turn_audits(user_id="other", conversation_uid="pg_emb", limit=10) == []
+
+        # jsonb_typeof 脏数据防护 + 含双引号 nested_key
+        emb_quote = EmbeddedJsonAuditStore(
+            sf,
+            table=msg_tbl,
+            nested_key='a"b',
+            run_id_column="conversation_uid",
+            conversation_uid_column=None,
+            user_id_column=None,
+            mode_column=None,
+            created_at_column="aware_ts",
+        )
+        clean_rows = await emb_quote.list_turn_audits(limit=20)
+        assert [r.run_id for r in clean_rows] == ["pg_quote_ok"]
+        zero_rows = await emb_quote.list_turn_audits(user_id="0", mode="default", status="succeeded", limit=10)
+        assert [r.run_id for r in zero_rows] == ["pg_quote_ok"]
+
+
+async def test_postgres_embedded_json_variant_and_type_decorator_jsonb_typeof() -> None:
+    """回归：JSON().with_variant(JSONB(), 'postgresql') 与 TypeDecorator 包裹均命中 jsonb_typeof。"""
+
+    class _WrappedVariantJson(TypeDecorator[Any]):
+        impl = JSON().with_variant(JSONB(), "postgresql")
+        cache_ok = True
+
+    prefix = f"m31var_{uuid.uuid4().hex[:6]}_"
+    engine = create_async_engine(_pg_url())
+    md = MetaData()
+    tbl_variant = Table(
+        f"{prefix}variant",
+        md,
+        Column("id", Integer, primary_key=True, autoincrement=True),
+        Column("run_id", String(64), nullable=False),
+        Column("evidence", JSON().with_variant(JSONB(), "postgresql"), nullable=False),
+        Column("created_at", DateTime(timezone=True), nullable=False),
+    )
+    tbl_wrapped = Table(
+        f"{prefix}wrapped",
+        md,
+        Column("id", Integer, primary_key=True, autoincrement=True),
+        Column("run_id", String(64), nullable=False),
+        Column("evidence", _WrappedVariantJson, nullable=False),
+        Column("created_at", DateTime(timezone=True), nullable=False),
+    )
+    now = datetime.now(timezone.utc)
+    seed_rows = [
+        {
+            "run_id": "r_bool",
+            "evidence": {
+                "turn_audit": {
+                    "runId": True,
+                    "conversationUid": "c1",
+                    "userId": "u1",
+                    "mode": "default",
+                    "status": "succeeded",
+                }
+            },
+            "created_at": now,
+        },
+        {
+            "run_id": "r_arr",
+            "evidence": {
+                "turn_audit": {
+                    "runId": [],
+                    "conversationUid": "c1",
+                    "userId": "u1",
+                    "mode": "default",
+                    "status": "succeeded",
+                }
+            },
+            "created_at": now,
+        },
+        {
+            "run_id": "r_ok",
+            "evidence": {
+                "turn_audit": {
+                    "runId": "r_ok",
+                    "conversationUid": "c1",
+                    "userId": "u1",
+                    "mode": "default",
+                    "status": "succeeded",
+                }
+            },
+            "created_at": now,
+        },
+    ]
+    async with engine.begin() as conn:
+        await conn.run_sync(md.create_all)
+        await conn.execute(tbl_variant.insert(), seed_rows)
+        await conn.execute(tbl_wrapped.insert(), seed_rows)
+    try:
+        for tbl in (tbl_variant, tbl_wrapped):
+            emb = EmbeddedJsonAuditStore(
+                engine,
+                table=tbl,
+                conversation_uid_column=None,
+                user_id_column=None,
+                mode_column=None,
+            )
+            found = await emb.list_turn_audits(user_id="u1", mode="default", status="succeeded", limit=10)
+            assert [r.run_id for r in found] == ["r_ok"]
     finally:
         async with engine.begin() as conn:
-            for tbl in reversed(suite.tables.all_tables):
-
-                def _drop_tbl(sc: Any, _t: Table = tbl) -> None:
-                    _t.drop(sc, checkfirst=True)
-
-                await conn.run_sync(_drop_tbl)
             await conn.run_sync(md.drop_all)
         await engine.dispose()

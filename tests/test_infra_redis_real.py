@@ -50,7 +50,7 @@ async def test_real_redis_streams_pubsub_cancel_and_evalsha() -> None:
             runner_factory=_runner,
             run_id=f"r_{uuid.uuid4().hex[:8]}",
         )
-        await started.wait()
+        await asyncio.wait_for(started.wait(), timeout=5.0)
         with pytest.raises(RunConflictError):
             await worker_b.start_run(
                 conversation_uid="c_dup",

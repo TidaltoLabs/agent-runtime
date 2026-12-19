@@ -175,7 +175,7 @@ async def test_async_job_manager_lifecycle_delivery_and_cancel() -> None:
         payload={},
         ctx=ctx,
     )
-    await active_gate.wait()
+    await asyncio.wait_for(active_gate.wait(), timeout=5.0)
     assert await mgr.cancel(slow_rec.task_uid) is True
     cancelled_rec = await ledger.get_task(slow_rec.task_uid)
     assert cancelled_rec is not None and cancelled_rec.status == "cancelled"

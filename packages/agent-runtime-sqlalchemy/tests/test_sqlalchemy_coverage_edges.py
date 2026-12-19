@@ -139,223 +139,222 @@ def _build_flat_artifact_host_tables(md: MetaData) -> tuple[Table, Table, Table,
     return conv_tbl, task_tbl, tool_tbl, msg_tbl
 
 
-async def test_mapped_adapters_full_lifecycle_and_filters() -> None:
-    """全面覆盖 Mode A/B/C 同构适配器的更新、过滤、删除、异常与边界分支。"""
+async def test_mapped_conversation_and_task_ledger_full_lifecycle() -> None:
+    """全面覆盖 MappedSqlConversationStore 与 MappedSqlTaskLedgerStore 的生命周期、过滤与边界分支。"""
     engine = create_async_engine("sqlite+aiosqlite:///:memory:")
     md = MetaData()
-    conv_tbl, task_tbl, tool_tbl, msg_tbl = _build_flat_artifact_host_tables(md)
+    conv_tbl, task_tbl, _tool_tbl, _msg_tbl = _build_flat_artifact_host_tables(md)
     async with engine.begin() as conn:
         await conn.run_sync(md.create_all)
 
     sp = EngineSessionProvider(engine)
-    async with sp.read_session():
-        pass
-    async with sp.write_session():
-        pass
+    try:
+        async with sp.read_session():
+            pass
+        async with sp.write_session():
+            pass
 
-    conv_store = MappedSqlConversationStore(sp, TableMappingSpec(table=conv_tbl, owner_codec=int))
-    await conv_store.create_conversation(
-        "c1",
-        user_id=7,
-        mode="chat",
-        title="初始",
-        principal="p7",
-        group_name="g1",
-        metadata={"a": 1},
-    )
-    # 同属主重入更新分支 + 跨属主拒绝分支
-    updated = await conv_store.create_conversation(
-        "c1",
-        user_id=7,
-        mode="data",
-        title="更新标题",
-        principal="p7b",
-        group_name="g2",
-        metadata={"b": 2},
-    )
-    assert updated.title == "更新标题" and updated.group_name == "g2"
-    with pytest.raises(ConversationAccessError):
-        await conv_store.create_conversation("c1", user_id=8)
-
-    listed = await conv_store.list_conversations(7, mode="data", group_name="g2", limit=10, offset=0)
-    assert len(listed) == 1
-    up2 = await conv_store.update_conversation(
-        "c1", title="改名", group_name="g3", rolling_summary="摘要", metadata={"c": 3}
-    )
-    assert up2 is not None and up2.metadata == {"b": 2, "c": 3}
-    assert await conv_store.update_conversation("missing_conv", title="x") is None
-    assert await conv_store.get_rolling_summary("missing_conv") is None
-    assert await conv_store.delete_conversation("c1") is True
-    assert await conv_store.delete_conversation("c1") is False
-
-    # Task ledger（含扁平 artifact、interrupted 映射与异常分支）
-    task_store = MappedSqlTaskLedgerStore(
-        sp,
-        TableMappingSpec(
-            table=task_tbl,
-            owner_codec=int,
-            status_to_db={"interrupted": "failed"},
-        ),
-    )
-    with pytest.raises(KeyError):
-        await task_store.update_task_progress("no_such_task", progress_pct=10)
-    with pytest.raises(KeyError):
-        await task_store.complete_task("no_such_task")
-    with pytest.raises(KeyError):
-        await task_store.fail_task("no_such_task", error_message="err")
-
-    await task_store.create_task(
-        AsyncTaskRecord(
-            task_uid="t_flat",
-            conversation_uid="c1",
-            owner_id="7",
-            worker_id="w1",
-            task_type="export",
-            title="导出报告",
-            status="queued",
+        conv_store = MappedSqlConversationStore(sp, TableMappingSpec(table=conv_tbl, owner_codec=int))
+        await conv_store.create_conversation(
+            "c1", user_id=7, mode="chat", title="初始", principal="p7", group_name="g1", metadata={"a": 1}
         )
-    )
-    art = ArtifactRef(
-        artifact_uid="art_flat_distinct_1",
-        filename="report.xlsx",
-        mime_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-        storage_key="exports/report.xlsx",
-        size_bytes=1234,
-    )
-    done_task = await task_store.complete_task("t_flat", artifact=art, summary_payload={"rows": 50})
-    assert done_task.artifact is not None
-    assert done_task.artifact.artifact_uid == "art_flat_distinct_1"
-    assert done_task.artifact.artifact_uid != done_task.task_uid
-    assert done_task.artifact.storage_key == "exports/report.xlsx"
-    # 终态幂等防倒退
-    assert (await task_store.update_task_progress("t_flat", progress_pct=10)).status == "succeeded"
-    assert (await task_store.complete_task("t_flat")).status == "succeeded"
-    assert (await task_store.fail_task("t_flat", error_message="late")).status == "succeeded"
-
-    await task_store.create_task(
-        AsyncTaskRecord(
-            task_uid="t_int",
-            conversation_uid="c1",
-            owner_id="7",
-            worker_id="w2",
-            task_type="pdf",
-            title="PDF",
-            status="running",
+        # 同属主重入更新分支 + 跨属主拒绝分支
+        updated = await conv_store.create_conversation(
+            "c1", user_id=7, mode="data", title="更新标题", principal="p7b", group_name="g2", metadata={"b": 2}
         )
-    )
-    interrupted = await task_store.fail_task("t_int", error_message="中断", status="interrupted")
-    assert interrupted.status == "interrupted"
+        assert updated.title == "更新标题" and updated.group_name == "g2"
+        with pytest.raises(ConversationAccessError):
+            await conv_store.create_conversation("c1", user_id=8)
 
-    await task_store.create_task(
-        AsyncTaskRecord(
-            task_uid="t_run",
-            conversation_uid="c1",
-            owner_id="7",
-            worker_id="w3",
-            task_type="pdf",
-            title="Running",
-            status="running",
+        listed = await conv_store.list_conversations(7, mode="data", group_name="g2", limit=10, offset=0)
+        assert len(listed) == 1
+        up2 = await conv_store.update_conversation(
+            "c1", title="改名", group_name="g3", rolling_summary="摘要", metadata={"c": 3}
         )
-    )
-    assert await task_store.mark_interrupted_running_tasks(worker_id="w3") == 1
-    filtered_tasks = await task_store.list_tasks(conversation_uid="c1", owner_id="7", status="interrupted", limit=10)
-    assert len(filtered_tasks) == 2
+        assert up2 is not None and up2.metadata == {"b": 2, "c": 3}
+        assert await conv_store.update_conversation("missing_conv", title="x") is None
+        assert await conv_store.get_rolling_summary("missing_conv") is None
+        assert await conv_store.delete_conversation("c1") is True
+        assert await conv_store.delete_conversation("c1") is False
 
-    # MappedSqlToolAuditStore 全过滤
-    tool_store = MappedSqlToolAuditStore(sp, TableMappingSpec(table=tool_tbl, owner_codec=int))
-    await tool_store.record_tool_audit(
-        ToolAuditRecord(
-            audit_uid="ta1",
-            run_id="r1",
-            conversation_uid="c1",
-            user_id="7",
-            mode="data",
-            tool_name="sql_query",
-            status="ok",
-            ok=True,
+        # Task ledger（含扁平 artifact、interrupted 映射与异常分支）
+        task_store = MappedSqlTaskLedgerStore(
+            sp,
+            TableMappingSpec(table=task_tbl, owner_codec=int, status_to_db={"interrupted": "failed"}),
         )
-    )
-    tool_audits = await tool_store.list_tool_audits(
-        user_id=7, conversation_uid="c1", run_id="r1", mode="data", status="ok"
-    )
-    assert len(tool_audits) == 1
+        with pytest.raises(KeyError):
+            await task_store.update_task_progress("no_such_task", progress_pct=10)
+        with pytest.raises(KeyError):
+            await task_store.complete_task("no_such_task")
+        with pytest.raises(KeyError):
+            await task_store.fail_task("no_such_task", error_message="err")
 
-    # MessageCodecAdapter 空与分页分支 + EmbeddedJsonAuditStore 无 nested_key 模式
-    now = datetime.now(timezone.utc)
-    msg_adapter = MessageCodecAdapter(
-        sp,
-        table=msg_tbl,
-        row_to_message=lambda r: CanonicalMessage(
-            id=str(r["message_uid"]),
-            role=r["role"],
-            blocks=[TextBlock(text=str(r["content"]))],
-            metadata={"seq": r["seq"]},
-        ),
-        message_to_row_values=lambda cid, m, seq: {
-            "message_uid": m.id or "m",
-            "conversation_uid": cid,
-            "run_id": str(m.metadata.get("runId") or "r_emb"),
-            "user_id": 7,
-            "mode": "data",
-            "seq": seq,
-            "role": m.role,
-            "content": m.plain_text(),
-            "evidence": {"bad": "data"},
-            "created_at": now,
-        },
-    )
-    assert await msg_adapter.get_recent_messages("c1", limit=0) == []
-    assert await msg_adapter.append_messages("c1", []) == 0
-    await msg_adapter.append_messages(
-        "c1",
-        [
-            CanonicalMessage(id="m1", role="user", blocks=[TextBlock(text="q1")], metadata={"runId": "r_emb1"}),
-            CanonicalMessage(id="m2", role="assistant", blocks=[TextBlock(text="a1")], metadata={"runId": "r_emb2"}),
-        ],
-    )
-    assert len(await msg_adapter.get_recent_messages("c1", limit=5, before_seq=2)) == 1
-    assert len(await msg_adapter.get_messages("c1", after_seq=1, limit=5)) == 1
-
-    emb = EmbeddedJsonAuditStore(
-        sp,
-        table=msg_tbl,
-        json_column="evidence",
-        nested_key=None,
-        user_id_column="user_id",
-        owner_codec=int,
-        legacy_guard_source_aliases={"legacy_d3": "decision_model"},
-    )
-    await emb.record_turn_audit(
-        TurnAuditRecord(
-            run_id="r_emb1",
-            conversation_uid="c1",
-            user_id="7",
-            mode="data",
-            status="succeeded",
-            guard_source="decision_model",
-        )
-    )
-    # 含非法 phase 与 legacy alias 的直接更新测试
-    async with engine.begin() as conn:
-        await conn.execute(
-            msg_tbl.update()
-            .where(msg_tbl.c.run_id == "r_emb1")
-            .values(
-                evidence={
-                    "runId": "r_emb1",
-                    "conversationUid": "c1",
-                    "userId": "7",
-                    "mode": "data",
-                    "status": "succeeded",
-                    "guardSource": "legacy_d3",
-                    "phase": "unknown_phase",
-                }
+        await task_store.create_task(
+            AsyncTaskRecord(
+                task_uid="t_flat",
+                conversation_uid="c1",
+                owner_id="7",
+                worker_id="w1",
+                task_type="export",
+                title="导出报告",
+                status="queued",
             )
         )
-    emb_list = await emb.list_turn_audits(user_id=7, conversation_uid="c1", mode="data", status="succeeded")
-    assert len(emb_list) == 1 and emb_list[0].guard_source == "decision_model" and emb_list[0].phase is None
+        art = ArtifactRef(
+            artifact_uid="art_flat_distinct_1",
+            filename="report.xlsx",
+            mime_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            storage_key="exports/report.xlsx",
+            size_bytes=1234,
+        )
+        done_task = await task_store.complete_task("t_flat", artifact=art, summary_payload={"rows": 50})
+        assert done_task.artifact is not None
+        assert done_task.artifact.artifact_uid == "art_flat_distinct_1"
+        assert done_task.artifact.artifact_uid != done_task.task_uid
+        assert done_task.artifact.storage_key == "exports/report.xlsx"
+        # 终态幂等防倒退
+        assert (await task_store.update_task_progress("t_flat", progress_pct=10)).status == "succeeded"
+        assert (await task_store.complete_task("t_flat")).status == "succeeded"
+        assert (await task_store.fail_task("t_flat", error_message="late")).status == "succeeded"
 
-    await engine.dispose()
+        await task_store.create_task(
+            AsyncTaskRecord(
+                task_uid="t_int",
+                conversation_uid="c1",
+                owner_id="7",
+                worker_id="w2",
+                task_type="pdf",
+                title="PDF",
+                status="running",
+            )
+        )
+        interrupted = await task_store.fail_task("t_int", error_message="中断", status="interrupted")
+        assert interrupted.status == "interrupted"
+
+        await task_store.create_task(
+            AsyncTaskRecord(
+                task_uid="t_run",
+                conversation_uid="c1",
+                owner_id="7",
+                worker_id="w3",
+                task_type="pdf",
+                title="Running",
+                status="running",
+            )
+        )
+        assert await task_store.mark_interrupted_running_tasks(worker_id="w3") == 1
+        filtered_tasks = await task_store.list_tasks(
+            conversation_uid="c1", owner_id="7", status="interrupted", limit=10
+        )
+        assert len(filtered_tasks) == 2
+    finally:
+        await engine.dispose()
+
+
+async def test_mapped_tool_audit_message_codec_and_flat_embedded_audit() -> None:
+    """全面覆盖 MappedSqlToolAuditStore 过滤、MessageCodecAdapter 分页与 EmbeddedJsonAuditStore 无嵌套模式。"""
+    engine = create_async_engine("sqlite+aiosqlite:///:memory:")
+    md = MetaData()
+    _conv_tbl, _task_tbl, tool_tbl, msg_tbl = _build_flat_artifact_host_tables(md)
+    async with engine.begin() as conn:
+        await conn.run_sync(md.create_all)
+
+    sp = EngineSessionProvider(engine)
+    now = datetime.now(timezone.utc)
+    try:
+        tool_store = MappedSqlToolAuditStore(sp, TableMappingSpec(table=tool_tbl, owner_codec=int))
+        await tool_store.record_tool_audit(
+            ToolAuditRecord(
+                audit_uid="ta1",
+                run_id="r1",
+                conversation_uid="c1",
+                user_id="7",
+                mode="data",
+                tool_name="sql_query",
+                status="ok",
+                ok=True,
+            )
+        )
+        tool_audits = await tool_store.list_tool_audits(
+            user_id=7, conversation_uid="c1", run_id="r1", mode="data", status="ok"
+        )
+        assert len(tool_audits) == 1
+
+        msg_adapter = MessageCodecAdapter(
+            sp,
+            table=msg_tbl,
+            row_to_message=lambda r: CanonicalMessage(
+                id=str(r["message_uid"]),
+                role=r["role"],
+                blocks=[TextBlock(text=str(r["content"]))],
+                metadata={"seq": r["seq"]},
+            ),
+            message_to_row_values=lambda cid, m, seq: {
+                "message_uid": m.id or "m",
+                "conversation_uid": cid,
+                "run_id": str(m.metadata.get("runId") or "r_emb"),
+                "user_id": 7,
+                "mode": "data",
+                "seq": seq,
+                "role": m.role,
+                "content": m.plain_text(),
+                "evidence": {"bad": "data"},
+                "created_at": now,
+            },
+        )
+        assert await msg_adapter.get_recent_messages("c1", limit=0) == []
+        assert await msg_adapter.append_messages("c1", []) == 0
+        await msg_adapter.append_messages(
+            "c1",
+            [
+                CanonicalMessage(id="m1", role="user", blocks=[TextBlock(text="q1")], metadata={"runId": "r_emb1"}),
+                CanonicalMessage(
+                    id="m2", role="assistant", blocks=[TextBlock(text="a1")], metadata={"runId": "r_emb2"}
+                ),
+            ],
+        )
+        assert len(await msg_adapter.get_recent_messages("c1", limit=5, before_seq=2)) == 1
+        assert len(await msg_adapter.get_messages("c1", after_seq=1, limit=5)) == 1
+
+        emb = EmbeddedJsonAuditStore(
+            sp,
+            table=msg_tbl,
+            json_column="evidence",
+            nested_key=None,
+            user_id_column="user_id",
+            owner_codec=int,
+            legacy_guard_source_aliases={"legacy_d3": "decision_model"},
+        )
+        await emb.record_turn_audit(
+            TurnAuditRecord(
+                run_id="r_emb1",
+                conversation_uid="c1",
+                user_id="7",
+                mode="data",
+                status="succeeded",
+                guard_source="decision_model",
+            )
+        )
+        async with engine.begin() as conn:
+            await conn.execute(
+                msg_tbl.update()
+                .where(msg_tbl.c.run_id == "r_emb1")
+                .values(
+                    evidence={
+                        "runId": "r_emb1",
+                        "conversationUid": "c1",
+                        "userId": "7",
+                        "mode": "data",
+                        "status": "succeeded",
+                        "guardSource": "legacy_d3",
+                        "phase": "unknown_phase",
+                    }
+                )
+            )
+        emb_list = await emb.list_turn_audits(user_id=7, conversation_uid="c1", mode="data", status="succeeded")
+        assert len(emb_list) == 1 and emb_list[0].guard_source == "decision_model" and emb_list[0].phase is None
+    finally:
+        await engine.dispose()
 
 
 async def test_sqlalchemy_stores_full_branches_and_session_helpers() -> None:

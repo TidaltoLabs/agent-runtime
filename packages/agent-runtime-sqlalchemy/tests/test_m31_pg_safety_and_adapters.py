@@ -365,13 +365,12 @@ async def test_bound_session_savepoint_and_conversation_contracts() -> None:
     await engine.dispose()
 
 
-async def test_mapped_task_ledger_artifact_uid_fail_closed_and_empty_owner(
+async def test_mapped_task_ledger_flat_artifact_uid_fail_closed_and_compat(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """验证扁平模式缺 artifact_uid 默认抛错、兼容开关放行告警与空串 owner_id 写路径防崩。"""
+    """验证扁平模式缺 artifact_uid 默认抛错、兼容开关放行告警与现代扁平表读写。"""
     engine = create_async_engine("sqlite+aiosqlite:///:memory:")
     md = MetaData()
-    # 无 artifact_uid 列的扁平产物表
     task_legacy = Table(
         "t_legacy_flat",
         md,
@@ -390,7 +389,6 @@ async def test_mapped_task_ledger_artifact_uid_fail_closed_and_empty_owner(
         Column("created_at", DateTime(timezone=True), nullable=False),
         Column("updated_at", DateTime(timezone=True), nullable=False),
     )
-    # 带 artifact_uid 列的扁平产物表
     task_modern = Table(
         "t_modern_flat",
         md,
@@ -410,15 +408,6 @@ async def test_mapped_task_ledger_artifact_uid_fail_closed_and_empty_owner(
         Column("created_at", DateTime(timezone=True), nullable=False),
         Column("updated_at", DateTime(timezone=True), nullable=False),
     )
-    tool_int_owner = Table(
-        "t_tool_int_owner",
-        md,
-        Column("id", Integer, primary_key=True, autoincrement=True),
-        Column("run_id", String(64), nullable=False),
-        Column("mode", String(32), nullable=False),
-        Column("tool_name", String(64), nullable=False),
-        Column("user_id", Integer, nullable=True),
-    )
     async with engine.begin() as conn:
         await conn.run_sync(md.create_all)
 
@@ -429,124 +418,90 @@ async def test_mapped_task_ledger_artifact_uid_fail_closed_and_empty_owner(
         size_bytes=5,
         storage_key="k/a.txt",
     )
-
-    # 1. 默认 Fail-Closed：create_task / complete_task / _row_to_task 均拒伪造
-    strict_ledger = MappedSqlTaskLedgerStore(engine, TableMappingSpec(table=task_legacy, owner_codec=int))
-    with pytest.raises(ValueError, match="artifact_uid"):
+    try:
+        # 1. 默认 Fail-Closed：create_task / complete_task / get_task 均拒伪造
+        strict_ledger = MappedSqlTaskLedgerStore(engine, TableMappingSpec(table=task_legacy, owner_codec=int))
+        with pytest.raises(ValueError, match="artifact_uid"):
+            await strict_ledger.create_task(
+                AsyncTaskRecord(
+                    task_uid="tsk_no_art_col", task_type="pdf", title="t", status="succeeded", artifact=art
+                )
+            )
         await strict_ledger.create_task(
             AsyncTaskRecord(
-                task_uid="tsk_no_art_col",
+                task_uid="tsk_blank_owner",
                 task_type="pdf",
                 title="t",
+                status="queued",
+                owner_id="   ",  # 空串/空白必须归一化为 None，不触发 int("   ") 崩溃
+            )
+        )
+        loaded_blank = await strict_ledger.get_task("tsk_blank_owner")
+        assert loaded_blank is not None and loaded_blank.owner_id is None
+        with pytest.raises(ValueError, match="artifact_uid"):
+            await strict_ledger.complete_task("tsk_blank_owner", artifact=art)
+
+        now = datetime.now(timezone.utc)
+        async with engine.begin() as conn:
+            await conn.execute(
+                task_legacy.insert().values(
+                    task_uid="tsk_raw_legacy",
+                    task_type="pdf",
+                    title="legacy",
+                    status="succeeded",
+                    storage_key="legacy/a.txt",
+                    created_at=now,
+                    updated_at=now,
+                )
+            )
+        with pytest.raises(ValueError, match="artifact_uid"):
+            await strict_ledger.get_task("tsk_raw_legacy")
+
+        # 2. 显式开启 allow_legacy_task_uid_artifact_fallback=True 放行并记录 warning
+        compat_ledger = MappedSqlTaskLedgerStore(
+            engine,
+            TableMappingSpec(table=task_legacy, owner_codec=int),
+            allow_legacy_task_uid_artifact_fallback=True,
+        )
+        with caplog.at_level(logging.WARNING):
+            compat_row = await compat_ledger.get_task("tsk_raw_legacy")
+        assert compat_row is not None and compat_row.artifact is not None
+        assert compat_row.artifact.artifact_uid == "tsk_raw_legacy"
+        assert any("artifact_uid" in rec.message for rec in caplog.records)
+
+        # 3. 现代扁平表在 create_task 即写入全部扁平列并真实回读（owner_id=0 不丢）
+        modern_ledger = MappedSqlTaskLedgerStore(engine, TableMappingSpec(table=task_modern, owner_codec=int))
+        created_modern = await modern_ledger.create_task(
+            AsyncTaskRecord(
+                task_uid="tsk_modern_1",
+                task_type="pdf",
+                title="modern",
                 status="succeeded",
+                owner_id="0",
                 artifact=art,
             )
         )
-    await strict_ledger.create_task(
-        AsyncTaskRecord(
-            task_uid="tsk_blank_owner",
-            task_type="pdf",
-            title="t",
-            status="queued",
-            owner_id="   ",  # 空串/空白必须归一化为 None，不触发 int("   ") 崩溃
-        )
+        assert created_modern.owner_id == "0"
+        assert created_modern.artifact is not None
+        assert created_modern.artifact.artifact_uid == "real_art_999"
+        assert created_modern.artifact.storage_key == "k/a.txt"
+    finally:
+        await engine.dispose()
+
+
+async def test_mapped_tool_audit_blank_owner_dedupe_and_json_artifact_keep() -> None:
+    """验证空串 user_id 写路径防崩、批内按 audit_uid 去重及 JSON 列 artifact 防覆写。"""
+    engine = create_async_engine("sqlite+aiosqlite:///:memory:")
+    md = MetaData()
+    tool_int_owner = Table(
+        "t_tool_int_owner",
+        md,
+        Column("id", Integer, primary_key=True, autoincrement=True),
+        Column("run_id", String(64), nullable=False),
+        Column("mode", String(32), nullable=False),
+        Column("tool_name", String(64), nullable=False),
+        Column("user_id", Integer, nullable=True),
     )
-    loaded_blank = await strict_ledger.get_task("tsk_blank_owner")
-    assert loaded_blank is not None and loaded_blank.owner_id is None
-    with pytest.raises(ValueError, match="artifact_uid"):
-        await strict_ledger.complete_task("tsk_blank_owner", artifact=art)
-
-    # 直接写入一行含 storage_key 的存量记录，严格读取必须抛 ValueError
-    now = datetime.now(timezone.utc)
-    async with engine.begin() as conn:
-        await conn.execute(
-            task_legacy.insert().values(
-                task_uid="tsk_raw_legacy",
-                task_type="pdf",
-                title="legacy",
-                status="succeeded",
-                storage_key="legacy/a.txt",
-                created_at=now,
-                updated_at=now,
-            )
-        )
-    with pytest.raises(ValueError, match="artifact_uid"):
-        await strict_ledger.get_task("tsk_raw_legacy")
-
-    # 2. 显式开启 allow_legacy_task_uid_artifact_fallback=True 放行并记录 warning
-    compat_ledger = MappedSqlTaskLedgerStore(
-        engine,
-        TableMappingSpec(table=task_legacy, owner_codec=int),
-        allow_legacy_task_uid_artifact_fallback=True,
-    )
-    with caplog.at_level(logging.WARNING):
-        compat_row = await compat_ledger.get_task("tsk_raw_legacy")
-    assert compat_row is not None and compat_row.artifact is not None
-    assert compat_row.artifact.artifact_uid == "tsk_raw_legacy"
-    assert any("artifact_uid" in rec.message for rec in caplog.records)
-
-    # 3. 现代扁平表在 create_task 即写入全部扁平列并真实回读（owner_id=0 不丢）
-    modern_ledger = MappedSqlTaskLedgerStore(engine, TableMappingSpec(table=task_modern, owner_codec=int))
-    created_modern = await modern_ledger.create_task(
-        AsyncTaskRecord(
-            task_uid="tsk_modern_1",
-            task_type="pdf",
-            title="modern",
-            status="succeeded",
-            owner_id="0",
-            artifact=art,
-        )
-    )
-    assert created_modern.owner_id == "0"
-    assert created_modern.artifact is not None
-    assert created_modern.artifact.artifact_uid == "real_art_999"
-    assert created_modern.artifact.storage_key == "k/a.txt"
-
-    # 4. MappedSqlToolAuditStore 空串 user_id 不触发 int("") 崩溃 & 批内按 audit_uid 去重
-    tool_store = MappedSqlToolAuditStore(engine, TableMappingSpec(table=tool_int_owner, owner_codec=int))
-    await tool_store.record_tool_audit(
-        ToolAuditRecord(
-            audit_uid="aud_empty_uid",
-            run_id="r_e",
-            conversation_uid="c_e",
-            user_id="  ",
-            mode="default",
-            tool_name="sql",
-            status="ok",
-            ok=True,
-        )
-    )
-    async with engine.connect() as conn:
-        raw_user = (await conn.execute(select(tool_int_owner.c.user_id))).scalar_one()
-    assert raw_user is None
-
-    dedup_batch = await tool_store.record_tool_audits_batch(
-        [
-            ToolAuditRecord(
-                audit_uid="m_dup",
-                run_id="r_d",
-                conversation_uid="c_e",
-                user_id="7",
-                mode="default",
-                tool_name="old_name",
-                status="ok",
-                ok=True,
-            ),
-            ToolAuditRecord(
-                audit_uid="m_dup",
-                run_id="r_d",
-                conversation_uid="c_e",
-                user_id="7",
-                mode="default",
-                tool_name="new_name",
-                status="ok",
-                ok=True,
-            ),
-        ]
-    )
-    assert len(dedup_batch) == 1 and dedup_batch[0].tool_name == "new_name"
-
-    # 5. JSON 列模式下空白 artifact_uid 拒写，且 complete_task(artifact=None) 不覆写既有非空 artifact
     task_json = Table(
         "t_json_art",
         md,
@@ -560,30 +515,76 @@ async def test_mapped_task_ledger_artifact_uid_fail_closed_and_empty_owner(
     )
     async with engine.begin() as conn:
         await conn.run_sync(md.create_all)
-    json_ledger = MappedSqlTaskLedgerStore(engine, TableMappingSpec(table=task_json))
-    with pytest.raises(ValueError, match="artifact_uid"):
-        await json_ledger.create_task(
-            AsyncTaskRecord(
-                task_uid="tsk_blank_art",
-                task_type="pdf",
-                title="t",
-                status="queued",
-                artifact=art.model_copy(update={"artifact_uid": "   "}),
+
+    art = ArtifactRef(
+        artifact_uid="real_art_999",
+        filename="a.txt",
+        mime_type="text/plain",
+        size_bytes=5,
+        storage_key="k/a.txt",
+    )
+    try:
+        tool_store = MappedSqlToolAuditStore(engine, TableMappingSpec(table=tool_int_owner, owner_codec=int))
+        await tool_store.record_tool_audit(
+            ToolAuditRecord(
+                audit_uid="aud_empty_uid",
+                run_id="r_e",
+                conversation_uid="c_e",
+                user_id="  ",
+                mode="default",
+                tool_name="sql",
+                status="ok",
+                ok=True,
             )
         )
-    await json_ledger.create_task(
-        AsyncTaskRecord(
-            task_uid="tsk_keep_art",
-            task_type="pdf",
-            title="keep",
-            status="running",
-            artifact=art,
-        )
-    )
-    kept_done = await json_ledger.complete_task("tsk_keep_art", artifact=None)
-    assert kept_done.artifact is not None and kept_done.artifact.artifact_uid == "real_art_999"
+        async with engine.connect() as conn:
+            raw_user = (await conn.execute(select(tool_int_owner.c.user_id))).scalar_one()
+        assert raw_user is None
 
-    await engine.dispose()
+        dedup_batch = await tool_store.record_tool_audits_batch(
+            [
+                ToolAuditRecord(
+                    audit_uid="m_dup",
+                    run_id="r_d",
+                    conversation_uid="c_e",
+                    user_id="7",
+                    mode="default",
+                    tool_name="old_name",
+                    status="ok",
+                    ok=True,
+                ),
+                ToolAuditRecord(
+                    audit_uid="m_dup",
+                    run_id="r_d",
+                    conversation_uid="c_e",
+                    user_id="7",
+                    mode="default",
+                    tool_name="new_name",
+                    status="ok",
+                    ok=True,
+                ),
+            ]
+        )
+        assert len(dedup_batch) == 1 and dedup_batch[0].tool_name == "new_name"
+
+        json_ledger = MappedSqlTaskLedgerStore(engine, TableMappingSpec(table=task_json))
+        with pytest.raises(ValueError, match="artifact_uid"):
+            await json_ledger.create_task(
+                AsyncTaskRecord(
+                    task_uid="tsk_blank_art",
+                    task_type="pdf",
+                    title="t",
+                    status="queued",
+                    artifact=art.model_copy(update={"artifact_uid": "   "}),
+                )
+            )
+        await json_ledger.create_task(
+            AsyncTaskRecord(task_uid="tsk_keep_art", task_type="pdf", title="keep", status="running", artifact=art)
+        )
+        kept_done = await json_ledger.complete_task("tsk_keep_art", artifact=None)
+        assert kept_done.artifact is not None and kept_done.artifact.artifact_uid == "real_art_999"
+    finally:
+        await engine.dispose()
 
 
 async def test_all_adapters_missing_filter_columns_fail_closed(
@@ -810,7 +811,7 @@ async def test_audit_store_tool_post_sanitizer_and_duplicate_batch_idempotency()
 async def test_embedded_json_600_other_tenant_no_starvation_and_warnings(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """验证 EmbeddedJsonAuditStore SQL 下推过滤在 600 条他租户干扰行下不饿死及未命中告警。"""
+    """验证 EmbeddedJsonAuditStore SQL 下推过滤在 600 条他租户干扰行下不饿死、双引号键转义及未命中告警。"""
     engine = create_async_engine("sqlite+aiosqlite:///:memory:")
     md = MetaData()
     msg_json = Table(
@@ -820,13 +821,6 @@ async def test_embedded_json_600_other_tenant_no_starvation_and_warnings(
         Column("run_id", String(64), nullable=False),
         Column("evidence", JSON, nullable=True),
         Column("created_at", DateTime(timezone=True), nullable=False),
-    )
-    msg_text = Table(
-        "emb_text_msg",
-        md,
-        Column("id", Integer, primary_key=True, autoincrement=True),
-        Column("run_id", String(64), nullable=False),
-        Column("evidence", Text, nullable=True),
     )
     conv_tbl = Table(
         "emb_conv",
@@ -844,6 +838,14 @@ async def test_embedded_json_600_other_tenant_no_starvation_and_warnings(
         Column("evidence", JSON, nullable=True),
         Column("created_at", DateTime(timezone=True), nullable=False),
     )
+    msg_quote = Table(
+        "emb_quote_msg",
+        md,
+        Column("id", Integer, primary_key=True, autoincrement=True),
+        Column("run_id", String(64), nullable=False),
+        Column("evidence", JSON, nullable=True),
+        Column("created_at", DateTime(timezone=True), nullable=False),
+    )
     async with engine.begin() as conn:
         await conn.run_sync(md.create_all)
         base_dt = datetime(2026, 1, 1, 0, 0, 0, tzinfo=timezone.utc)
@@ -854,7 +856,7 @@ async def test_embedded_json_600_other_tenant_no_starvation_and_warnings(
                     "turn_audit": {
                         "runId": "r_target",
                         "conversationUid": "c_target",
-                        "userId": 42,  # 故意存整型，验证兼容字符串过滤
+                        "userId": 42,
                         "mode": "data",
                         "status": "succeeded",
                     }
@@ -862,7 +864,6 @@ async def test_embedded_json_600_other_tenant_no_starvation_and_warnings(
                 "created_at": base_dt,
             }
         ]
-        # 追加 600 条更新的他租户记录，若未下推 SQL WHERE 必然被 LIMIT 500 饿死
         for i in range(600):
             rows.append(
                 {
@@ -880,50 +881,84 @@ async def test_embedded_json_600_other_tenant_no_starvation_and_warnings(
                 }
             )
         await conn.execute(msg_json.insert(), rows)
-
-    emb = EmbeddedJsonAuditStore(
-        engine,
-        table=msg_json,
-        json_column="evidence",
-        nested_key="turn_audit",
-        conversation_uid_column=None,
-        user_id_column=None,
-        mode_column=None,
-    )
-    found = await emb.list_turn_audits(
-        user_id="42",
-        conversation_uid="c_target",
-        mode="data",
-        status="succeeded",
-        limit=10,
-    )
-    assert len(found) == 1 and found[0].run_id == "r_target"
-
-    # 测试未命中目标行 warning + parent_join 缺 conversation_uid / 找不到父行 warning
-    pj = ParentJoinSpec(
-        parent_table=conv_tbl,
-        fk_column="conversation_id",
-        parent_pk_column="id",
-        conversation_uid_column="conversation_uid",
-        user_id_column="user_id",
-        owner_codec=int,
-    )
-    emb_pj = EmbeddedJsonAuditStore(engine, table=msg_pj, parent_join=pj)
-    with caplog.at_level(logging.WARNING):
-        await emb.record_turn_audit(
-            TurnAuditRecord(run_id="no_such_run", conversation_uid="c", user_id="42", status="succeeded")
+        await conn.execute(
+            msg_quote.insert().values(
+                run_id="r_quote",
+                evidence={
+                    'a"b': {
+                        "runId": "r_quote",
+                        "conversationUid": "c_q",
+                        "userId": "42",
+                        "mode": "data",
+                        "status": "succeeded",
+                    }
+                },
+                created_at=base_dt,
+            )
         )
-        await emb_pj.record_turn_audit(
-            TurnAuditRecord(run_id="r1", conversation_uid="  ", user_id="42", status="succeeded")
-        )
-        await emb_pj.record_turn_audit(
-            TurnAuditRecord(run_id="r1", conversation_uid="missing_conv", user_id="42", status="succeeded")
-        )
-    assert any("未命中目标消息行" in r.message for r in caplog.records)
-    assert any("缺少 conversation_uid" in r.message for r in caplog.records)
-    assert any("未找到父会话记录" in r.message for r in caplog.records)
 
-    # 验证 SQLite 下布尔 false/true 不撞 '0'/'1'、空串 runId 被排除、0/"0" 匹配、nested_key=None 与 TypeDecorator
+    try:
+        emb = EmbeddedJsonAuditStore(
+            engine,
+            table=msg_json,
+            json_column="evidence",
+            nested_key="turn_audit",
+            conversation_uid_column=None,
+            user_id_column=None,
+            mode_column=None,
+        )
+        found = await emb.list_turn_audits(
+            user_id="42", conversation_uid="c_target", mode="data", status="succeeded", limit=10
+        )
+        assert len(found) == 1 and found[0].run_id == "r_target"
+
+        # 含双引号的 nested_key 在 SQLite 下必须安全转义并命中
+        emb_quote = EmbeddedJsonAuditStore(
+            engine,
+            table=msg_quote,
+            json_column="evidence",
+            nested_key='a"b',
+            conversation_uid_column=None,
+            user_id_column=None,
+            mode_column=None,
+        )
+        q_found = await emb_quote.list_turn_audits(
+            user_id="42", conversation_uid="c_q", mode="data", status="succeeded", limit=10
+        )
+        assert len(q_found) == 1 and q_found[0].run_id == "r_quote"
+
+        pj = ParentJoinSpec(
+            parent_table=conv_tbl,
+            fk_column="conversation_id",
+            parent_pk_column="id",
+            conversation_uid_column="conversation_uid",
+            user_id_column="user_id",
+            owner_codec=int,
+        )
+        emb_pj = EmbeddedJsonAuditStore(engine, table=msg_pj, parent_join=pj)
+        with caplog.at_level(logging.WARNING):
+            await emb.record_turn_audit(
+                TurnAuditRecord(run_id="no_such_run", conversation_uid="c", user_id="42", status="succeeded")
+            )
+            await emb_pj.record_turn_audit(
+                TurnAuditRecord(run_id="r1", conversation_uid="  ", user_id="42", status="succeeded")
+            )
+            await emb_pj.record_turn_audit(
+                TurnAuditRecord(run_id="r1", conversation_uid="missing_conv", user_id="42", status="succeeded")
+            )
+            await emb_pj.record_turn_audit(
+                TurnAuditRecord(run_id="r1", conversation_uid="c_x", user_id="not-an-int", status="succeeded")
+            )
+        assert any("未命中目标消息行" in r.message for r in caplog.records)
+        assert any("缺少 conversation_uid" in r.message for r in caplog.records)
+        assert any("未找到父会话记录" in r.message for r in caplog.records)
+        assert any("无法按 parent_join.owner_codec 编码" in r.message for r in caplog.records)
+    finally:
+        await engine.dispose()
+
+
+async def test_embedded_json_bool_blank_wrapped_type_and_non_json_fail_closed() -> None:
+    """验证 SQLite 布尔 false/true 不撞 '0'/'1'、空串 runId 排除、nested_key=None、TypeDecorator 及非 JSON 列。"""
     from sqlalchemy.types import TypeDecorator
 
     class _OuterJson(TypeDecorator[Any]):
@@ -934,6 +969,15 @@ async def test_embedded_json_600_other_tenant_no_starvation_and_warnings(
         impl = _OuterJson  # type: ignore[assignment]
         cache_ok = True
 
+    engine = create_async_engine("sqlite+aiosqlite:///:memory:")
+    md = MetaData()
+    msg_text = Table(
+        "emb_text_msg",
+        md,
+        Column("id", Integer, primary_key=True, autoincrement=True),
+        Column("run_id", String(64), nullable=False),
+        Column("evidence", Text, nullable=True),
+    )
     msg_edge = Table(
         "emb_edge_msg",
         md,
@@ -1003,46 +1047,53 @@ async def test_embedded_json_600_other_tenant_no_starvation_and_warnings(
                     },
                     "created_at": ed_dt + timedelta(seconds=4),
                 },
+                {
+                    "run_id": "r_arr_uid",
+                    "evidence": {
+                        "runId": "r_arr_uid",
+                        "conversationUid": "c_edge",
+                        "userId": ["a"],
+                        "mode": "data",
+                        "status": "succeeded",
+                    },
+                    "created_at": ed_dt + timedelta(seconds=5),
+                },
             ],
         )
-    emb_flat = EmbeddedJsonAuditStore(
-        engine,
-        table=msg_edge,
-        json_column="evidence",
-        nested_key=None,
-        conversation_uid_column=None,
-        user_id_column=None,
-        mode_column=None,
-    )
-    matched_zero = await emb_flat.list_turn_audits(user_id="0", mode="data", status="succeeded")
-    assert {r.run_id for r in matched_zero} == {"r_int0", "r_str0"}
-    assert await emb_flat.list_turn_audits(user_id="1", mode="data", status="succeeded") == []
-    all_valid = await emb_flat.list_turn_audits(limit=20)
-    assert {r.run_id for r in all_valid} == {"r_int0", "r_str0"}
 
-    # parent_join 下不可编码 user_id 写入必须 Fail-Closed 跳过并打 warning
-    with caplog.at_level(logging.WARNING):
-        await emb_pj.record_turn_audit(
-            TurnAuditRecord(run_id="r1", conversation_uid="c_x", user_id="not-an-int", status="succeeded")
+    try:
+        emb_flat = EmbeddedJsonAuditStore(
+            engine,
+            table=msg_edge,
+            json_column="evidence",
+            nested_key=None,
+            conversation_uid_column=None,
+            user_id_column=None,
+            mode_column=None,
         )
-    assert any("无法按 parent_join.owner_codec 编码" in r.message for r in caplog.records)
+        matched_zero = await emb_flat.list_turn_audits(user_id="0", mode="data", status="succeeded")
+        assert {r.run_id for r in matched_zero} == {"r_int0", "r_str0"}
+        assert await emb_flat.list_turn_audits(user_id="1", mode="data", status="succeeded") == []
+        # SQLite 下非标量数组 ["a"] 不得误匹配字符串 '["a"]'
+        assert await emb_flat.list_turn_audits(user_id='["a"]', mode="data", status="succeeded") == []
+        all_valid = await emb_flat.list_turn_audits(limit=20)
+        assert {r.run_id for r in all_valid} == {"r_int0", "r_str0", "r_arr_uid"}
 
-    # 非 JSON 列且无映射列时 Fail-Closed 返回 []
-    emb_text = EmbeddedJsonAuditStore(
-        engine,
-        table=msg_text,
-        json_column="evidence",
-        conversation_uid_column=None,
-        user_id_column=None,
-        mode_column=None,
-        created_at_column=None,
-    )
-    assert await emb_text.list_turn_audits(user_id="42") == []
-    assert await emb_text.list_turn_audits(conversation_uid="c1") == []
-    assert await emb_text.list_turn_audits(mode="data") == []
-    assert await emb_text.list_turn_audits(status="succeeded") == []
-
-    await engine.dispose()
+        emb_text = EmbeddedJsonAuditStore(
+            engine,
+            table=msg_text,
+            json_column="evidence",
+            conversation_uid_column=None,
+            user_id_column=None,
+            mode_column=None,
+            created_at_column=None,
+        )
+        assert await emb_text.list_turn_audits(user_id="42") == []
+        assert await emb_text.list_turn_audits(conversation_uid="c1") == []
+        assert await emb_text.list_turn_audits(mode="data") == []
+        assert await emb_text.list_turn_audits(status="succeeded") == []
+    finally:
+        await engine.dispose()
 
 
 async def test_message_codec_adapter_owner_isolation_and_fail_closed() -> None:
@@ -1183,6 +1234,65 @@ async def test_message_codec_adapter_owner_isolation_and_fail_closed() -> None:
         await null_adapter.append_messages("c_null", [sample_msg], user_id=101)
 
     await engine.dispose()
+
+
+async def test_message_codec_parent_join_strict_encoded_owner_check() -> None:
+    """回归：MessageCodecAdapter.parent_join 严禁以未编码 user_id 绕过属主校验。"""
+    engine = create_async_engine("sqlite+aiosqlite:///:memory:")
+    md = MetaData()
+    conv_tbl = Table(
+        "mc_strict_conv",
+        md,
+        Column("id", Integer, primary_key=True, autoincrement=True),
+        Column("conversation_uid", String(64), unique=True, nullable=False),
+        Column("user_id", Integer, nullable=False),
+    )
+    msg_tbl = Table(
+        "mc_strict_msg",
+        md,
+        Column("id", Integer, primary_key=True, autoincrement=True),
+        Column("conversation_uid", String(64), nullable=False),
+        Column("seq", Integer, nullable=False),
+        Column("role", String(16), nullable=False),
+        Column("content", String(128), nullable=False),
+    )
+    async with engine.begin() as conn:
+        await conn.run_sync(md.create_all)
+        # 外部 user_id="1" 经偏移编码 (+100) 后在 DB 中存为 101
+        await conn.execute(conv_tbl.insert().values(conversation_uid="c_shift", user_id=101))
+        await conn.execute(
+            msg_tbl.insert().values(conversation_uid="c_shift", seq=1, role="user", content="secret")
+        )
+    pj = ParentJoinSpec(
+        parent_table=conv_tbl,
+        fk_column="conversation_uid",
+        parent_pk_column="id",
+        conversation_uid_column="conversation_uid",
+        user_id_column="user_id",
+        owner_codec=lambda u: int(u) + 100,
+    )
+    adapter = MessageCodecAdapter(
+        engine,
+        table=msg_tbl,
+        row_to_message=lambda r: CanonicalMessage(
+            id=str(r["id"]), role=r["role"], blocks=[TextBlock(text=str(r["content"]))]
+        ),
+        message_to_row_values=lambda cid, m, seq: {
+            "conversation_uid": cid,
+            "seq": seq,
+            "role": m.role,
+            "content": m.plain_text(),
+        },
+        parent_join=pj,
+    )
+    try:
+        # 合法用户 "1" -> encoded=101 允许读取
+        assert len(await adapter.get_recent_messages("c_shift", user_id="1")) == 1
+        # 攻击者传入未编码值 "101" -> encoded=201 != 101，必须拒绝
+        with pytest.raises(ConversationAccessError):
+            await adapter.get_recent_messages("c_shift", user_id="101")
+    finally:
+        await engine.dispose()
 
 
 def test_src_files_under_800_loc_and_pep420_namespace() -> None:

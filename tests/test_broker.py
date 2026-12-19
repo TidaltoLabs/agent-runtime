@@ -102,7 +102,7 @@ async def test_inmemory_broker_stream_resumption_and_busy_lock() -> None:
             payload=RunStartedPayload(seq=1, run_id=run_id, conversation_uid="c1", mode="default"),
         )
         yield SseEventFrame(event="content_delta", seq=2, payload=ContentDeltaPayload(seq=2, delta="part1 "))
-        await gate.wait()
+        await asyncio.wait_for(gate.wait(), timeout=5.0)
         yield SseEventFrame(event="content_delta", seq=3, payload=ContentDeltaPayload(seq=3, delta="part2"))
         yield SseEventFrame(event="done", seq=4, payload=DonePayload(seq=4, finish_reason="stop"))
 
@@ -153,7 +153,7 @@ async def test_inmemory_broker_cancel_and_shutdown() -> None:
         await asyncio.sleep(10)
 
     rid = await broker.start_run(conversation_uid="c_cancel", user_id="u1", runner_factory=hanging)
-    await started.wait()
+    await asyncio.wait_for(started.wait(), timeout=5.0)
     await asyncio.sleep(0.01)
     assert await broker.cancel_run(rid) is True
     frames = [f async for f in broker.subscribe(rid, after_seq=0)]
@@ -170,7 +170,7 @@ async def test_inmemory_broker_cancel_and_shutdown() -> None:
         yield SseEventFrame(event="done", seq=1, payload=DonePayload(seq=1, finish_reason="stop"))
 
     rid2 = await broker.start_run(conversation_uid="c_shut", user_id="u2", runner_factory=hanging2)
-    await started2.wait()
+    await asyncio.wait_for(started2.wait(), timeout=5.0)
     await broker.shutdown(grace_seconds=0.1)
     meta2 = await broker.get_meta(rid2)
     assert meta2 is not None and meta2.status in {"cancelled", "interrupted"}
@@ -191,7 +191,7 @@ async def test_redis_stream_broker_resumption_cancel_and_fallback() -> None:
             payload=RunStartedPayload(seq=1, run_id=run_id, conversation_uid="rc1", mode="default"),
         )
         yield SseEventFrame(event="content_delta", seq=2, payload=ContentDeltaPayload(seq=2, delta="alpha "))
-        await gate.wait()
+        await asyncio.wait_for(gate.wait(), timeout=5.0)
         yield SseEventFrame(event="content_delta", seq=3, payload=ContentDeltaPayload(seq=3, delta="beta"))
         yield SseEventFrame(event="done", seq=4, payload=DonePayload(seq=4, finish_reason="stop"))
 
@@ -226,7 +226,7 @@ async def test_redis_stream_broker_resumption_cancel_and_fallback() -> None:
         await asyncio.sleep(5)
 
     rid_c = await broker.start_run(conversation_uid="rc2", user_id="42", runner_factory=slow_runner)
-    await started_c.wait()
+    await asyncio.wait_for(started_c.wait(), timeout=5.0)
     await asyncio.sleep(0.01)
     assert await broker.cancel_run(rid_c) is True
     assert await broker.is_cancelled(rid_c) is True
@@ -287,7 +287,7 @@ async def test_v03_subscribe_sse_heartbeat_xread_and_deferred_conv_uid() -> None
             seq=1,
             payload=RunStartedPayload(seq=1, run_id=run_id, conversation_uid="conv_lazy", mode="default"),
         )
-        await gate.wait()
+        await asyncio.wait_for(gate.wait(), timeout=5.0)
         # 校验在活跃期间锁确实已按 run_started 绑定
         assert await broker.get_active_run_id("conv_lazy") == run_id
         yield SseEventFrame(event="done", seq=2, payload=DonePayload(seq=2, finish_reason="stop"))
@@ -369,7 +369,7 @@ async def test_m21_lazy_provider_no_lockin_metadata_ttl_and_owner_cancel() -> No
     async def runner_redis(run_id: str) -> AsyncIterator[SseEventFrame]:
         _ = run_id
         yield SseEventFrame(event="content_delta", seq=1, payload=ContentDeltaPayload(seq=1, delta="redis-ok"))
-        await slow_gate.wait()
+        await asyncio.wait_for(slow_gate.wait(), timeout=5.0)
         yield SseEventFrame(event="done", seq=2, payload=DonePayload(seq=2, finish_reason="stop"))
 
     rid_rd = await broker.start_run(
@@ -418,7 +418,7 @@ async def test_m21_lazy_provider_no_lockin_metadata_ttl_and_owner_cancel() -> No
     async def runner_only(run_id: str) -> AsyncIterator[SseEventFrame]:
         _ = run_id
         yield SseEventFrame(event="content_delta", seq=1, payload=ContentDeltaPayload(seq=1, delta="h"))
-        await gate_m.wait()
+        await asyncio.wait_for(gate_m.wait(), timeout=5.0)
 
     m_rid = await mem_broker.start_run(
         conversation_uid="mc1",

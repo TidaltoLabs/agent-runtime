@@ -192,7 +192,7 @@ async def test_async_job_manager_file_backed_delivery_and_double_cleanup(tmp_pat
         ctx=_dummy_ctx(),
     )
     final2 = await mgr2.wait_for(rec2.task_uid)
-    await cancel_gate.wait()
+    await asyncio.wait_for(cancel_gate.wait(), timeout=5.0)
     assert final2 is not None and final2.status == "cancelled"
     assert not race_file.exists()
     assert len(deleted_keys) == 1  # 已入库的孤儿对象已被原子清除

@@ -55,11 +55,11 @@ jobs:
         with:
           python-version: ${{ matrix.python-version }}
       - run: uv sync --all-packages --all-extras
-      - run: uv run --extra dev pytest -q
+      - run: uv run --extra dev pytest -m "not infra" -q
       - working-directory: packages/agent-runtime-sqlalchemy
-        run: uv run --extra dev pytest -q
+        run: uv run --extra dev pytest -m "not infra" -q
       - working-directory: packages/agent-runtime-fastapi
-        run: uv run --extra dev pytest -q
+        run: uv run --extra dev pytest -m "not infra" -q
 
   coverage-and-isolation:
     name: Coverage (>=85%) & Tableless Isolation Smoke
@@ -72,15 +72,57 @@ jobs:
           python-version: '3.12'
       - run: uv sync --all-packages --all-extras
       - name: Coverage tidaltolabs-agent-runtime
-        run: uv run --extra dev pytest --cov=tidaltolabs.agent_runtime --cov-report=term-missing --cov-fail-under=85 -q
+        run: uv run --extra dev pytest -m "not infra" --cov=tidaltolabs.agent_runtime --cov-report=term-missing --cov-fail-under=85 -q
       - name: Coverage tidaltolabs-agent-runtime-sqlalchemy
         working-directory: packages/agent-runtime-sqlalchemy
-        run: uv run --extra dev pytest --cov=tidaltolabs.agent_runtime_sqlalchemy --cov-report=term-missing --cov-fail-under=85 -q
+        run: uv run --extra dev pytest -m "not infra" --cov=tidaltolabs.agent_runtime_sqlalchemy --cov-report=term-missing --cov-fail-under=85 -q
       - name: Coverage tidaltolabs-agent-runtime-fastapi
         working-directory: packages/agent-runtime-fastapi
-        run: uv run --extra dev pytest --cov=tidaltolabs.agent_runtime_fastapi --cov-report=term-missing --cov-fail-under=85 -q
+        run: uv run --extra dev pytest -m "not infra" --cov=tidaltolabs.agent_runtime_fastapi --cov-report=term-missing --cov-fail-under=85 -q
       - name: Tableless microkernel isolation smoke (no sqlalchemy/fastapi)
         run: |
           uv build --out-dir dist-smoke
           WHEEL_PATH=$(ls dist-smoke/tidaltolabs_agent_runtime-*.whl | head -n 1)
           uv run --isolated --no-project --refresh --with "$WHEEL_PATH" python -c "import sys; import tidaltolabs.agent_runtime as pkg; assert 'sqlalchemy' not in sys.modules and 'fastapi' not in sys.modules; print(pkg.TurnLifecycleCoordinator, pkg.__version__)"
+
+  infra-tests:
+    name: Infra Tests (Redis 7 & PostgreSQL 16)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    services:
+      redis:
+        image: redis:7-alpine
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 10
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: agent_test
+          POSTGRES_PASSWORD: agent_test
+          POSTGRES_DB: agent_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U agent_test -d agent_test"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 10
+    env:
+      TEST_REDIS_URL: redis://127.0.0.1:6379/0
+      TEST_POSTGRES_URL: postgresql+asyncpg://agent_test:agent_test@127.0.0.1:5432/agent_test
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        with:
+          python-version: '3.12'
+      - run: uv sync --all-packages --all-extras
+      - name: Run real Redis 7 tests
+        run: uv run --extra dev pytest -m infra -v
+      - name: Run real PostgreSQL 16 tests
+        working-directory: packages/agent-runtime-sqlalchemy
+        run: uv run --extra dev pytest -m infra -v

@@ -382,7 +382,7 @@ async def test_async_job_manager_semaphore_queued_and_dual_pod_recovery() -> Non
             _progress: Callable[[str, int, str], Awaitable[None]],
         ) -> ArtifactResult:
             self._entered.set()
-            await self._gate.wait()
+            await asyncio.wait_for(self._gate.wait(), timeout=5.0)
             return ArtifactResult(filename="ok.txt", mime_type="text/plain", content=b"ok")
 
     dummy_llm = _make_llm(lambda _req: httpx.Response(200))
@@ -406,7 +406,7 @@ async def test_async_job_manager_semaphore_queued_and_dual_pod_recovery() -> Non
     )
 
     t_a1 = await pod_a.submit(handler=_GateExec(entered_a1, gate_a1), task_type="g", title="A1", payload={}, ctx=ctx_a)
-    await entered_a1.wait()
+    await asyncio.wait_for(entered_a1.wait(), timeout=5.0)
     t_a2 = await pod_a.submit(
         handler=_GateExec(asyncio.Event(), asyncio.Event()),
         task_type="g",
@@ -422,7 +422,7 @@ async def test_async_job_manager_semaphore_queued_and_dual_pod_recovery() -> Non
     assert a2_rec.owner_id == "alice" and a2_rec.worker_id == "pod-a"
 
     t_b1 = await pod_b.submit(handler=_GateExec(entered_b1, gate_b1), task_type="g", title="B1", payload={}, ctx=ctx_b)
-    await entered_b1.wait()
+    await asyncio.wait_for(entered_b1.wait(), timeout=5.0)
 
     # Pod-A 停机仅回收 pod-a 任务为 interrupted，Pod-B 的运行中任务不受影响
     await pod_a.shutdown(grace_seconds=0.05)
@@ -584,7 +584,7 @@ async def test_redis_brokers_fault_injection_hash_expiry_throttle_and_bytes() ->
         yield SseEventFrame(event="done", seq=2, payload=DonePayload(seq=2, finish_reason="stop"))
 
     rid = await broker.start_run(conversation_uid="c_r", user_id="u1", runner_factory=_slow_runner)
-    await started.wait()
+    await asyncio.wait_for(started.wait(), timeout=5.0)
     assert fake.last_xadd_kwargs["maxlen"] == 1234
 
     # 200ms 本地节流：连续 5 次 is_cancelled 只访问一次 Redis
@@ -633,7 +633,7 @@ async def test_m03_review_fixes_ownership_concurrency_and_incomplete_audit(tmp_p
             seq=1,
             payload=RunStartedPayload(seq=1, run_id=_rid, conversation_uid="c_mem", mode="default"),
         )
-        await gate.wait()
+        await asyncio.wait_for(gate.wait(), timeout=5.0)
 
     m_rid = await broker.start_run(conversation_uid="c_mem", user_id="u1", runner_factory=_hang)
     await asyncio.sleep(0.02)
@@ -852,17 +852,10 @@ async def test_b6_runtime_rc_fixes(tmp_path: Path) -> None:
     await dummy_llm.aclose()
 
 
-async def test_b6_r2_runtime_atomic_lua_mode_check_and_cleanup(tmp_path: Any) -> None:
-    """验证 b6-r2：Lua 原子发布不丢 done、未启动单终态、selectedOptionId=null、模式前检、孤儿异常清理与列宽对齐。"""
+async def test_b6_r2_redis_legacy_pop_atomic_lua_and_cancel_race() -> None:
+    """验证 b6-r2：Redis<6.2 GETDEL 降级、Lua 原子发布不丢 done 与未启动并发取消单终态。"""
     import asyncio
-    from datetime import datetime, timezone
 
-    from tidaltolabs.agent_core import (
-        AgentRuntimeApp,
-        ArtifactResult,
-        ModeSpec,
-    )
-    from tidaltolabs.agent_llm import LlmRouter
     from tidaltolabs.agent_protocol import (
         ContentDeltaPayload,
         DonePayload,
@@ -870,20 +863,12 @@ async def test_b6_r2_runtime_atomic_lua_mode_check_and_cleanup(tmp_path: Any) ->
     )
 
     from tidaltolabs.agent_runtime import (
-        AsyncJobManager,
-        InMemoryConversationStore,
         InMemoryRunBroker,
-        InMemoryScheduleStore,
-        InMemoryTaskLedgerStore,
-        LocalFsArtifactStore,
         RedisDispatchPayloadStore,
         RedisStreamBroker,
-        ScheduledJobRecord,
-        TurnLifecycleCoordinator,
-        sanitize_turn_audit,
     )
 
-    # 2. RedisDispatchPayloadStore.pop 兼容 Redis<6.2 GETDEL 报错自动降级 Lua 与坏 JSON 容错
+    # RedisDispatchPayloadStore.pop 兼容 Redis<6.2 GETDEL 报错自动降级 Lua 与坏 JSON 容错
     class _LegacyRedis:
         def __init__(self) -> None:
             self.kv: dict[str, str] = {}
@@ -905,7 +890,7 @@ async def test_b6_r2_runtime_atomic_lua_mode_check_and_cleanup(tmp_path: Any) ->
     await leg_cli.set("agent:dispatch_payload:t_bad", "{broken-json")
     assert await dp_store.pop("t_bad") is None
 
-    # 3. RedisStreamBroker 原子 Lua 发布（register_script 路径）并发不丢 done
+    # RedisStreamBroker 原子 Lua 发布（register_script 路径）并发不丢 done
     class _AtomicLuaFakeRedis:
         def __init__(self) -> None:
             self.strings: dict[str, str] = {}
@@ -982,13 +967,12 @@ async def test_b6_r2_runtime_atomic_lua_mode_check_and_cleanup(tmp_path: Any) ->
     gate = asyncio.Event()
 
     async def _holding_runner(rid: str) -> Any:
-        await gate.wait()
+        await asyncio.wait_for(gate.wait(), timeout=5.0)
         yield SseEventFrame(event="content_delta", seq=1, payload=ContentDeltaPayload(seq=1, delta="ok"))
         yield SseEventFrame(event="done", seq=2, payload=DonePayload(seq=2, finish_reason="stop"))
 
     rid_a = await r_broker.start_run(conversation_uid="c_lua", user_id="u1", runner_factory=_holding_runner)
     await asyncio.sleep(0.01)
-    # 并发向同一 run_id 发布与释放
     await r_broker.publish(
         rid_a, SseEventFrame(event="content_delta", seq=1, payload=ContentDeltaPayload(seq=1, delta="pre"))
     )
@@ -1010,7 +994,30 @@ async def test_b6_r2_runtime_atomic_lua_mode_check_and_cleanup(tmp_path: Any) ->
     frames_m = [f async for f in mem_broker.subscribe(rid_m)]
     assert sum(1 for f in frames_m if f.event == "error") == 1
 
-    # 4. service.start_turn 前置模式校验不写入脏会话
+
+async def test_b6_r2_mode_precheck_orphan_cleanup_schedule_owner_and_audit_widths(tmp_path: Any) -> None:
+    """验证 b6-r2：模式前检不写脏会话、孤儿产物清理、定时任务跨属主拒写与审计列宽截断。"""
+    from datetime import datetime, timezone
+
+    from tidaltolabs.agent_core import (
+        AgentRuntimeApp,
+        ArtifactResult,
+        ModeSpec,
+    )
+    from tidaltolabs.agent_llm import LlmRouter
+
+    from tidaltolabs.agent_runtime import (
+        AsyncJobManager,
+        InMemoryConversationStore,
+        InMemoryRunBroker,
+        InMemoryScheduleStore,
+        InMemoryTaskLedgerStore,
+        LocalFsArtifactStore,
+        ScheduledJobRecord,
+        TurnLifecycleCoordinator,
+        sanitize_turn_audit,
+    )
+
     dummy_llm = LlmRouter.from_dict(
         {
             "providers": {"p": {"base_url": "http://mock/v1"}},
@@ -1027,76 +1034,78 @@ async def test_b6_r2_runtime_atomic_lua_mode_check_and_cleanup(tmp_path: Any) ->
         history=convs,
         broker=InMemoryRunBroker(),
     )
+
     try:
-        await coord.start_turn(
-            message="bad mode",
-            user_id="u1",
-            mode="nonexistent_mode",
-            conversation_uid="c_bad_mode",
+        try:
+            await coord.start_turn(
+                message="bad mode",
+                user_id="u1",
+                mode="nonexistent_mode",
+                conversation_uid="c_bad_mode",
+            )
+            raise AssertionError("expected CoreError")
+        except CoreError as exc:
+            assert exc.error_code == "MODE_NOT_FOUND"
+        assert await convs.get_conversation("c_bad_mode") is None
+
+        # AsyncJobManager complete_task 抛错时 finally 清理孤儿产物
+        class _ErrLedger(InMemoryTaskLedgerStore):
+            async def complete_task(self, task_uid: str, **kwargs: Any) -> Any:
+                raise RuntimeError("db failure")
+
+        class _TxtHandler:
+            task_kind = "txt_job"
+
+            async def run(self, task_uid: str, payload: dict[str, Any], ctx: Any, progress: Any) -> ArtifactResult:
+                return ArtifactResult(filename="should_delete.txt", mime_type="text/plain", content=b"leak")
+
+        err_ledger = _ErrLedger()
+        job_mgr = AsyncJobManager(
+            task_ledger=err_ledger,
+            artifacts=art_store,
+            conversations=convs,
+            broker=coord.broker,
         )
-        raise AssertionError("expected CoreError")
-    except CoreError as exc:
-        assert exc.error_code == "MODE_NOT_FOUND"
-    assert await convs.get_conversation("c_bad_mode") is None
+        ctx_j = app.create_context(user_id="u1", username="u1")
+        t_rec = await job_mgr.submit(handler=_TxtHandler(), task_type="txt_job", title="x", payload={}, ctx=ctx_j)
+        await job_mgr.wait_for(t_rec.task_uid)
+        assert list((tmp_path / "r2_arts").rglob("should_delete.txt")) == []
+        await job_mgr.shutdown(grace_seconds=0.05)
 
-    # 6. AsyncJobManager complete_task 抛错时 finally 清理孤儿产物
-    class _ErrLedger(InMemoryTaskLedgerStore):
-        async def complete_task(self, task_uid: str, **kwargs: Any) -> Any:
-            raise RuntimeError("db failure")
-
-    class _TxtHandler:
-        task_kind = "txt_job"
-
-        async def run(self, task_uid: str, payload: dict[str, Any], ctx: Any, progress: Any) -> ArtifactResult:
-            return ArtifactResult(filename="should_delete.txt", mime_type="text/plain", content=b"leak")
-
-    err_ledger = _ErrLedger()
-    job_mgr = AsyncJobManager(
-        task_ledger=err_ledger,
-        artifacts=art_store,
-        conversations=convs,
-        broker=coord.broker,
-    )
-    ctx_j = app.create_context(user_id="u1", username="u1")
-    t_rec = await job_mgr.submit(handler=_TxtHandler(), task_type="txt_job", title="x", payload={}, ctx=ctx_j)
-    await job_mgr.wait_for(t_rec.task_uid)
-    assert list((tmp_path / "r2_arts").rglob("should_delete.txt")) == []
-    await job_mgr.shutdown(grace_seconds=0.05)
-
-    # 7. ScheduleStore.upsert_job 禁止跨属主覆写 & audit 截断严格不超 PG 列宽
-    sched = InMemoryScheduleStore()
-    job1 = ScheduledJobRecord(
-        job_uid="j_owner",
-        name="job",
-        interval_seconds=60,
-        next_run_at=datetime.now(timezone.utc),
-        mode="default",
-        prompt="hi",
-        owner_id="u1",
-    )
-    await sched.upsert_job(job1)
-    try:
-        await sched.upsert_job(job1.model_copy(update={"owner_id": "u2"}))
-        raise AssertionError("expected PermissionError")
-    except PermissionError:
-        pass
-
-    ta = sanitize_turn_audit(
-        TurnAuditRecord(
-            run_id="r_a",
-            conversation_uid="c_a",
-            user_id="u1",
+        # ScheduleStore.upsert_job 禁止跨属主覆写 & audit 截断严格不超 PG 列宽
+        sched = InMemoryScheduleStore()
+        job1 = ScheduledJobRecord(
+            job_uid="j_owner",
+            name="job",
+            interval_seconds=60,
+            next_run_at=datetime.now(timezone.utc),
             mode="default",
-            status="failed",
-            guard_verdict="X" * 200,
-            fast_lane_route="Y" * 300,
-            error_code="E" * 300,
+            prompt="hi",
+            owner_id="u1",
         )
-    )
-    assert len(ta.guard_verdict or "") <= 64
-    assert len(ta.fast_lane_route or "") <= 128
-    assert len(ta.error_code or "") <= 128
+        await sched.upsert_job(job1)
+        try:
+            await sched.upsert_job(job1.model_copy(update={"owner_id": "u2"}))
+            raise AssertionError("expected PermissionError")
+        except PermissionError:
+            pass
 
-    await coord.shutdown()
-    await app.aclose()
-    await dummy_llm.aclose()
+        ta = sanitize_turn_audit(
+            TurnAuditRecord(
+                run_id="r_a",
+                conversation_uid="c_a",
+                user_id="u1",
+                mode="default",
+                status="failed",
+                guard_verdict="X" * 200,
+                fast_lane_route="Y" * 300,
+                error_code="E" * 300,
+            )
+        )
+        assert len(ta.guard_verdict or "") <= 64
+        assert len(ta.fast_lane_route or "") <= 128
+        assert len(ta.error_code or "") <= 128
+    finally:
+        await coord.shutdown()
+        await app.aclose()
+        await dummy_llm.aclose()

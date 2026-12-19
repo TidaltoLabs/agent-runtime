@@ -9,7 +9,9 @@ from datetime import datetime
 from typing import Any, Protocol, cast
 
 from sqlalchemy import JSON as SaJSON
-from sqlalchemy import ColumnElement, RowMapping, and_, func, or_, select, update
+from sqlalchemy import ColumnElement, RowMapping, String, and_, func, or_, select, update
+from sqlalchemy.dialects.postgresql import JSONB as PgJSONB
+from sqlalchemy.dialects.postgresql.base import PGDialect
 from tidaltolabs.agent_core import TextSanitizer
 from tidaltolabs.agent_protocol import (
     ToolAuditRecord,
@@ -90,46 +92,107 @@ class EmbeddedJsonAuditStore:
             return _adapt_dt_for_column(None, dt, naive_utc=False if self._naive_utc is None else self._naive_utc)
         return _adapt_dt_for_column(self._tbl.c[col_name], dt, naive_utc=self._naive_utc)
 
+    def _unwrap_json_col_type(self, *, dialect: str = "") -> Any:
+        """递归解包方言变体（with_variant）与 TypeDecorator.impl，返回底层 JSON/JSONB 类型对象。"""
+        if self._json_col not in self._tbl.c:
+            return None
+        col_type: Any = self._tbl.c[self._json_col].type
+        pg_dialect = PGDialect() if dialect == "postgresql" else None  # type: ignore[no-untyped-call]
+        seen: set[int] = set()
+        found_json: Any = None
+        for _ in range(16):
+            if col_type is None or id(col_type) in seen:
+                break
+            seen.add(id(col_type))
+            if pg_dialect is not None:
+                # PostgreSQL 方言下优先展开 with_variant(JSONB(), "postgresql")，避免错发 json_typeof(jsonb)
+                if isinstance(col_type, PgJSONB):
+                    return col_type
+                dialect_impl_fn = getattr(col_type, "dialect_impl", None)
+                if callable(dialect_impl_fn):
+                    resolved = dialect_impl_fn(pg_dialect)
+                    if isinstance(resolved, PgJSONB):
+                        return resolved
+                    # TypeDecorator.dialect_impl 可能返回同类型克隆（其 impl_instance 已按方言替换），
+                    # 仅在返回更底层类型时直接 continue，同类型克隆继续解包 impl_instance/impl 避免空转
+                    if resolved is not None and type(resolved) is not type(col_type):
+                        col_type = resolved
+                        continue
+                    if resolved is not None:
+                        col_type = resolved
+            if isinstance(col_type, SaJSON):
+                found_json = col_type
+            next_impl = getattr(col_type, "impl_instance", None) or getattr(col_type, "impl", None)
+            if next_impl is None or next_impl is col_type:
+                break
+            col_type = next_impl
+        return found_json
+
     def _is_json_column(self) -> bool:
         """判定目标内嵌列是否为 SQLAlchemy JSON / JSONB 类型（递归解包 TypeDecorator.impl）。"""
-        if self._json_col not in self._tbl.c:
-            return False
-        col_type: Any = self._tbl.c[self._json_col].type
-        seen: set[int] = set()
-        while col_type is not None and id(col_type) not in seen:
-            seen.add(id(col_type))
-            if isinstance(col_type, SaJSON):
-                return True
-            col_type = getattr(col_type, "impl", None)
-        return False
+        return self._unwrap_json_col_type() is not None
 
     def _sqlite_json_path(self, field_name: str) -> str:
         """构造安全转义的 SQLite JSON 路径字符串（兼容嵌套与顶层键）。"""
         parts = (self._nested_key, field_name) if self._nested_key else (field_name,)
         return "$." + ".".join(json.dumps(seg) for seg in parts)
 
-    def _json_field_text(self, field_name: str) -> ColumnElement[str]:
-        """构建兼容 PG（JSON/JSONB `#>>` / `->>`）、SQLite（`JSON_EXTRACT`）与 MySQL 的文本提取表达式。"""
+    def _json_field_node(self, field_name: str) -> Any:
+        """返回 JSON/JSONB 子路径节点表达式（用于 PG json_typeof/jsonb_typeof）。"""
         json_col = self._tbl.c[self._json_col]
         if self._nested_key:
-            return cast(ColumnElement[str], json_col[(self._nested_key, field_name)].as_string())
-        return cast(ColumnElement[str], json_col[field_name].as_string())
+            return json_col[(self._nested_key, field_name)]
+        return json_col[field_name]
+
+    def _json_field_text(self, field_name: str, *, dialect: str = "") -> ColumnElement[str]:
+        """构建兼容 PG（JSON/JSONB `#>>` / `->>`）、SQLite（安全转义路径 `JSON_EXTRACT`）与 MySQL 的文本提取表达式。"""
+        if dialect == "sqlite":
+            # SQLAlchemy SQLite 方言不会转义路径段中的双引号，显式走 _sqlite_json_path 避免嵌套键失配
+            return cast(
+                ColumnElement[str],
+                func.json_extract(self._tbl.c[self._json_col], self._sqlite_json_path(field_name)).cast(String),
+            )
+        return cast(ColumnElement[str], self._json_field_node(field_name).as_string())
+
+    def _json_field_type(self, field_name: str, *, dialect: str) -> ColumnElement[str] | None:
+        """按方言与列类型构造 JSON 值类型函数（SQLite json_type，PG jsonb_typeof/json_typeof）。"""
+        if dialect == "sqlite":
+            return cast(
+                ColumnElement[str],
+                func.json_type(self._tbl.c[self._json_col], self._sqlite_json_path(field_name)),
+            )
+        if dialect == "postgresql":
+            base_type = self._unwrap_json_col_type(dialect="postgresql")
+            typeof_fn = func.jsonb_typeof if isinstance(base_type, PgJSONB) else func.json_typeof
+            return cast(ColumnElement[str], typeof_fn(self._json_field_node(field_name)))
+        return None
 
     def _json_field_non_empty(self, field_name: str, *, dialect: str) -> ColumnElement[bool]:
-        """判断 JSON 标量字段存在且非空/非纯空白，在 SQLite 下额外排除布尔、空对象与数组。"""
-        expr = self._json_field_text(field_name)
+        """判断 JSON 标量字段存在且非空/非纯空白，在 SQLite/PG 下额外排除布尔、null、数组与对象。"""
+        expr = self._json_field_text(field_name, dialect=dialect)
         checks: list[ColumnElement[bool]] = [expr.is_not(None), func.trim(expr) != ""]
-        if dialect == "sqlite":
-            jtype = func.json_type(self._tbl.c[self._json_col], self._sqlite_json_path(field_name))
-            checks.append(jtype.not_in(("true", "false", "null", "array", "object")))
+        jtype = self._json_field_type(field_name, dialect=dialect)
+        if jtype is not None:
+            excluded = ("true", "false", "null", "array", "object") if dialect == "sqlite" else (
+                "boolean",
+                "null",
+                "array",
+                "object",
+            )
+            checks.append(jtype.not_in(excluded))
         return and_(*checks)
 
     def _json_field_eq(self, field_name: str, target: str, *, dialect: str) -> ColumnElement[bool]:
-        """对比 JSON 标量字段与目标字符串（SQLite 下排除布尔 true/false 防误撞 '1'/'0'）。"""
-        expr = self._json_field_text(field_name)
-        if dialect == "sqlite":
-            jtype = func.json_type(self._tbl.c[self._json_col], self._sqlite_json_path(field_name))
-            return and_(expr == target, jtype.not_in(("true", "false")))
+        """对比 JSON 标量字段与目标字符串（SQLite/PG 下排除布尔及非标量脏值防误撞）。"""
+        expr = self._json_field_text(field_name, dialect=dialect)
+        jtype = self._json_field_type(field_name, dialect=dialect)
+        if jtype is not None:
+            excluded = (
+                ("true", "false", "null", "array", "object")
+                if dialect == "sqlite"
+                else ("boolean", "null", "array", "object")
+            )
+            return and_(expr == target, jtype.not_in(excluded))
         return expr == target
 
     def _coerce_guard_source(self, raw: Any) -> Any:

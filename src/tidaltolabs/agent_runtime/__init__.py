@@ -98,7 +98,7 @@ from tidaltolabs.agent_runtime.stores import (
     TaskLedgerStore,
 )
 
-__version__ = "1.0.0"
+__version__ = "1.1.0rc1"
 
 __all__ = [
     "__version__",

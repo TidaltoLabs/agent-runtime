@@ -974,8 +974,8 @@ async def test_turn_runner_b11_per_turn_llm_budget_metadata_refused_and_fallback
 
 
 @pytest.mark.asyncio
-async def test_b12_runner_guard_prefix_pairing_dedupe_empty_flag_timeout_and_mapper_19() -> None:
-    """校验 b12 全部微内核、19 类 SSE 映射与批量审计降级契约。"""
+async def test_b12_runner_guard_prefix_and_async_context_hook() -> None:
+    """校验 b12 守卫 system_prefix_append 拼接与异步 on_context_created 钩子。"""
     seen_systems: list[str] = []
 
     def _per_turn_handler(req: httpx.Request) -> httpx.Response:
@@ -1029,18 +1029,26 @@ async def test_b12_runner_guard_prefix_pairing_dedupe_empty_flag_timeout_and_map
         ctx_hooks_seen.append(ctx.run_id)
 
     runner = TurnRunner(app=app_no_llm, context_loader=_HostPrefixLoader(), auto_compact_history=False)
-    outcome = await runner.run_turn(
-        TurnLoadRequest(conversation_uid="conv_b12_guard", message="hello", user_id="u1", mode="im"),
-        llm=per_turn_llm,
-        on_context_created=_async_ctx_hook,
-    )
-    assert outcome.final_text == "OK_B12"
-    assert outcome.used_default_empty_reply is False
-    assert outcome.reused_fallback_reply is False
-    assert len(ctx_hooks_seen) == 1
-    assert seen_systems and "HOST_PREFIX" in seen_systems[-1] and "[群历史] 小明问了Q1" in seen_systems[-1]
+    try:
+        outcome = await runner.run_turn(
+            TurnLoadRequest(conversation_uid="conv_b12_guard", message="hello", user_id="u1", mode="im"),
+            llm=per_turn_llm,
+            on_context_created=_async_ctx_hook,
+        )
+        assert outcome.final_text == "OK_B12"
+        assert outcome.used_default_empty_reply is False
+        assert outcome.reused_fallback_reply is False
+        assert len(ctx_hooks_seen) == 1
+        assert seen_systems and "HOST_PREFIX" in seen_systems[-1] and "[群历史] 小明问了Q1" in seen_systems[-1]
+    finally:
+        await per_turn_hc.aclose()
+        await runner.shutdown()
+        await app_no_llm.aclose()
 
-    # 验证 pairing_port 与 on_step_persisted 不双写 tool_results
+
+@pytest.mark.asyncio
+async def test_b12_runner_pairing_dedupe_and_default_empty_reply() -> None:
+    """校验 pairing_port 去重不双写 tool_results 与 used_default_empty_reply 标志。"""
     upserted: list[str] = []
     forwarded_steps: list[tuple[str, int]] = []
 
@@ -1107,13 +1115,6 @@ async def test_b12_runner_guard_prefix_pairing_dedupe_empty_flag_timeout_and_map
     async def _on_step(msgs: Sequence[LlmMessage], kind: str) -> None:
         forwarded_steps.append((kind, len(msgs)))
 
-    await dedupe_runner.run_turn(
-        TurnLoadRequest(conversation_uid="conv_dedupe", message="q", user_id="u1", mode="im"),
-        on_step_persisted=_on_step,
-    )
-    assert upserted == ["call_1"]
-    assert forwarded_steps == []
-
     # 验证 used_default_empty_reply 在 default_empty_reply 兜底时为 True
     async def _empty_stream(*_args: Any, **_kwargs: Any) -> AsyncIterator[SseEventFrame]:
         yield EventToFrameMapper().done(finish_reason="stop")
@@ -1127,14 +1128,33 @@ async def test_b12_runner_guard_prefix_pairing_dedupe_empty_flag_timeout_and_map
         default_empty_reply="默认兜底",
         auto_compact_history=False,
     )
-    empty_outcome = await empty_runner.run_turn(
-        TurnLoadRequest(conversation_uid="conv_default_empty", message="q", user_id="u1", mode="im"),
-    )
-    assert empty_outcome.final_text == "默认兜底"
-    assert empty_outcome.used_default_empty_reply is True
-    assert empty_outcome.reused_fallback_reply is False
 
-    # 验证 timeout_seconds 墙钟超时保护与干净收口（含 frame_consumer 挂起中断时 audit/snapshot 均归 cancelled）
+    try:
+        await dedupe_runner.run_turn(
+            TurnLoadRequest(conversation_uid="conv_dedupe", message="q", user_id="u1", mode="im"),
+            on_step_persisted=_on_step,
+        )
+        assert upserted == ["call_1"]
+        assert forwarded_steps == []
+
+        empty_outcome = await empty_runner.run_turn(
+            TurnLoadRequest(conversation_uid="conv_default_empty", message="q", user_id="u1", mode="im"),
+        )
+        assert empty_outcome.final_text == "默认兜底"
+        assert empty_outcome.used_default_empty_reply is True
+        assert empty_outcome.reused_fallback_reply is False
+    finally:
+        await dedupe_runner.shutdown()
+        await fake_app.aclose()
+        await empty_runner.shutdown()
+        await empty_app.aclose()
+
+
+@pytest.mark.asyncio
+async def test_b12_runner_timeout_deadline_and_user_cancel() -> None:
+    """校验 timeout_seconds 墙钟超时（流/消费者/prepare_turn）、非法 NaN 与用户主动取消。"""
+    history = InMemoryConversationStore()
+
     async def _slow_stream(*_args: Any, **_kwargs: Any) -> AsyncIterator[SseEventFrame]:
         await asyncio.sleep(0.5)
         yield EventToFrameMapper().done(finish_reason="stop")
@@ -1142,18 +1162,7 @@ async def test_b12_runner_guard_prefix_pairing_dedupe_empty_flag_timeout_and_map
     slow_app = AgentRuntimeApp(llm=None)
     slow_app.register_mode(ModeSpec(name="im", system_prompt="sys", model_slots={"main": "chat.main"}))
     slow_app.run_turn = _slow_stream  # type: ignore[method-assign]
-    timeout_runner = TurnRunner(app=slow_app, history=dedupe_history, auto_compact_history=False)
-    to_outcome = await timeout_runner.run_turn(
-        TurnLoadRequest(conversation_uid="conv_timeout", message="q", user_id="u1", mode="im"),
-        timeout_seconds=0.05,
-    )
-    assert to_outcome.cancelled is True
-    assert to_outcome.timed_out is True
-    assert to_outcome.finish_reason == "cancelled"
-    assert to_outcome.audit.status == "cancelled"
-    assert to_outcome.audit.error_code == "TURN_TIMEOUT"
-    assert to_outcome.audit.reason_detail == "TURN_TIMEOUT"
-    assert to_outcome.snapshot.status == "cancelled"
+    timeout_runner = TurnRunner(app=slow_app, history=history, auto_compact_history=False)
 
     async def _fast_delta_stream(*_args: Any, **_kwargs: Any) -> AsyncIterator[SseEventFrame]:
         yield EventToFrameMapper().content_delta("partial")
@@ -1163,28 +1172,12 @@ async def test_b12_runner_guard_prefix_pairing_dedupe_empty_flag_timeout_and_map
     hang_app = AgentRuntimeApp(llm=None)
     hang_app.register_mode(ModeSpec(name="im", system_prompt="sys", model_slots={"main": "chat.main"}))
     hang_app.run_turn = _fast_delta_stream  # type: ignore[method-assign]
-    hang_runner = TurnRunner(app=hang_app, history=dedupe_history, auto_compact_history=False)
+    hang_runner = TurnRunner(app=hang_app, history=history, auto_compact_history=False)
 
     async def _slow_consumer(_frame: SseEventFrame) -> None:
         await asyncio.sleep(0.5)
 
-    hang_outcome = await hang_runner.run_turn(
-        TurnLoadRequest(conversation_uid="conv_timeout_consumer", message="q", user_id="u1", mode="im"),
-        frame_consumer=_slow_consumer,
-        timeout_seconds=0.05,
-    )
-    assert hang_outcome.cancelled is True
-    assert hang_outcome.timed_out is True
-    assert hang_outcome.audit.status == "cancelled"
-    assert hang_outcome.audit.error_code == "TURN_TIMEOUT"
-    assert hang_outcome.snapshot.status == "cancelled"
-    with pytest.raises(ValueError):
-        await hang_runner.run_turn(
-            TurnLoadRequest(conversation_uid="conv_timeout_nan", message="q", user_id="u1", mode="im"),
-            timeout_seconds=float("nan"),
-        )
-
-    # 验证 prepare_turn 阶段超时同样受 timeout_seconds 总 deadline 覆盖，并返回 timed_out=True + TURN_TIMEOUT 审计
+    # 验证 prepare_turn 阶段超时同样受 timeout_seconds 总 deadline 覆盖
     class _SlowLoader:
         async def load_turn(self, request: TurnLoadRequest) -> PreparedTurn:
             _ = request
@@ -1198,18 +1191,6 @@ async def test_b12_runner_guard_prefix_pairing_dedupe_empty_flag_timeout_and_map
         audits=prep_audits,
         auto_compact_history=False,
     )
-    prep_outcome = await prep_timeout_runner.run_turn(
-        TurnLoadRequest(conversation_uid="conv_prep_timeout", message="q", user_id="u1", mode="im"),
-        timeout_seconds=0.05,
-    )
-    assert prep_outcome.cancelled is True
-    assert prep_outcome.timed_out is True
-    assert prep_outcome.finish_reason == "cancelled"
-    assert prep_outcome.audit.error_code == "TURN_TIMEOUT"
-    assert prep_outcome.audit.reason_detail == "TURN_TIMEOUT"
-    assert prep_outcome.snapshot.status == "cancelled"
-    recorded_prep = await prep_audits.list_turn_audits(conversation_uid="conv_prep_timeout")
-    assert any(a.error_code == "TURN_TIMEOUT" and a.status == "cancelled" for a in recorded_prep)
 
     # 对比验证：用户主动取消时 cancelled=True 但 timed_out=False
     async def _cancellable_stream(*_args: Any, **kwargs: Any) -> AsyncIterator[SseEventFrame]:
@@ -1222,18 +1203,70 @@ async def test_b12_runner_guard_prefix_pairing_dedupe_empty_flag_timeout_and_map
     cancel_app = AgentRuntimeApp(llm=None)
     cancel_app.register_mode(ModeSpec(name="im", system_prompt="sys", model_slots={"main": "chat.main"}))
     cancel_app.run_turn = _cancellable_stream  # type: ignore[method-assign]
-    cancel_runner = TurnRunner(app=cancel_app, history=dedupe_history, auto_compact_history=False)
-    cancel_outcome = await cancel_runner.run_turn(
-        TurnLoadRequest(conversation_uid="conv_user_cancel", message="q", user_id="u1", mode="im"),
-        is_cancelled=lambda: asyncio.sleep(0, result=True),
-        timeout_seconds=2.0,
-    )
-    assert cancel_outcome.cancelled is True
-    assert cancel_outcome.timed_out is False
-    await cancel_runner.shutdown()
-    await cancel_app.aclose()
+    cancel_runner = TurnRunner(app=cancel_app, history=history, auto_compact_history=False)
 
-    # 验证 EventToFrameMapper 全部 19 类 SSE 帧工厂 + spaceCode 别名 + reason_overrides
+    try:
+        to_outcome = await timeout_runner.run_turn(
+            TurnLoadRequest(conversation_uid="conv_timeout", message="q", user_id="u1", mode="im"),
+            timeout_seconds=0.05,
+        )
+        assert to_outcome.cancelled is True
+        assert to_outcome.timed_out is True
+        assert to_outcome.finish_reason == "cancelled"
+        assert to_outcome.audit.status == "cancelled"
+        assert to_outcome.audit.error_code == "TURN_TIMEOUT"
+        assert to_outcome.audit.reason_detail == "TURN_TIMEOUT"
+        assert to_outcome.snapshot.status == "cancelled"
+
+        hang_outcome = await hang_runner.run_turn(
+            TurnLoadRequest(conversation_uid="conv_timeout_consumer", message="q", user_id="u1", mode="im"),
+            frame_consumer=_slow_consumer,
+            timeout_seconds=0.05,
+        )
+        assert hang_outcome.cancelled is True
+        assert hang_outcome.timed_out is True
+        assert hang_outcome.audit.status == "cancelled"
+        assert hang_outcome.audit.error_code == "TURN_TIMEOUT"
+        assert hang_outcome.snapshot.status == "cancelled"
+        with pytest.raises(ValueError):
+            await hang_runner.run_turn(
+                TurnLoadRequest(conversation_uid="conv_timeout_nan", message="q", user_id="u1", mode="im"),
+                timeout_seconds=float("nan"),
+            )
+
+        prep_outcome = await prep_timeout_runner.run_turn(
+            TurnLoadRequest(conversation_uid="conv_prep_timeout", message="q", user_id="u1", mode="im"),
+            timeout_seconds=0.05,
+        )
+        assert prep_outcome.cancelled is True
+        assert prep_outcome.timed_out is True
+        assert prep_outcome.finish_reason == "cancelled"
+        assert prep_outcome.audit.error_code == "TURN_TIMEOUT"
+        assert prep_outcome.audit.reason_detail == "TURN_TIMEOUT"
+        assert prep_outcome.snapshot.status == "cancelled"
+        recorded_prep = await prep_audits.list_turn_audits(conversation_uid="conv_prep_timeout")
+        assert any(a.error_code == "TURN_TIMEOUT" and a.status == "cancelled" for a in recorded_prep)
+
+        cancel_outcome = await cancel_runner.run_turn(
+            TurnLoadRequest(conversation_uid="conv_user_cancel", message="q", user_id="u1", mode="im"),
+            is_cancelled=lambda: asyncio.sleep(0, result=True),
+            timeout_seconds=2.0,
+        )
+        assert cancel_outcome.cancelled is True
+        assert cancel_outcome.timed_out is False
+    finally:
+        await cancel_runner.shutdown()
+        await cancel_app.aclose()
+        await prep_timeout_runner.shutdown()
+        await timeout_runner.shutdown()
+        await slow_app.aclose()
+        await hang_runner.shutdown()
+        await hang_app.aclose()
+
+
+@pytest.mark.asyncio
+async def test_b12_mapper_19_frames_and_batch_audit_fallback() -> None:
+    """校验 EventToFrameMapper 全部 19 类 SSE 帧工厂、spaceCode 别名与批量审计降级契约。"""
     mapper = EventToFrameMapper(run_id="r_19")
     frames = [
         mapper.run_started(conversation_uid="c1", mode="data"),
@@ -1306,18 +1339,6 @@ async def test_b12_runner_guard_prefix_pairing_dedupe_empty_flag_timeout_and_map
         ],
     )
     assert len(batch_res) == 2
-
-    await per_turn_hc.aclose()
-    await runner.shutdown()
-    await app_no_llm.aclose()
-    await dedupe_runner.shutdown()
-    await fake_app.aclose()
-    await empty_runner.shutdown()
-    await empty_app.aclose()
-    await timeout_runner.shutdown()
-    await slow_app.aclose()
-    await hang_runner.shutdown()
-    await hang_app.aclose()
 
 
 async def test_testing_contract_helpers_for_microkernel_ports() -> None:

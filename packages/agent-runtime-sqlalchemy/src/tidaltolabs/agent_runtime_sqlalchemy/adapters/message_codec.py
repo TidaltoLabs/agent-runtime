@@ -107,7 +107,7 @@ class MessageCodecAdapter:
                     .limit(1)
                 )
             ).first()
-            if row is not None and str(row[0]) != str(encoded) and str(row[0]) != str(user_id):
+            if row is not None and str(row[0]) != str(encoded):
                 raise ConversationAccessError("会话已被其他用户占用，禁止跨用户访问或写入。")
             return
         if self._user_id_col and self._user_id_col in self._tbl.c:

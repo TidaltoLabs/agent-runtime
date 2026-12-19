@@ -59,7 +59,7 @@ async def test_background_task_pool_and_scoped_object_key() -> None:
     assert pool.active_count == 0
 
     pool.spawn("t-hold", _worker(hold=True))
-    await started.wait()
+    await asyncio.wait_for(started.wait(), timeout=5.0)
     assert pool.has_task("t-hold") is True
     assert pool.abort("missing") is False
     await pool.shutdown()
@@ -70,7 +70,7 @@ async def test_background_task_pool_and_scoped_object_key() -> None:
     # 覆盖主动 abort() 不设置 is_shutting_down
     started.clear()
     pool.spawn("t-abort", _worker(hold=True))
-    await started.wait()
+    await asyncio.wait_for(started.wait(), timeout=5.0)
     assert pool.abort("t-abort") is True
     await asyncio.sleep(0.02)
     assert shut_flags[-1] is False
