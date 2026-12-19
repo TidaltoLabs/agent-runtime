@@ -185,3 +185,14 @@ async def test_memory_and_local_fs_artifact_stores_security_and_ttl(tmp_path: Pa
     assert not src_move.exists()
     _, raw_m = await fs_store.read_bytes(ref_m.storage_key)
     assert raw_m == b"MOVED_PAYLOAD"
+
+
+async def test_artifact_store_contract_delete_owner_isolation(tmp_path: Path) -> None:
+    """验证 ArtifactStore.delete 属主隔离与官方契约测试函数（内存 + 本地磁盘）。"""
+    from tidaltolabs.agent_runtime.testing import verify_artifact_store_contract
+
+    mem = InMemoryArtifactStore()
+    await verify_artifact_store_contract(mem, owner_id="u1", other_owner_id="u2")
+
+    local = LocalFsArtifactStore(tmp_path / "contract_artifacts")
+    await verify_artifact_store_contract(local, owner_id="u1", other_owner_id="u2")

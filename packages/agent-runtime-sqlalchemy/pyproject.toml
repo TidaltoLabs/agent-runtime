@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "tidaltolabs-agent-runtime-sqlalchemy"
-version = "1.0.0rc1"
+version = "1.0.0rc2"
 description = "SQLAlchemy 2.0 isomorphic table adapters (Mode A declarative mapping, Mode B JSONB embedded, Mode C message codec) and optional modular 7-table schema bundle for TidaltoLabs Agent Runtime."
 readme = "README.md"
 license = "Apache-2.0"
@@ -31,7 +31,7 @@ classifiers = [
   "Typing :: Typed",
 ]
 dependencies = [
-  "tidaltolabs-agent-runtime>=1.0.0rc1,<2.0",
+  "tidaltolabs-agent-runtime>=1.0.0rc2,<2.0",
   "sqlalchemy[asyncio]>=2.0,<3.0",
 ]
 

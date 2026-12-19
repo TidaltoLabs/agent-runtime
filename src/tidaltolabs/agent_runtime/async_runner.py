@@ -4,8 +4,9 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import logging
 import uuid
-from collections.abc import Coroutine
+from collections.abc import Callable, Coroutine
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
@@ -21,6 +22,7 @@ from tidaltolabs.agent_protocol import (
     SseEventFrame,
     SseEventPayload,
     SseEventType,
+    TaskStatus,
     TextBlock,
 )
 
@@ -32,6 +34,8 @@ from tidaltolabs.agent_runtime.ports import (
     TaskEventListener,
     TaskLedgerPort,
 )
+
+logger = logging.getLogger(__name__)
 
 
 class BackgroundTaskPool:
@@ -132,6 +136,9 @@ class AsyncJobManager:
         worker_id: str | None = None,
         credential_provider: CredentialProvider | None = None,
         task_event_listener: TaskEventListener | None = None,
+        delivery_message_builder: Callable[[str, str, str, ArtifactRef], CanonicalMessage] | None = None,
+        failure_message_builder: Callable[[str, str, str, str, str], CanonicalMessage | None] | None = None,
+        error_formatter: Callable[[BaseException], str] | None = None,
     ) -> None:
         self._ledger = task_ledger
         self._artifacts = artifacts
@@ -144,6 +151,9 @@ class AsyncJobManager:
         self._cancelled_uids: set[str] = set()
         self._credential_provider = credential_provider
         self._task_event_listener = task_event_listener
+        self._delivery_message_builder = delivery_message_builder
+        self._failure_message_builder = failure_message_builder
+        self._error_formatter = error_formatter
 
     @property
     def _tasks(self) -> dict[str, asyncio.Task[Any]]:
@@ -265,12 +275,13 @@ class AsyncJobManager:
         try:
             async def progress_cb(stage: str, pct: int, message: str) -> None:
                 clamped = max(0, min(99, int(pct)))
+                summary_patch = {"progressMessage": message} if message else None
                 updated = await self._ledger.update_task_progress(
                     task_uid,
                     status="running",
                     stage=stage,
                     progress_pct=clamped,
-                    summary_payload={"progressMessage": message},
+                    summary_payload=summary_patch,
                 )
                 if updated.status == "running":
                     await self._try_publish(
@@ -356,24 +367,27 @@ class AsyncJobManager:
 
             # 按 (conversation_uid, task_uid) 幂等向对话历史追加交付卡片
             if ctx.conversation_uid and self._conversations is not None:
-                delivery_msg = CanonicalMessage(
-                    id=f"msg_{uuid.uuid4().hex[:10]}",
-                    role="assistant",
-                    blocks=[
-                        TextBlock(text=f"异步任务「{title}」已完成，可查看或下载产出文件：{art_ref.filename}。"),
-                        ArtifactRefBlock(
-                            task_uid=task_uid,
-                            task_type=handler.task_kind,
-                            title=title,
-                            status="succeeded",
-                        ),
-                    ],
-                    metadata={
-                        "taskUid": task_uid,
-                        "artifactUid": art_ref.artifact_uid,
-                        "storageKey": art_ref.storage_key,
-                    },
-                )
+                if self._delivery_message_builder is not None:
+                    delivery_msg = self._delivery_message_builder(task_uid, handler.task_kind, title, art_ref)
+                else:
+                    delivery_msg = CanonicalMessage(
+                        id=f"msg_{uuid.uuid4().hex[:10]}",
+                        role="assistant",
+                        blocks=[
+                            TextBlock(text=f"异步任务「{title}」已完成，可查看或下载产出文件：{art_ref.filename}。"),
+                            ArtifactRefBlock(
+                                task_uid=task_uid,
+                                task_type=handler.task_kind,
+                                title=title,
+                                status="succeeded",
+                            ),
+                        ],
+                        metadata={
+                            "taskUid": task_uid,
+                            "artifactUid": art_ref.artifact_uid,
+                            "storageKey": art_ref.storage_key,
+                        },
+                    )
                 await self._conversations.append_delivery_message_atomic(ctx.conversation_uid, delivery_msg, task_uid)
 
             await self._try_publish(
@@ -390,36 +404,67 @@ class AsyncJobManager:
                 conversation_uid=ctx.conversation_uid,
             )
         except asyncio.CancelledError:
-            if self._pool.is_shutting_down:
-                await self._ledger.fail_task(
-                    task_uid, error_message="服务停机导致任务中断", status="interrupted"
-                )
-                await self._try_publish(
-                    run_id,
-                    "async_task_updated",
-                    AsyncTaskUpdatedPayload(
-                        seq=1,
-                        task_uid=task_uid,
-                        status="interrupted",
-                        error_message="服务停机导致任务中断",
-                    ),
-                    conversation_uid=ctx.conversation_uid,
-                )
-            else:
-                await self._ledger.fail_task(task_uid, error_message="任务已取消", status="cancelled")
-                await self._try_publish(
-                    run_id,
-                    "async_task_updated",
-                    AsyncTaskUpdatedPayload(
-                        seq=1,
-                        task_uid=task_uid,
-                        status="cancelled",
-                        error_message="任务已取消",
-                    ),
-                    conversation_uid=ctx.conversation_uid,
-                )
+            terminal_status: TaskStatus = "interrupted" if self._pool.is_shutting_down else "cancelled"
+            term_msg = "服务停机导致任务中断" if self._pool.is_shutting_down else "任务已取消"
+            await self._ledger.fail_task(
+                task_uid, error_message=term_msg, status=terminal_status
+            )
+            if ctx.conversation_uid and self._conversations is not None and self._failure_message_builder is not None:
+                try:
+                    fail_msg = self._failure_message_builder(
+                        task_uid, handler.task_kind, title, terminal_status, term_msg
+                    )
+                    if fail_msg is not None:
+                        await self._conversations.append_delivery_message_atomic(
+                            ctx.conversation_uid, fail_msg, task_uid
+                        )
+                except Exception:
+                    logger.warning(
+                        "写入异步任务取消/中断交付消息失败 task_uid=%s status=%s",
+                        task_uid,
+                        terminal_status,
+                        exc_info=True,
+                    )
+            await self._try_publish(
+                run_id,
+                "async_task_updated",
+                AsyncTaskUpdatedPayload(
+                    seq=1,
+                    task_uid=task_uid,
+                    status=terminal_status,
+                    error_message=term_msg,
+                ),
+                conversation_uid=ctx.conversation_uid,
+            )
         except Exception as exc:
-            await self._ledger.fail_task(task_uid, error_message=str(exc), status="failed")
+            if self._error_formatter is not None:
+                try:
+                    err_msg = self._error_formatter(exc)
+                except Exception:
+                    logger.warning(
+                        "error_formatter 执行失败，回退原始异常文本 task_uid=%s",
+                        task_uid,
+                        exc_info=True,
+                    )
+                    err_msg = str(exc)
+            else:
+                err_msg = str(exc)
+            await self._ledger.fail_task(task_uid, error_message=err_msg, status="failed")
+            if ctx.conversation_uid and self._conversations is not None and self._failure_message_builder is not None:
+                try:
+                    fail_msg = self._failure_message_builder(
+                        task_uid, handler.task_kind, title, "failed", err_msg
+                    )
+                    if fail_msg is not None:
+                        await self._conversations.append_delivery_message_atomic(
+                            ctx.conversation_uid, fail_msg, task_uid
+                        )
+                except Exception:
+                    logger.warning(
+                        "写入异步任务失败交付消息失败 task_uid=%s",
+                        task_uid,
+                        exc_info=True,
+                    )
             await self._try_publish(
                 run_id,
                 "async_task_updated",
@@ -427,7 +472,7 @@ class AsyncJobManager:
                     seq=1,
                     task_uid=task_uid,
                     status="failed",
-                    error_message=str(exc),
+                    error_message=err_msg,
                 ),
                 conversation_uid=ctx.conversation_uid,
             )

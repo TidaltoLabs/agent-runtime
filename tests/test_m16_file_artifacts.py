@@ -101,9 +101,9 @@ async def test_async_job_manager_file_backed_delivery_and_double_cleanup(tmp_pat
         async def get_ref(self, artifact_uid: str) -> ArtifactRef | None:
             return await inner_store.get_ref(artifact_uid)
 
-        async def delete(self, storage_key: str) -> bool:
+        async def delete(self, storage_key: str, *, expected_owner_id: str | None = None) -> bool:
             deleted_keys.append(storage_key)
-            return await inner_store.delete(storage_key)
+            return await inner_store.delete(storage_key, expected_owner_id=expected_owner_id)
 
         async def purge_expired(self, now: datetime | None = None) -> int:
             return await inner_store.purge_expired(now=now)

@@ -2,6 +2,14 @@
 
 所有重要变更都将记录在本文件中。格式遵循 Keep a Changelog。
 
+## [1.0.0-rc.2] - 2026-12-19
+
+- 新增 `ToolResultUpsertItem` 与 `TurnRunner` 可选批量 `upsert_tool_results` 适配（兼容 `Sequence[bool] | bool | None` 与异常降级）。
+- `sanitize_tool_audit` 与 `InMemoryAuditStore` 支持 `post_sanitizer` / `tool_post_sanitizer`；`ArtifactStore.delete` 全实现补齐可选 `expected_owner_id` 属主隔离。
+- `AsyncJobManager` 防止空 `message` 覆盖 `progressMessage`，新增 `delivery_message_builder`/`failure_message_builder`/`error_formatter`（含异常隔离与日志）。
+- `testing.py` 新增 `verify_artifact_store_contract` 与 `assert_tool_result_pairing_port_batch_contract`。
+- `agent-runtime-sqlalchemy`：查询/过滤路径新增 `try_encode_owner` Fail-Closed；`MappedSqlToolAuditStore` 支持 `post_sanitizer`/`row_enricher`、自增整型 PK 跳过 `audit_uid` 写入、`list_tool_audits` 有界窗口 + PK tie-breaker；`EmbeddedJsonAuditStore._decode_payload` 回填 `mode_column`/`conv_col`/`user_col`。
+
 ## [1.0.0-rc.1] - 2026-12-18
 
 ### `agent-runtime` 3 包 RC1 API 冻结与加固（`1.0.0rc1`）

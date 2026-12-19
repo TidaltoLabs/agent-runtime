@@ -69,6 +69,7 @@ from tidaltolabs.agent_runtime.ports import (
     TaskEventListener,
     TaskLedgerPort,
     ToolResultPairingPort,
+    ToolResultUpsertItem,
     TurnContextLoader,
     TurnHistoryPort,
     TurnLoadRequest,
@@ -94,7 +95,7 @@ from tidaltolabs.agent_runtime.stores import (
     TaskLedgerStore,
 )
 
-__version__ = "1.0.0rc1"
+__version__ = "1.0.0rc2"
 
 __all__ = [
     "__version__",
@@ -151,6 +152,7 @@ __all__ = [
     "TaskLedgerStore",
     "ToolAuditWritePort",
     "ToolResultPairingPort",
+    "ToolResultUpsertItem",
     "TurnContextLoader",
     "TurnHistoryPort",
     "TurnLifecycleCoordinator",

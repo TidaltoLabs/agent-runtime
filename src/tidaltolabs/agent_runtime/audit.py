@@ -57,13 +57,14 @@ def sanitize_turn_audit(
 def sanitize_tool_audit(
     record: ToolAuditRecord,
     sanitizer: TextSanitizer | None = None,
+    post_sanitizer: Callable[[ToolAuditRecord], ToolAuditRecord] | None = None,
 ) -> ToolAuditRecord:
     """对工具调用审计记录的参数摘要、结果摘要、拒绝原因及扩展元数据执行通用脱敏。"""
     san = sanitizer or _DEFAULT_SANITIZER
     cleaned_args: Any = san.sanitize_payload(dict(record.args_summary))
     cleaned_result: Any = san.sanitize_payload(dict(record.result_summary))
     cleaned_meta: Any = san.sanitize_payload(dict(record.metadata))
-    return record.model_copy(
+    cleaned = record.model_copy(
         update={
             "error_code": san.sanitize_text(record.error_code, max_len=128)
             if record.error_code is not None
@@ -78,6 +79,7 @@ def sanitize_tool_audit(
         },
         deep=True,
     )
+    return post_sanitizer(cleaned) if post_sanitizer is not None else cleaned
 
 
 @runtime_checkable
@@ -93,10 +95,12 @@ class InMemoryAuditStore:
         *,
         sanitizer: TextSanitizer | None = None,
         post_sanitizer: Callable[[TurnAuditRecord], TurnAuditRecord] | None = None,
+        tool_post_sanitizer: Callable[[ToolAuditRecord], ToolAuditRecord] | None = None,
     ) -> None:
         self._lock = asyncio.Lock()
         self._sanitizer = sanitizer or _DEFAULT_SANITIZER
         self._post_sanitizer = post_sanitizer
+        self._tool_post_sanitizer = tool_post_sanitizer
         self._turn_audits: dict[str, TurnAuditRecord] = {}
         self._tool_audits: dict[str, ToolAuditRecord] = {}
 
@@ -109,7 +113,7 @@ class InMemoryAuditStore:
 
     async def record_tool_audit(self, record: ToolAuditRecord) -> ToolAuditRecord:
         """脱敏并幂等写入单次工具调用/拦截审计记录。"""
-        cleaned = sanitize_tool_audit(record, self._sanitizer)
+        cleaned = sanitize_tool_audit(record, self._sanitizer, post_sanitizer=self._tool_post_sanitizer)
         async with self._lock:
             self._tool_audits[cleaned.audit_uid] = cleaned
         return cleaned.model_copy(deep=True)
@@ -121,7 +125,10 @@ class InMemoryAuditStore:
         """在单次锁上下文中批量脱敏并写入工具调用审计记录。"""
         if not records:
             return []
-        cleaned_list = [sanitize_tool_audit(rec, self._sanitizer) for rec in records]
+        cleaned_list = [
+            sanitize_tool_audit(rec, self._sanitizer, post_sanitizer=self._tool_post_sanitizer)
+            for rec in records
+        ]
         async with self._lock:
             for cleaned in cleaned_list:
                 self._tool_audits[cleaned.audit_uid] = cleaned

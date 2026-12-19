@@ -53,6 +53,7 @@ from tidaltolabs.agent_runtime.ports import (
     PreparedTurn,
     SummaryPort,
     ToolResultPairingPort,
+    ToolResultUpsertItem,
     TurnContextLoader,
     TurnHistoryPort,
     TurnLoadRequest,
@@ -372,42 +373,102 @@ class _RunnerExecutionSession:
     async def _combined_on_step_persisted(self, msgs: Sequence[LlmMessage], kind: str) -> None:
         remaining_msgs: list[LlmMessage] = []
         if kind == "tool_results" and self._runner.pairing_port is not None:
-            for lm in msgs:
-                if lm.role == "tool":
-                    unhandled_blocks: list[Any] = []
-                    for blk in lm.blocks:
-                        if blk.type == "tool_result":
-                            try:
-                                handled = await self._runner.pairing_port.upsert_tool_result(
-                                    self._conversation_uid,
-                                    call_id=blk.call_id,
-                                    name=blk.name,
-                                    content=blk.content,
-                                    is_error=blk.is_error,
-                                )
-                                if handled is False:
-                                    unhandled_blocks.append(blk)
-                            except Exception:
-                                unhandled_blocks.append(blk)
-                                logger.warning(
-                                    "upsert_tool_result 失败 conversation_uid=%s run_id=%s call_id=%s",
-                                    self._conversation_uid,
-                                    self._run_id,
-                                    blk.call_id,
-                                    exc_info=True,
-                                )
+            pairing = self._runner.pairing_port
+            batch_fn = getattr(pairing, "upsert_tool_results", None)
+            if callable(batch_fn):
+                # 若端口实现可选批量方法，则单次收集全部 tool_result 块并一次提交
+                batch_items: list[ToolResultUpsertItem] = [
+                    ToolResultUpsertItem(
+                        call_id=blk.call_id,
+                        name=blk.name,
+                        content=blk.content,
+                        is_error=blk.is_error,
+                    )
+                    for lm in msgs
+                    if lm.role == "tool"
+                    for blk in lm.blocks
+                    if blk.type == "tool_result"
+                ]
+                outcomes: list[bool] = []
+                if batch_items:
+                    try:
+                        res = await batch_fn(self._conversation_uid, batch_items)
+                        if res is False:
+                            outcomes = [False] * len(batch_items)
+                        elif res is None or res is True:
+                            outcomes = [True] * len(batch_items)
+                        elif isinstance(res, Sequence) and not isinstance(res, (str, bytes)):
+                            for idx in range(len(batch_items)):
+                                outcomes.append(False if (idx >= len(res) or res[idx] is False) else True)
                         else:
-                            unhandled_blocks.append(blk)
-                    if unhandled_blocks:
-                        remaining_msgs.append(
-                            LlmMessage(
-                                role=lm.role,
-                                blocks=tuple(unhandled_blocks),
-                                metadata=dict(lm.metadata),
-                            )
+                            outcomes = [True] * len(batch_items)
+                    except Exception:
+                        outcomes = [False] * len(batch_items)
+                        logger.warning(
+                            "upsert_tool_results 批量写入失败 conversation_uid=%s run_id=%s count=%d",
+                            self._conversation_uid,
+                            self._run_id,
+                            len(batch_items),
+                            exc_info=True,
                         )
-                else:
-                    remaining_msgs.append(lm)
+                cursor = 0
+                for lm in msgs:
+                    if lm.role == "tool":
+                        unhandled_blocks: list[Any] = []
+                        for blk in lm.blocks:
+                            if blk.type == "tool_result":
+                                if not outcomes[cursor]:
+                                    unhandled_blocks.append(blk)
+                                cursor += 1
+                            else:
+                                unhandled_blocks.append(blk)
+                        if unhandled_blocks:
+                            remaining_msgs.append(
+                                LlmMessage(
+                                    role=lm.role,
+                                    blocks=tuple(unhandled_blocks),
+                                    metadata=dict(lm.metadata),
+                                )
+                            )
+                    else:
+                        remaining_msgs.append(lm)
+            else:
+                for lm in msgs:
+                    if lm.role == "tool":
+                        unhandled_blocks = []
+                        for blk in lm.blocks:
+                            if blk.type == "tool_result":
+                                try:
+                                    handled = await pairing.upsert_tool_result(
+                                        self._conversation_uid,
+                                        call_id=blk.call_id,
+                                        name=blk.name,
+                                        content=blk.content,
+                                        is_error=blk.is_error,
+                                    )
+                                    if handled is False:
+                                        unhandled_blocks.append(blk)
+                                except Exception:
+                                    unhandled_blocks.append(blk)
+                                    logger.warning(
+                                        "upsert_tool_result 失败 conversation_uid=%s run_id=%s call_id=%s",
+                                        self._conversation_uid,
+                                        self._run_id,
+                                        blk.call_id,
+                                        exc_info=True,
+                                    )
+                            else:
+                                unhandled_blocks.append(blk)
+                        if unhandled_blocks:
+                            remaining_msgs.append(
+                                LlmMessage(
+                                    role=lm.role,
+                                    blocks=tuple(unhandled_blocks),
+                                    metadata=dict(lm.metadata),
+                                )
+                            )
+                    else:
+                        remaining_msgs.append(lm)
         else:
             remaining_msgs = list(msgs)
 

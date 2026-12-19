@@ -102,6 +102,15 @@ class ParentJoinSpec:
             return None
         return self.owner_codec(value) if self.owner_codec is not None else value
 
+    def try_encode_owner(self, value: Any) -> tuple[bool, Any]:
+        """安全尝试编码查询属主（仅查询/过滤路径使用，编码失败返回 `(False, None)` 以 Fail-Closed）。"""
+        if value is None:
+            return True, None
+        try:
+            return True, self.encode_owner(value)
+        except (ValueError, TypeError):
+            return False, None
+
 
 async def _resolve_parent_pk(
     db: DbExecutor,
@@ -167,6 +176,15 @@ class TableMappingSpec:
         if value is None:
             return None
         return self.owner_codec(value) if self.owner_codec is not None else value
+
+    def try_encode_owner(self, value: Any) -> tuple[bool, Any]:
+        """安全尝试编码查询属主（仅查询/过滤路径使用，编码失败返回 `(False, None)` 以 Fail-Closed）。"""
+        if value is None:
+            return True, None
+        try:
+            return True, self.encode_owner(value)
+        except (ValueError, TypeError):
+            return False, None
 
     def encode_id(self, value: Any) -> Any:
         """使用 `id_codec` 转换主键或外键 ID；值为 `None` 或未配置编解码器时原样返回。"""
@@ -309,7 +327,10 @@ class MappedSqlConversationStore:
         tbl = m.sa_table
         conds: list[ColumnElement[bool]] = [m.col("conversation_uid") == conversation_uid]
         if user_id is not None:
-            conds.append(m.col("user_id") == m.encode_owner(user_id))
+            ok, encoded = m.try_encode_owner(user_id)
+            if not ok:
+                return None
+            conds.append(m.col("user_id") == encoded)
         stmt = select(tbl).where(self._where_with_base(*conds))
         async with self._sp.read_session() as db:
             row = (await db.execute(stmt)).mappings().first()
@@ -326,7 +347,10 @@ class MappedSqlConversationStore:
     ) -> list[ConversationRecord]:
         m = self._m
         tbl = m.sa_table
-        conds: list[ColumnElement[bool]] = [m.col("user_id") == m.encode_owner(user_id)]
+        ok, encoded = m.try_encode_owner(user_id)
+        if not ok:
+            return []
+        conds: list[ColumnElement[bool]] = [m.col("user_id") == encoded]
         if mode is not None and m.has_col("mode"):
             conds.append(m.col("mode") == mode)
         if group_name is not None and m.has_col("group_name"):
@@ -496,22 +520,27 @@ class MappedSqlTaskLedgerStore:
         owner_id: str | int | None,
         *,
         for_update: bool = False,
-    ) -> list[ColumnElement[bool]]:
+    ) -> tuple[bool, list[ColumnElement[bool]]]:
         m = self._m
         if owner_id is None:
-            return []
+            return True, []
         if m.has_col("owner_id"):
-            return [m.col("owner_id") == m.encode_owner(owner_id)]
+            ok, encoded = m.try_encode_owner(owner_id)
+            if not ok:
+                return False, []
+            return True, [m.col("owner_id") == encoded]
         if self._has_parent_owner_col():
             pj = m.parent_join
             assert pj is not None and pj.user_id_column is not None
             ptbl = pj.sa_table
-            encoded_owner = pj.encode_owner(owner_id)
+            ok, encoded_owner = pj.try_encode_owner(owner_id)
+            if not ok:
+                return False, []
             if for_update:
                 subq = select(ptbl.c[pj.parent_pk_column]).where(ptbl.c[pj.user_id_column] == encoded_owner)
-                return [m.sa_table.c[pj.fk_column].in_(subq)]
-            return [ptbl.c[pj.user_id_column] == encoded_owner]
-        return []
+                return True, [m.sa_table.c[pj.fk_column].in_(subq)]
+            return True, [ptbl.c[pj.user_id_column] == encoded_owner]
+        return True, []
 
     def _select_stmt(self) -> Any:
         m = self._m
@@ -590,9 +619,12 @@ class MappedSqlTaskLedgerStore:
         m = self._m
         if self._owner_unverifiable(owner_id):
             return None
+        owner_ok, owner_conds = self._owner_filter_clauses(owner_id, for_update=False)
+        if not owner_ok:
+            return None
         conds: list[ColumnElement[bool]] = [
             m.col("task_uid") == task_uid,
-            *self._owner_filter_clauses(owner_id, for_update=False),
+            *owner_conds,
         ]
         async with self._sp.read_session() as db:
             row = (
@@ -619,7 +651,10 @@ class MappedSqlTaskLedgerStore:
                 conds.append(m.col("conversation_uid") == conversation_uid)
             elif pj is not None and pj.fk_column in tbl.c:
                 conds.append(pj.sa_table.c[pj.conversation_uid_column] == conversation_uid)
-        conds.extend(self._owner_filter_clauses(owner_id, for_update=False))
+        owner_ok, owner_conds = self._owner_filter_clauses(owner_id, for_update=False)
+        if not owner_ok:
+            return []
+        conds.extend(owner_conds)
         if status is not None:
             conds.append(m.col("status") == m.encode_status(status))
         stmt = self._select_stmt()
@@ -647,8 +682,10 @@ class MappedSqlTaskLedgerStore:
         tbl = m.sa_table
         if self._owner_unverifiable(owner_id):
             raise KeyError(f"任务不存在或无权操作: {task_uid}")
-        owner_select_conds = self._owner_filter_clauses(owner_id, for_update=False)
-        owner_update_conds = self._owner_filter_clauses(owner_id, for_update=True)
+        ok_sel, owner_select_conds = self._owner_filter_clauses(owner_id, for_update=False)
+        ok_upd, owner_update_conds = self._owner_filter_clauses(owner_id, for_update=True)
+        if not ok_sel or not ok_upd:
+            raise KeyError(f"任务不存在或无权操作: {task_uid}")
 
         async def _op(db: DbExecutor) -> AsyncTaskRecord:
             stmt = self._select_stmt().where(self._where_with_base(m.col("task_uid") == task_uid, *owner_select_conds))
@@ -706,8 +743,10 @@ class MappedSqlTaskLedgerStore:
         tbl = m.sa_table
         if self._owner_unverifiable(owner_id):
             raise KeyError(f"任务不存在或无权操作: {task_uid}")
-        owner_select_conds = self._owner_filter_clauses(owner_id, for_update=False)
-        owner_update_conds = self._owner_filter_clauses(owner_id, for_update=True)
+        ok_sel, owner_select_conds = self._owner_filter_clauses(owner_id, for_update=False)
+        ok_upd, owner_update_conds = self._owner_filter_clauses(owner_id, for_update=True)
+        if not ok_sel or not ok_upd:
+            raise KeyError(f"任务不存在或无权操作: {task_uid}")
 
         async def _op(db: DbExecutor) -> AsyncTaskRecord:
             stmt = self._select_stmt().where(self._where_with_base(m.col("task_uid") == task_uid, *owner_select_conds))
@@ -772,8 +811,10 @@ class MappedSqlTaskLedgerStore:
         tbl = m.sa_table
         if self._owner_unverifiable(owner_id):
             raise KeyError(f"任务不存在或无权操作: {task_uid}")
-        owner_select_conds = self._owner_filter_clauses(owner_id, for_update=False)
-        owner_update_conds = self._owner_filter_clauses(owner_id, for_update=True)
+        ok_sel, owner_select_conds = self._owner_filter_clauses(owner_id, for_update=False)
+        ok_upd, owner_update_conds = self._owner_filter_clauses(owner_id, for_update=True)
+        if not ok_sel or not ok_upd:
+            raise KeyError(f"任务不存在或无权操作: {task_uid}")
 
         async def _op(db: DbExecutor) -> AsyncTaskRecord:
             stmt = self._select_stmt().where(self._where_with_base(m.col("task_uid") == task_uid, *owner_select_conds))
@@ -847,12 +888,16 @@ class MappedSqlToolAuditStore:
         mapping: TableMappingSpec,
         *,
         sanitizer: TextSanitizer | None = None,
+        post_sanitizer: Callable[[ToolAuditRecord], ToolAuditRecord] | None = None,
         status_resolver: Callable[[RowMapping], ToolAuditStatus] | None = None,
+        row_enricher: Callable[[ToolAuditRecord, RowMapping], ToolAuditRecord] | None = None,
     ) -> None:
         self._sp = coerce_session_provider(session_provider)
         self._m = mapping
         self._sanitizer = sanitizer or TextSanitizer()
+        self._post_sanitizer = post_sanitizer
         self._status_resolver = status_resolver
+        self._row_enricher = row_enricher
 
     def _derive_status(self, row: RowMapping) -> ToolAuditStatus:
         """从独立状态列、自定义解析器或 `ok/error_code` 推导标准化工具调用状态。"""
@@ -878,7 +923,7 @@ class MappedSqlToolAuditStore:
         if conv_uid is None and "_parent_conv_uid" in row:
             conv_uid = row["_parent_conv_uid"]
         user_val = m.get_val(row, "user_id") if m.has_col("user_id") else row.get("_parent_user_id", "")
-        return ToolAuditRecord(
+        rec = ToolAuditRecord(
             audit_uid=str(m.get_val(row, "audit_uid") or f"aud_{uuid.uuid4().hex[:10]}"),
             run_id=str(m.get_val(row, "run_id")),
             conversation_uid=str(conv_uid or ""),
@@ -905,6 +950,7 @@ class MappedSqlToolAuditStore:
             metadata=dict(m.get_val(row, "metadata") or {}) if m.has_col("metadata") else {},
             created_at=_as_utc_req(m.get_val(row, "created_at")) if m.has_col("created_at") else _utc_now(),
         )
+        return self._row_enricher(rec, row) if self._row_enricher is not None else rec
 
     def _build_insert_values(self, cleaned: ToolAuditRecord) -> dict[str, Any]:
         """构建单条工具审计写入列映射字典。"""
@@ -918,7 +964,14 @@ class MappedSqlToolAuditStore:
         m.put_optional(values, "user_id", m.encode_owner(cleaned.user_id))
         audit_uid_val: Any = cleaned.audit_uid
         if m.has_col("audit_uid") and not isinstance(m.col("audit_uid").type, SaString):
-            audit_uid_val = m.encode_id(cleaned.audit_uid)
+            audit_col = m.col("audit_uid")
+            if m.id_codec is not None:
+                audit_uid_val = m.encode_id(cleaned.audit_uid)
+            elif getattr(audit_col, "primary_key", False):
+                # 映射至整型自增主键且未配置 id_codec 时跳过写入，交由数据库自动生成
+                audit_uid_val = None
+            else:
+                audit_uid_val = None
         message_uid_val: Any = cleaned.message_uid
         if m.has_col("message_uid") and not isinstance(m.col("message_uid").type, SaString):
             if isinstance(cleaned.message_uid, str) and not cleaned.message_uid.strip():
@@ -987,7 +1040,7 @@ class MappedSqlToolAuditStore:
             raise KeyError(f"无法为工具审计解析父会话外键: {cleaned.conversation_uid!r}")
 
     async def record_tool_audit(self, record: ToolAuditRecord) -> ToolAuditRecord:
-        cleaned = sanitize_tool_audit(record, self._sanitizer)
+        cleaned = sanitize_tool_audit(record, self._sanitizer, post_sanitizer=self._post_sanitizer)
         tbl = self._m.sa_table
         values = self._build_insert_values(cleaned)
 
@@ -1005,7 +1058,10 @@ class MappedSqlToolAuditStore:
         """单事务批量写入工具审计记录，并按会话去重缓存父表外键查询。"""
         if not records:
             return []
-        cleaned_list = [sanitize_tool_audit(rec, self._sanitizer) for rec in records]
+        cleaned_list = [
+            sanitize_tool_audit(rec, self._sanitizer, post_sanitizer=self._post_sanitizer)
+            for rec in records
+        ]
         tbl = self._m.sa_table
 
         async def _op(db: DbExecutor) -> list[ToolAuditRecord]:
@@ -1061,9 +1117,15 @@ class MappedSqlToolAuditStore:
         conds: list[ColumnElement[bool]] = [*m.base_where]
         if user_id is not None:
             if m.has_col("user_id"):
-                conds.append(m.col("user_id") == m.encode_owner(user_id))
+                ok, encoded = m.try_encode_owner(user_id)
+                if not ok:
+                    return []
+                conds.append(m.col("user_id") == encoded)
             elif use_join and pj is not None and pj.user_id_column and pj.user_id_column in ptbl.c:
-                conds.append(ptbl.c[pj.user_id_column] == pj.encode_owner(user_id))
+                ok, encoded = pj.try_encode_owner(user_id)
+                if not ok:
+                    return []
+                conds.append(ptbl.c[pj.user_id_column] == encoded)
             else:
                 return []
         if conversation_uid is not None:
@@ -1089,9 +1151,21 @@ class MappedSqlToolAuditStore:
                     conds.append(ok_col == (1 if is_ok_target else 0))
         if conds:
             stmt = stmt.where(and_(*conds))
+        order_cols: list[Any] = []
         if m.has_col("created_at"):
-            stmt = stmt.order_by(m.col("created_at").desc())
-        if not need_mem_status_filter:
+            order_cols.append(m.col("created_at").desc())
+        if m.has_col("audit_uid"):
+            order_cols.append(m.col("audit_uid").desc())
+        else:
+            pk_cols = list(tbl.primary_key.columns)
+            if pk_cols:
+                order_cols.append(pk_cols[0].desc())
+        if order_cols:
+            stmt = stmt.order_by(*order_cols)
+        if need_mem_status_filter:
+            # 有界拉取窗口，避免无 status 列存量表大表全量加载 OOM
+            stmt = stmt.limit(max((limit + offset) * 4, 500))
+        else:
             stmt = stmt.offset(offset).limit(limit)
         async with self._sp.read_session() as db:
             rows = (await db.execute(stmt)).mappings().all()
@@ -1185,6 +1259,12 @@ class EmbeddedJsonAuditStore:
                 data.pop("conversationId", None)
                 data.pop("conversationUid", None)
                 data["conversation_uid"] = str(row["_parent_conv_uid"])
+        elif self._conv_col and self._conv_col in row and row[self._conv_col] is not None:
+            existing_conv = data.get("conversation_uid") or data.get("conversationUid") or data.get("conversationId")
+            if not str(existing_conv or "").strip():
+                data.pop("conversationId", None)
+                data.pop("conversationUid", None)
+                data["conversation_uid"] = str(row[self._conv_col])
         if "_parent_user_id" in row and row["_parent_user_id"] is not None:
             raw_uid = data.get("user_id")
             if raw_uid is None or str(raw_uid).strip() == "":
@@ -1192,6 +1272,17 @@ class EmbeddedJsonAuditStore:
             if raw_uid is None or str(raw_uid).strip() == "":
                 data.pop("userId", None)
                 data["user_id"] = str(row["_parent_user_id"])
+        elif self._user_col and self._user_col in row and row[self._user_col] is not None:
+            raw_uid = data.get("user_id")
+            if raw_uid is None or str(raw_uid).strip() == "":
+                raw_uid = data.get("userId")
+            if raw_uid is None or str(raw_uid).strip() == "":
+                data.pop("userId", None)
+                data["user_id"] = str(row[self._user_col])
+        if self._mode_col and self._mode_col in row and row[self._mode_col] is not None:
+            raw_mode = data.get("mode")
+            if raw_mode is None or str(raw_mode).strip() == "":
+                data["mode"] = str(row[self._mode_col])
         if data.get("created_at") is None and data.get("createdAt") is None:
             if self._created_col and self._created_col in row and row[self._created_col] is not None:
                 row_dt = _as_utc(row[self._created_col])
@@ -1284,11 +1375,17 @@ class EmbeddedJsonAuditStore:
         sql_filtered_conv = False
         if user_id is not None:
             if self._user_col and self._user_col in tbl.c:
-                val = self._owner_codec(user_id) if self._owner_codec else user_id
+                try:
+                    val = self._owner_codec(user_id) if self._owner_codec else user_id
+                except (ValueError, TypeError):
+                    return []
                 conds.append(tbl.c[self._user_col] == val)
                 sql_filtered_user = True
             elif use_join and pj is not None and pj.user_id_column and pj.user_id_column in ptbl.c:
-                conds.append(ptbl.c[pj.user_id_column] == pj.encode_owner(user_id))
+                ok, encoded = pj.try_encode_owner(user_id)
+                if not ok:
+                    return []
+                conds.append(ptbl.c[pj.user_id_column] == encoded)
                 sql_filtered_user = True
         if conversation_uid is not None:
             if self._conv_col and self._conv_col in tbl.c:

@@ -1334,3 +1334,119 @@ async def test_testing_contract_helpers_for_microkernel_ports() -> None:
     assert prepared.turn_input.message == "hello"
     await runner.shutdown()
     await loader_app.aclose()
+
+
+async def test_turn_runner_batch_upsert_tool_results_and_contract() -> None:
+    """验证 ToolResultPairingPort 可选批量 upsert_tool_results 与降级回退契约。"""
+    from tidaltolabs.agent_llm import LlmContentBlock, LlmMessage
+
+    from tidaltolabs.agent_runtime.ports import ToolResultUpsertItem
+    from tidaltolabs.agent_runtime.testing import assert_tool_result_pairing_port_batch_contract
+
+    class _BatchPairingStore(_InMemoryPairingStore):
+        def __init__(self, mode: str = "seq") -> None:
+            super().__init__()
+            self.mode = mode
+            self.batch_calls: list[list[ToolResultUpsertItem]] = []
+            self.single_calls: list[str] = []
+
+        async def upsert_tool_result(
+            self,
+            conversation_uid: str,
+            *,
+            call_id: str,
+            name: str,
+            content: str,
+            is_error: bool = False,
+        ) -> bool | None:
+            self.single_calls.append(call_id)
+            return await super().upsert_tool_result(
+                conversation_uid,
+                call_id=call_id,
+                name=name,
+                content=content,
+                is_error=is_error,
+            )
+
+        async def upsert_tool_results(
+            self,
+            conversation_uid: str,
+            items: Sequence[ToolResultUpsertItem],
+        ) -> Sequence[bool] | bool | None:
+            self.batch_calls.append(list(items))
+            if self.mode == "raise":
+                raise RuntimeError("boom")
+            if self.mode == "all_false":
+                return False
+            results: list[bool] = []
+            for it in items:
+                ok = await super().upsert_tool_result(
+                    conversation_uid,
+                    call_id=it.call_id,
+                    name=it.name,
+                    content=it.content,
+                    is_error=it.is_error,
+                )
+                results.append(bool(ok))
+            return results
+
+    contract_store = _BatchPairingStore(mode="seq")
+    await assert_tool_result_pairing_port_batch_contract(
+        contract_store,
+        contract_store,
+        conversation_uid="conv_batch_contract",
+    )
+
+    # 验证 TurnRunner 优先走批量路径且仅回退 False 条目
+    batch_store = _BatchPairingStore(mode="seq")
+    await batch_store.append_messages(
+        "conv_batch_runner",
+        [
+            CanonicalMessage(
+                id="asst_b1",
+                role="assistant",
+                blocks=[
+                    ToolCallBlock(call_id="b1", name="t1", arguments={}),
+                    ToolCallBlock(call_id="b2", name="t2", arguments={}),
+                ],
+            )
+        ],
+    )
+    await batch_store.repair_paused_siblings("conv_batch_runner", paused_call_id="b1", placeholder_content="占位")
+
+    app = AgentRuntimeApp(llm=None)
+    app.register_mode(ModeSpec(name="im", system_prompt="sys", model_slots={"main": "chat.main"}))
+    runner = TurnRunner(app=app, history=batch_store, pairing_port=batch_store, auto_compact_history=False)
+    from tidaltolabs.agent_core import TurnInput
+
+    from tidaltolabs.agent_runtime.runner import _RunnerExecutionSession
+
+    sess = _RunnerExecutionSession(
+        runner=runner,
+        run_id="r_batch",
+        conversation_uid="conv_batch_runner",
+        user_id="u1",
+        username="u1",
+        mode="im",
+        principal="u1",
+        turn_input=TurnInput(message="hi", mode="im"),
+        is_cancelled=None,
+        before_step=None,
+        on_step_persisted=None,
+    )
+    await sess._combined_on_step_persisted(
+        [
+            LlmMessage(
+                role="tool",
+                blocks=(
+                    LlmContentBlock(type="tool_result", call_id="b2", name="t2", content="已覆写"),
+                    LlmContentBlock(type="tool_result", call_id="b_new", name="t3", content="需回退"),
+                ),
+            )
+        ],
+        "tool_results",
+    )
+    assert len(batch_store.batch_calls) == 1
+    assert batch_store.single_calls == []
+    await runner.shutdown()
+    await app.aclose()

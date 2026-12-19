@@ -1061,3 +1061,124 @@ async def test_b12_sqlalchemy_adapters_batch_status_created_at_and_contract() ->
     assert [r.audit_uid for r in std_batch] == ["std_aud_1", "std_aud_2"]
 
     await engine.dispose()
+
+
+async def test_rc2_owner_codec_fail_closed_enricher_and_mode_backfill() -> None:
+    """验证 RC2：非法 owner_id 读取 Fail-Closed、post_sanitizer/row_enricher、mode_column 回填与自增 PK 跳过。"""
+    engine = create_async_engine("sqlite+aiosqlite:///:memory:")
+    md = MetaData()
+    convs = Table(
+        "rc2_conv",
+        md,
+        Column("id", Integer, primary_key=True, autoincrement=True),
+        Column("conv_uid", String(64), nullable=False, unique=True),
+        Column("user_id", Integer, nullable=False),
+        Column("mode", String(32), nullable=False, default="default"),
+        Column("title", String(128), nullable=False, default=""),
+    )
+    msgs = Table(
+        "rc2_msg",
+        md,
+        Column("id", Integer, primary_key=True, autoincrement=True),
+        Column("conversation_id", Integer, nullable=False),
+        Column("run_id", String(64), nullable=False),
+        Column("mode", String(32), nullable=False),
+        Column("role", String(16), nullable=False),
+        Column("evidence", JSON, nullable=True),
+        Column("created_at", DateTime(timezone=False), nullable=False),
+    )
+    tools = Table(
+        "rc2_tool",
+        md,
+        Column("id", Integer, primary_key=True, autoincrement=True),
+        Column("conversation_id", Integer, nullable=False),
+        Column("run_id", String(64), nullable=False),
+        Column("mode", String(32), nullable=False),
+        Column("tool_name", String(64), nullable=False),
+        Column("ok", Integer, nullable=False),
+        Column("error_code", String(64), nullable=True),
+        Column("created_at", DateTime(timezone=False), nullable=False),
+    )
+    async with engine.begin() as conn:
+        await conn.run_sync(md.create_all)
+        await conn.execute(convs.insert().values(id=1, conv_uid="c_rc2", user_id=7, mode="bi", title="t"))
+        await conn.execute(
+            msgs.insert().values(
+                conversation_id=1,
+                run_id="r_rc2",
+                mode="bi",
+                role="assistant",
+                # 故意缺少 mode / user_id / conversation_uid，验证均从行与父表自动回填
+                evidence={"turn_audit": {"run_id": "r_rc2", "status": "succeeded"}},
+                created_at=datetime(2026, 12, 1, 10, 0, 0),
+            )
+        )
+
+    pj = ParentJoinSpec(
+        parent_table=convs,
+        fk_column="conversation_id",
+        parent_pk_column="id",
+        conversation_uid_column="conv_uid",
+        user_id_column="user_id",
+        owner_codec=int,
+    )
+    from tidaltolabs.agent_runtime_sqlalchemy import MappedSqlConversationStore
+
+    conv_store = MappedSqlConversationStore(
+        engine,
+        TableMappingSpec(
+            table=convs,
+            columns={"conversation_uid": "conv_uid"},
+            owner_codec=int,
+        ),
+    )
+    # 非数字 user_id 查询应 Fail-Closed 返回空而非抛 ValueError
+    assert await conv_store.get_conversation("c_rc2", user_id="not-an-int") is None
+    assert await conv_store.list_conversations(user_id="not-an-int") == []
+
+    emb_store = EmbeddedJsonAuditStore(
+        engine,
+        table=msgs,
+        json_column="evidence",
+        nested_key="turn_audit",
+        mode_column="mode",
+        parent_join=pj,
+    )
+    assert await emb_store.list_turn_audits(user_id="not-an-int") == []
+    turn_rows = await emb_store.list_turn_audits(user_id=7, mode="bi")
+    assert len(turn_rows) == 1
+    assert turn_rows[0].mode == "bi"
+    assert turn_rows[0].user_id == "7"
+    assert turn_rows[0].conversation_uid == "c_rc2"
+
+    tool_store = MappedSqlToolAuditStore(
+        engine,
+        TableMappingSpec(
+            table=tools,
+            columns={"audit_uid": "id"},
+            parent_join=pj,
+        ),
+        post_sanitizer=lambda rec: rec.model_copy(update={"tool_name": rec.tool_name.lower()}),
+        row_enricher=lambda rec, _row: rec.model_copy(update={"metadata": {"enriched": True}}),
+    )
+    saved = await tool_store.record_tool_audit(
+        ToolAuditRecord(
+            audit_uid="aud_str_ignored_for_autoinc_pk",
+            run_id="r_rc2",
+            conversation_uid="c_rc2",
+            user_id="7",
+            mode="bi",
+            step_id="s1",
+            phase="act_tools",
+            tool_name="RUN_SQL",
+            status="ok",
+            ok=True,
+        )
+    )
+    assert saved.tool_name == "run_sql"
+    assert await tool_store.list_tool_audits(user_id="not-an-int") == []
+    loaded = await tool_store.list_tool_audits(user_id=7, status="ok")
+    assert len(loaded) == 1
+    assert loaded[0].metadata == {"enriched": True}
+
+    await engine.dispose()

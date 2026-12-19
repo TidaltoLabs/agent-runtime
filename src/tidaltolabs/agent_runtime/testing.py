@@ -17,13 +17,16 @@ from tidaltolabs.agent_protocol import (
     TurnAuditRecord,
 )
 
+from tidaltolabs.agent_runtime.artifacts import ArtifactStore
 from tidaltolabs.agent_runtime.audit import AuditStore
+from tidaltolabs.agent_runtime.errors import ArtifactSecurityError
 from tidaltolabs.agent_runtime.hitl_store import HitlDraft, HitlDraftStore
 from tidaltolabs.agent_runtime.ports import (
     EmptyReplyFallbackPort,
     PreparedTurn,
     TaskLedgerPort,
     ToolResultPairingPort,
+    ToolResultUpsertItem,
     TurnContextLoader,
     TurnHistoryPort,
     TurnLoadRequest,
@@ -355,13 +358,125 @@ async def verify_turn_context_loader_contract(
     return prepared
 
 
+async def verify_artifact_store_contract(
+    store: ArtifactStore,
+    *,
+    owner_id: str = "owner_a",
+    other_owner_id: str = "owner_b",
+) -> None:
+    """校验 ArtifactStore 保存、属主隔离读写/删除、流式读取与过期清理契约。"""
+    uid = f"art_c_{uuid.uuid4().hex[:8]}"
+    payload = b"hello-artifact-contract-bytes"
+    ref = await store.save(
+        uid,
+        "report.txt",
+        "text/plain",
+        payload,
+        scope="contract",
+        owner_id=owner_id,
+    )
+    assert ref.artifact_uid == uid
+    assert ref.size_bytes == len(payload)
+
+    got_ref = await store.get_ref(uid)
+    assert got_ref is not None and got_ref.storage_key == ref.storage_key
+
+    _, data = await store.read_bytes(ref.storage_key, expected_owner_id=owner_id)
+    assert data == payload
+
+    chunks: list[bytes] = []
+    _, stream = await store.open_stream(ref.storage_key, expected_owner_id=owner_id, chunk_size=8)
+    async for ch in stream:
+        chunks.append(ch)
+    assert b"".join(chunks) == payload
+
+    # 跨属主读取与删除均必须抛 ArtifactSecurityError
+    try:
+        await store.read_bytes(ref.storage_key, expected_owner_id=other_owner_id)
+    except ArtifactSecurityError:
+        pass
+    else:
+        raise AssertionError("跨属主 read_bytes 必须抛出 ArtifactSecurityError")
+
+    try:
+        await store.delete(ref.storage_key, expected_owner_id=other_owner_id)
+    except ArtifactSecurityError:
+        pass
+    else:
+        raise AssertionError("跨属主 delete 必须抛出 ArtifactSecurityError")
+
+    assert await store.delete(ref.storage_key, expected_owner_id=owner_id) is True
+    assert await store.delete(ref.storage_key, expected_owner_id=owner_id) is False
+
+    # 过期清理契约
+    exp_uid = f"art_exp_{uuid.uuid4().hex[:8]}"
+    await store.save(
+        exp_uid,
+        "expired.txt",
+        "text/plain",
+        b"old",
+        scope="contract",
+        owner_id=owner_id,
+        ttl_seconds=1,
+    )
+    removed = await store.purge_expired(now=datetime.now(timezone.utc) + timedelta(seconds=10))
+    assert removed >= 1
+
+
+async def assert_tool_result_pairing_port_batch_contract(
+    history: TurnHistoryPort,
+    pairing: ToolResultPairingPort,
+    *,
+    conversation_uid: str | None = None,
+) -> None:
+    """校验可选批量 `upsert_tool_results` 契约（幂等覆写 + 无占位回退语义）。"""
+    batch_fn = getattr(pairing, "upsert_tool_results", None)
+    assert callable(batch_fn), "pairing 未实现 upsert_tool_results 批量方法"
+    cid = conversation_uid or f"conv_pair_batch_{uuid.uuid4().hex[:8]}"
+    await history.append_messages(
+        cid,
+        [
+            CanonicalMessage(
+                id=f"asst_{uuid.uuid4().hex[:6]}",
+                role="assistant",
+                blocks=[
+                    ToolCallBlock(call_id="c1", name="t1", arguments={}),
+                    ToolCallBlock(call_id="c2", name="t2", arguments={}),
+                ],
+            )
+        ],
+    )
+    await pairing.repair_paused_siblings(cid, paused_call_id="c1", placeholder_content="占位")
+    res = await batch_fn(
+        cid,
+        [
+            ToolResultUpsertItem(call_id="c2", name="t2", content="batch-v1"),
+            ToolResultUpsertItem(call_id="c_missing", name="t_miss", content="miss"),
+        ],
+    )
+    if isinstance(res, Sequence) and not isinstance(res, (str, bytes)):
+        assert len(res) == 2
+        assert res[0] is not False
+    await batch_fn(cid, [ToolResultUpsertItem(call_id="c2", name="t2", content="batch-v2")])
+    recent = await history.get_recent_messages(cid, limit=10)
+    c2_texts = [
+        blk.content
+        for m in recent
+        for blk in m.blocks
+        if isinstance(blk, ToolResultBlock) and blk.call_id == "c2"
+    ]
+    assert c2_texts == ["batch-v2"], "批量 upsert_tool_results 必须原地幂等覆写"
+
+
 assert_tool_result_pairing_port_contract = verify_tool_result_pairing_contract
 assert_empty_reply_fallback_port_contract = verify_empty_reply_fallback_contract
 
 
 __all__ = [
     "assert_empty_reply_fallback_port_contract",
+    "assert_tool_result_pairing_port_batch_contract",
     "assert_tool_result_pairing_port_contract",
+    "verify_artifact_store_contract",
     "verify_audit_store_contract",
     "verify_conversation_store_contract",
     "verify_empty_reply_fallback_contract",

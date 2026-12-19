@@ -131,7 +131,12 @@ class ArtifactStore(Protocol):
 
     async def get_ref(self, artifact_uid: str) -> ArtifactRef | None: ...
 
-    async def delete(self, storage_key: str) -> bool: ...
+    async def delete(
+        self,
+        storage_key: str,
+        *,
+        expected_owner_id: str | None = None,
+    ) -> bool: ...
 
     async def purge_expired(self, now: datetime | None = None) -> int: ...
 
@@ -251,12 +256,21 @@ class InMemoryArtifactStore:
             item = self._by_key.get(key)
             return item[0].ref if item else None
 
-    async def delete(self, storage_key: str) -> bool:
+    async def delete(
+        self,
+        storage_key: str,
+        *,
+        expected_owner_id: str | None = None,
+    ) -> bool:
         async with self._lock:
-            item = self._by_key.pop(storage_key, None)
+            item = self._by_key.get(storage_key)
             if item is None:
                 return False
-            self._uid_to_key.pop(item[0].ref.artifact_uid, None)
+            rec, _ = item
+            if expected_owner_id is not None and (rec.owner_id is None or rec.owner_id != expected_owner_id):
+                raise ArtifactSecurityError("无权删除其他用户或无归属者的产物。")
+            self._by_key.pop(storage_key, None)
+            self._uid_to_key.pop(rec.ref.artifact_uid, None)
             return True
 
     async def purge_expired(self, now: datetime | None = None) -> int:
@@ -524,17 +538,30 @@ class LocalFsArtifactStore:
         async with self._lock:
             return await asyncio.to_thread(_scan_ref_sync)
 
-    async def delete(self, storage_key: str) -> bool:
+    async def delete(
+        self,
+        storage_key: str,
+        *,
+        expected_owner_id: str | None = None,
+    ) -> bool:
         target = self._resolve_safe_path(storage_key)
         meta_path = self._meta_path(target)
 
         def _delete_sync() -> bool:
             existed = target.exists() or meta_path.exists()
+            if not existed:
+                return False
+            if expected_owner_id is not None:
+                if not meta_path.is_file():
+                    raise ArtifactSecurityError("无权删除无元信息或无归属者的产物。")
+                rec = StoredArtifactRecord.model_validate_json(meta_path.read_text(encoding="utf-8"))
+                if rec.owner_id is None or rec.owner_id != expected_owner_id:
+                    raise ArtifactSecurityError("无权删除其他用户或无归属者的产物。")
             if target.exists():
                 target.unlink()
             if meta_path.exists():
                 meta_path.unlink()
-            return existed
+            return True
 
         async with self._lock:
             return await asyncio.to_thread(_delete_sync)

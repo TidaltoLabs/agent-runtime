@@ -99,6 +99,16 @@ class TurnContextLoader(Protocol):
     async def load_turn(self, request: TurnLoadRequest) -> PreparedTurn: ...
 
 
+@dataclass(frozen=True, slots=True)
+class ToolResultUpsertItem:
+    """批量工具结果原地覆写/落库条目（配合 `ToolResultPairingPort.upsert_tool_results` 使用）。"""
+
+    call_id: str
+    name: str
+    content: str
+    is_error: bool = False
+
+
 @runtime_checkable
 class ToolResultPairingPort(Protocol):
     """HITL 暂停/恢复场景下的 C7 `assistant(tool_calls)` <-> `role='tool'` 配对维护端口。"""
