@@ -365,30 +365,40 @@ class AsyncJobManager:
                 return
             task_succeeded = True
 
-            # 按 (conversation_uid, task_uid) 幂等向对话历史追加交付卡片
+            # 按 (conversation_uid, task_uid) 幂等向对话历史追加交付卡片；
+            # 任务状态已持久化为 succeeded，交付卡片失败仅记告警，严禁回落至 fail_task / status="failed" 分支
             if ctx.conversation_uid and self._conversations is not None:
-                if self._delivery_message_builder is not None:
-                    delivery_msg = self._delivery_message_builder(task_uid, handler.task_kind, title, art_ref)
-                else:
-                    delivery_msg = CanonicalMessage(
-                        id=f"msg_{uuid.uuid4().hex[:10]}",
-                        role="assistant",
-                        blocks=[
-                            TextBlock(text=f"异步任务「{title}」已完成，可查看或下载产出文件：{art_ref.filename}。"),
-                            ArtifactRefBlock(
-                                task_uid=task_uid,
-                                task_type=handler.task_kind,
-                                title=title,
-                                status="succeeded",
-                            ),
-                        ],
-                        metadata={
-                            "taskUid": task_uid,
-                            "artifactUid": art_ref.artifact_uid,
-                            "storageKey": art_ref.storage_key,
-                        },
+                try:
+                    if self._delivery_message_builder is not None:
+                        delivery_msg = self._delivery_message_builder(task_uid, handler.task_kind, title, art_ref)
+                    else:
+                        delivery_msg = CanonicalMessage(
+                            id=f"msg_{uuid.uuid4().hex[:10]}",
+                            role="assistant",
+                            blocks=[
+                                TextBlock(text=f"异步任务「{title}」已完成，可查看或下载产出文件：{art_ref.filename}。"),
+                                ArtifactRefBlock(
+                                    task_uid=task_uid,
+                                    task_type=handler.task_kind,
+                                    title=title,
+                                    status="succeeded",
+                                ),
+                            ],
+                            metadata={
+                                "taskUid": task_uid,
+                                "artifactUid": art_ref.artifact_uid,
+                                "storageKey": art_ref.storage_key,
+                            },
+                        )
+                    await self._conversations.append_delivery_message_atomic(
+                        ctx.conversation_uid, delivery_msg, task_uid
                     )
-                await self._conversations.append_delivery_message_atomic(ctx.conversation_uid, delivery_msg, task_uid)
+                except Exception:
+                    logger.warning(
+                        "写入异步任务成功交付消息失败 task_uid=%s",
+                        task_uid,
+                        exc_info=True,
+                    )
 
             await self._try_publish(
                 run_id,
@@ -404,6 +414,10 @@ class AsyncJobManager:
                 conversation_uid=ctx.conversation_uid,
             )
         except asyncio.CancelledError:
+            if task_succeeded:
+                # 已完成 complete_task 持久化后若遇停机取消，禁止回退覆盖 succeeded 终态
+                logger.warning("异步任务已成功但收尾交付被取消 task_uid=%s", task_uid)
+                return
             terminal_status: TaskStatus = "interrupted" if self._pool.is_shutting_down else "cancelled"
             term_msg = "服务停机导致任务中断" if self._pool.is_shutting_down else "任务已取消"
             await self._ledger.fail_task(
@@ -437,6 +451,9 @@ class AsyncJobManager:
                 conversation_uid=ctx.conversation_uid,
             )
         except Exception as exc:
+            if task_succeeded:
+                logger.warning("异步任务已成功但收尾阶段异常 task_uid=%s", task_uid, exc_info=True)
+                return
             if self._error_formatter is not None:
                 try:
                     err_msg = self._error_formatter(exc)

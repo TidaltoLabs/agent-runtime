@@ -1450,3 +1450,130 @@ async def test_turn_runner_batch_upsert_tool_results_and_contract() -> None:
     assert batch_store.single_calls == []
     await runner.shutdown()
     await app.aclose()
+
+
+async def test_turn_runner_parallel_tools_batch_upsert_end_to_end() -> None:
+    """端到端验证 TurnRunner.run_turn() 并行执行 2 个只读工具时单次批量调用 upsert_tool_results(len==2)。"""
+    from tidaltolabs.agent_core import (
+        AgentRuntimeApp,
+        ModeSpec,
+        ToolResult,
+        ToolRiskLevel,
+        local_tool,
+    )
+    from tidaltolabs.agent_llm import (
+        ChatStreamChunk,
+        LlmContentBlock,
+        LlmMessage,
+        ToolCall,
+    )
+
+    from tidaltolabs.agent_runtime.ports import ToolResultUpsertItem
+
+    class _FakeParallelLlm:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def chat(self, _slot: str) -> Any:
+            return self
+
+        def resolve_capability(self, _slot: str) -> dict[str, Any]:
+            return {"context_window": 32000}
+
+        async def stream(self, _messages: Any, **_kwargs: Any) -> AsyncIterator[ChatStreamChunk]:
+            self.calls += 1
+            if self.calls == 1:
+                yield ChatStreamChunk(
+                    kind="done",
+                    tool_calls=(
+                        ToolCall(id="c1", name="t_a", arguments="{}"),
+                        ToolCall(id="c2", name="t_b", arguments="{}"),
+                    ),
+                    finish_reason="tool_calls",
+                )
+            else:
+                yield ChatStreamChunk(kind="content_delta", delta="完成")
+                yield ChatStreamChunk(kind="done", finish_reason="stop")
+
+        async def aclose(self) -> None:
+            return None
+
+    class _SpyPairingStore(_InMemoryPairingStore):
+        def __init__(self) -> None:
+            super().__init__()
+            self.batch_calls: list[list[ToolResultUpsertItem]] = []
+
+        async def upsert_tool_results(
+            self,
+            conversation_uid: str,
+            items: Sequence[ToolResultUpsertItem],
+        ) -> list[bool]:
+            self.batch_calls.append(list(items))
+            out: list[bool] = []
+            for it in items:
+                ok = await super().upsert_tool_result(
+                    conversation_uid,
+                    call_id=it.call_id,
+                    name=it.name,
+                    content=it.content,
+                    is_error=it.is_error,
+                )
+                out.append(bool(ok))
+            return out
+
+    store = _SpyPairingStore()
+    app = AgentRuntimeApp(llm=None)
+    app.register_mode(ModeSpec(name="im", system_prompt="sys", model_slots={"main": "chat.main"}))
+
+    @local_tool(
+        name="t_a",
+        description="t_a",
+        parameters_schema={"type": "object", "properties": {}},
+        concurrency_safe=True,
+        risk_level=ToolRiskLevel.READ,
+    )
+    async def _t_a(_args: dict[str, Any], _ctx: Any) -> ToolResult:
+        return ToolResult(ok=True, text="ok")
+
+    @local_tool(
+        name="t_b",
+        description="t_b",
+        parameters_schema={"type": "object", "properties": {}},
+        concurrency_safe=True,
+        risk_level=ToolRiskLevel.READ,
+    )
+    async def _t_b(_args: dict[str, Any], _ctx: Any) -> ToolResult:
+        return ToolResult(ok=True, text="ok")
+
+    app.registry.register(_t_a)
+    app.registry.register(_t_b)
+
+    runner = TurnRunner(
+        app=app,
+        history=store,
+        pairing_port=store,
+        persist_intermediate_steps=False,
+        persist_final_assistant=False,
+        dedupe_paired_tool_results=True,
+        auto_compact_history=False,
+    )
+    from tidaltolabs.agent_runtime.ports import TurnLoadRequest
+
+    outcome = await runner.run_turn(
+        TurnLoadRequest(
+            conversation_uid="conv_par_2",
+            user_id="u1",
+            username="u1",
+            message="查两项",
+            mode="im",
+            principal="u1",
+        ),
+        llm=_FakeParallelLlm(),
+    )
+    assert outcome.final_text == "完成"
+    assert len(store.batch_calls) == 1
+    assert [it.call_id for it in store.batch_calls[0]] == ["c1", "c2"]
+    # 断言内部 LlmMessage 辅助类型保持可用
+    _ = LlmMessage(role="tool", blocks=(LlmContentBlock(type="tool_result", call_id="x", name="y", content="z"),))
+    await runner.shutdown()
+    await app.aclose()

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import uuid
 import weakref
 from collections.abc import Callable, Mapping, Sequence
@@ -35,6 +36,8 @@ from tidaltolabs.agent_runtime import (
 )
 
 from tidaltolabs.agent_runtime_sqlalchemy.session import DbExecutor, SessionProvider, coerce_session_provider
+
+logger = logging.getLogger(__name__)
 
 
 def _utc_now() -> datetime:
@@ -891,6 +894,7 @@ class MappedSqlToolAuditStore:
         post_sanitizer: Callable[[ToolAuditRecord], ToolAuditRecord] | None = None,
         status_resolver: Callable[[RowMapping], ToolAuditStatus] | None = None,
         row_enricher: Callable[[ToolAuditRecord, RowMapping], ToolAuditRecord] | None = None,
+        max_scan_rows: int = 5000,
     ) -> None:
         self._sp = coerce_session_provider(session_provider)
         self._m = mapping
@@ -898,6 +902,7 @@ class MappedSqlToolAuditStore:
         self._post_sanitizer = post_sanitizer
         self._status_resolver = status_resolver
         self._row_enricher = row_enricher
+        self._max_scan_rows = max(1, int(max_scan_rows))
 
     def _derive_status(self, row: RowMapping) -> ToolAuditStatus:
         """从独立状态列、自定义解析器或 `ok/error_code` 推导标准化工具调用状态。"""
@@ -965,11 +970,17 @@ class MappedSqlToolAuditStore:
         audit_uid_val: Any = cleaned.audit_uid
         if m.has_col("audit_uid") and not isinstance(m.col("audit_uid").type, SaString):
             audit_col = m.col("audit_uid")
-            if m.id_codec is not None:
-                audit_uid_val = m.encode_id(cleaned.audit_uid)
-            elif getattr(audit_col, "primary_key", False):
-                # 映射至整型自增主键且未配置 id_codec 时跳过写入，交由数据库自动生成
+            autoinc = getattr(audit_col, "autoincrement", True)
+            is_autoinc = (autoinc is True) or (
+                autoinc == "auto"
+                and len(m.sa_table.primary_key.columns) == 1
+                and not audit_col.foreign_keys
+            )
+            if getattr(audit_col, "primary_key", False) and is_autoinc:
+                # 映射至单列非外键整型自增主键时优先跳过写入（即便已为 message_uid 配置 id_codec），交由数据库自动生成
                 audit_uid_val = None
+            elif m.id_codec is not None:
+                audit_uid_val = m.encode_id(cleaned.audit_uid)
             else:
                 audit_uid_val = None
         message_uid_val: Any = cleaned.message_uid
@@ -1163,14 +1174,19 @@ class MappedSqlToolAuditStore:
         if order_cols:
             stmt = stmt.order_by(*order_cols)
         if need_mem_status_filter:
-            # 有界拉取窗口，避免无 status 列存量表大表全量加载 OOM
-            stmt = stmt.limit(max((limit + offset) * 4, 500))
+            # 有界拉取窗口并受 max_scan_rows 硬上限约束，避免无 status 列存量表大表加载 OOM
+            stmt = stmt.limit(min(self._max_scan_rows, max((limit + offset) * 4, 500)))
         else:
             stmt = stmt.offset(offset).limit(limit)
         async with self._sp.read_session() as db:
             rows = (await db.execute(stmt)).mappings().all()
         decoded = [self._row_to_tool(r) for r in rows]
         if need_mem_status_filter:
+            if len(rows) >= self._max_scan_rows:
+                logger.warning(
+                    "MappedSqlToolAuditStore 内存状态过滤命中 max_scan_rows=%s 上限，结果可能被截断",
+                    self._max_scan_rows,
+                )
             target = str(status)
             filtered = [rec for rec in decoded if rec.status == target]
             return filtered[offset : offset + limit]

@@ -196,3 +196,144 @@ async def test_artifact_store_contract_delete_owner_isolation(tmp_path: Path) ->
 
     local = LocalFsArtifactStore(tmp_path / "contract_artifacts")
     await verify_artifact_store_contract(local, owner_id="u1", other_owner_id="u2")
+
+
+async def test_async_task_runner_delivery_card_failure_keeps_succeeded() -> None:
+    """验证任务 complete_task 成功后，交付卡片写入异常不会误落入 fail_task / status='failed' 分支。"""
+    from tidaltolabs.agent_core import AgentContext, ArtifactResult
+
+    from tidaltolabs.agent_runtime import AsyncJobManager, InMemoryRunBroker
+
+    class _FailingDeliveryStore(InMemoryConversationStore):
+        async def append_delivery_message_atomic(
+            self,
+            conversation_uid: str,
+            message: CanonicalMessage,
+            task_uid: str,
+        ) -> bool:
+            raise RuntimeError("delivery card DB hiccup")
+
+    class _DummyHandler:
+        task_kind = "report"
+
+        async def run(
+            self,
+            _task_uid: str,
+            _payload: dict[str, object],
+            _ctx: AgentContext,
+            _progress_cb: object,
+        ) -> ArtifactResult:
+            return ArtifactResult(filename="r.txt", mime_type="text/plain", content=b"hello")
+
+    published_frames: list[object] = []
+
+    class _SpyBroker(InMemoryRunBroker):
+        async def publish(self, run_id: str, frame: object) -> int:
+            published_frames.append(frame)
+            return await super().publish(run_id, frame)  # type: ignore[arg-type]
+
+    async def _listener(_cid: str, frame: object) -> None:
+        published_frames.append(frame)
+
+    ledger = InMemoryTaskLedgerStore()
+    artifacts = InMemoryArtifactStore()
+    conversations = _FailingDeliveryStore()
+    await conversations.create_conversation("c_ok", user_id="u1", mode="report")
+    broker = _SpyBroker()
+    fail_builder_called = False
+
+    def _fail_builder(*_args: object) -> CanonicalMessage:
+        nonlocal fail_builder_called
+        fail_builder_called = True
+        return CanonicalMessage(id="m_fail", role="assistant", blocks=[TextBlock(text="fail")])
+
+    mgr = AsyncJobManager(
+        task_ledger=ledger,
+        artifacts=artifacts,
+        broker=broker,
+        conversations=conversations,
+        task_event_listener=_listener,
+        failure_message_builder=_fail_builder,
+    )
+    ctx = AgentContext(
+        user_id="u1",
+        username="u1",
+        conversation_uid="c_ok",
+        run_id="r_deliv_err",
+        mode="report",
+        principal="u1",
+        llm=None,
+    )
+    rec = await mgr.submit(
+        handler=_DummyHandler(),
+        task_type="report",
+        title="测试报告",
+        payload={},
+        ctx=ctx,
+        task_uid="tsk_deliv_err",
+        run_id="r_deliv_err",
+    )
+    final_rec = await mgr.wait_for(rec.task_uid)
+    assert final_rec is not None
+    assert final_rec.status == "succeeded"
+    assert fail_builder_called is False
+    assert any(
+        getattr(f, "event", None) == "async_task_updated" and getattr(f.payload, "status", None) == "succeeded"  # type: ignore[attr-defined]
+        for f in published_frames
+    )
+    assert not any(
+        getattr(f, "event", None) == "async_task_updated" and getattr(f.payload, "status", None) == "failed"  # type: ignore[attr-defined]
+        for f in published_frames
+    )
+
+    # 验证交付卡片写入期间抛出 CancelledError 时仍不得覆盖 succeeded 终态
+    import asyncio as _asyncio
+
+    class _CancellingDeliveryStore(InMemoryConversationStore):
+        async def append_delivery_message_atomic(
+            self,
+            conversation_uid: str,
+            message: CanonicalMessage,
+            task_uid: str,
+        ) -> bool:
+            raise _asyncio.CancelledError("shutdown during delivery card")
+
+    cancel_conv = _CancellingDeliveryStore()
+    await cancel_conv.create_conversation("c_cancel", user_id="u1", mode="report")
+    cancel_frames: list[object] = []
+
+    async def _cancel_listener(_cid: str, frame: object) -> None:
+        cancel_frames.append(frame)
+
+    cancel_mgr = AsyncJobManager(
+        task_ledger=ledger,
+        artifacts=artifacts,
+        broker=broker,
+        conversations=cancel_conv,
+        task_event_listener=_cancel_listener,
+    )
+    rec_c = await cancel_mgr.submit(
+        handler=_DummyHandler(),
+        task_type="report",
+        title="取消竞态报告",
+        payload={},
+        ctx=AgentContext(
+            user_id="u1",
+            username="u1",
+            conversation_uid="c_cancel",
+            run_id="r_deliv_cancel",
+            mode="report",
+            principal="u1",
+            llm=None,
+        ),
+        task_uid="tsk_deliv_cancel",
+        run_id="r_deliv_cancel",
+    )
+    final_c = await cancel_mgr.wait_for(rec_c.task_uid)
+    assert final_c is not None
+    assert final_c.status == "succeeded"
+    assert not any(
+        getattr(f, "event", None) == "async_task_updated"
+        and getattr(f.payload, "status", None) in {"cancelled", "interrupted", "failed"}  # type: ignore[attr-defined]
+        for f in cancel_frames
+    )

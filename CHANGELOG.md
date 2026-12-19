@@ -2,6 +2,12 @@
 
 所有重要变更都将记录在本文件中。格式遵循 Keep a Changelog。
 
+## [1.0.0-rc.3] - 2026-12-19
+
+- `AsyncTaskRunner`：在 `complete_task` 确认 `succeeded` 后隔离 `delivery_message_builder` + `append_delivery_message_atomic` 异常，避免交付卡片写入失败误入 `fail_task` / `status="failed"` 分支。
+- `MappedSqlToolAuditStore`：`_build_insert_values` 将整型自增主键跳过判定提前至 `id_codec` 之前，避免 `message_uid -> message_id` 编解码器误覆盖自增主键；新增 `max_scan_rows: int = 5000` 硬上限保护内存过滤窗口。
+- 全 3 包收紧 `httpx>=0.27,<1.0`；全 8 仓锁步对齐 `v1.0.0-rc.3`（PyPI `1.0.0rc3`）。
+
 ## [1.0.0-rc.2] - 2026-12-19
 
 - 新增 `ToolResultUpsertItem` 与 `TurnRunner` 可选批量 `upsert_tool_results` 适配（兼容 `Sequence[bool] | bool | None` 与异常降级）。

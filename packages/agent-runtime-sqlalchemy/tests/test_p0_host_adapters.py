@@ -1063,7 +1063,9 @@ async def test_b12_sqlalchemy_adapters_batch_status_created_at_and_contract() ->
     await engine.dispose()
 
 
-async def test_rc2_owner_codec_fail_closed_enricher_and_mode_backfill() -> None:
+async def test_rc2_owner_codec_fail_closed_enricher_and_mode_backfill(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
     """验证 RC2：非法 owner_id 读取 Fail-Closed、post_sanitizer/row_enricher、mode_column 回填与自增 PK 跳过。"""
     engine = create_async_engine("sqlite+aiosqlite:///:memory:")
     md = MetaData()
@@ -1180,5 +1182,54 @@ async def test_rc2_owner_codec_fail_closed_enricher_and_mode_backfill() -> None:
     loaded = await tool_store.list_tool_audits(user_id=7, status="ok")
     assert len(loaded) == 1
     assert loaded[0].metadata == {"enriched": True}
+
+    # 验证同时配置 id_codec=int 时仍跳过整型自增主键，且 max_scan_rows 硬上限生效
+    tool_store_codec = MappedSqlToolAuditStore(
+        engine,
+        TableMappingSpec(
+            table=tools,
+            columns={"audit_uid": "id"},
+            parent_join=pj,
+            id_codec=int,
+        ),
+        max_scan_rows=2,
+    )
+    saved_codec = await tool_store_codec.record_tool_audit(
+        ToolAuditRecord(
+            audit_uid="aud_non_int_with_codec",
+            run_id="r_rc3",
+            conversation_uid="c_rc2",
+            user_id="7",
+            mode="bi",
+            step_id="s2",
+            phase="act_tools",
+            tool_name="RUN_SQL",
+            status="ok",
+            ok=True,
+        )
+    )
+    assert saved_codec.run_id == "r_rc3"
+    assert tool_store_codec._max_scan_rows == 2
+    # 再写入第 3 条记录，验证内存状态过滤真正受 max_scan_rows=2 硬上限截断并打印告警
+    await tool_store_codec.record_tool_audit(
+        ToolAuditRecord(
+            audit_uid="aud_third_row",
+            run_id="r_rc4",
+            conversation_uid="c_rc2",
+            user_id="7",
+            mode="bi",
+            step_id="s3",
+            phase="act_tools",
+            tool_name="RUN_SQL",
+            status="ok",
+            ok=True,
+        )
+    )
+    import logging as _logging
+
+    with caplog.at_level(_logging.WARNING):
+        capped = await tool_store_codec.list_tool_audits(user_id=7, status="ok", limit=10)
+    assert len(capped) == 2
+    assert any("max_scan_rows=2" in rec.message for rec in caplog.records)
 
     await engine.dispose()
