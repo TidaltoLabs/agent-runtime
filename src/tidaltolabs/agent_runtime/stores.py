@@ -13,6 +13,7 @@ from tidaltolabs.agent_protocol import ArtifactRef, AsyncTaskRecord, CanonicalMe
 from tidaltolabs.agent_runtime.errors import ConversationAccessError
 from tidaltolabs.agent_runtime.ports import (
     DeliveryMessagePort,
+    SummaryPort,
     TaskLedgerPort,
     TurnHistoryPort,
 )
@@ -20,6 +21,18 @@ from tidaltolabs.agent_runtime.ports import (
 
 def _utc_now() -> datetime:
     return datetime.now(timezone.utc)
+
+
+def _normalize_user_id(user_id: str | int | None) -> str | None:
+    """归一化并校验 user_id（允许 None 与 0/'0'，拒绝 bool、空串及纯空白）。"""
+    if user_id is None:
+        return None
+    if isinstance(user_id, bool):
+        raise ValueError("user_id 不能为布尔值。")
+    text = str(user_id)
+    if not text.strip():
+        raise ValueError("user_id 不能为空或纯空白。")
+    return text
 
 
 class ConversationRecord(BaseModel):
@@ -95,18 +108,43 @@ class ConversationAdminPort(Protocol):
 
 
 @runtime_checkable
-class ConversationStore(TurnHistoryPort, ConversationAdminPort, DeliveryMessagePort, Protocol):
-    """完整会话 CRUD、游标消息读取、摘要保存与异步交付卡片幂等回写组合端口。"""
+class ConversationStore(TurnHistoryPort, ConversationAdminPort, SummaryPort, DeliveryMessagePort, Protocol):
+    """完整会话 CRUD、游标消息读取、滚动摘要与异步交付卡片幂等回写组合端口。"""
 
 
 class InMemoryConversationStore:
-    """线程/协程安全的内存会话存储，支持按 task_uid 幂等交付卡片回写。"""
+    """线程/协程安全的内存会话存储，支持属主隔离、滚动摘要与按 task_uid 幂等交付卡片回写。"""
 
     def __init__(self) -> None:
         self._lock = asyncio.Lock()
         self._conversations: dict[str, ConversationRecord] = {}
         self._messages: dict[str, list[CanonicalMessage]] = {}
         self._delivered_tasks: set[tuple[str, str]] = set()
+        self._implicit_owners: dict[str, str] = {}
+
+    def _assert_owner_locked(
+        self,
+        conversation_uid: str,
+        user_id: str | int | None,
+        *,
+        bind_if_missing: bool = False,
+    ) -> None:
+        """校验会话属主（调用方须持有 self._lock）；无预建会话按需在首次写入时绑定属主。"""
+        uid_str = _normalize_user_id(user_id)
+        if uid_str is None:
+            return
+        rec = self._conversations.get(conversation_uid)
+        if rec is not None:
+            if str(rec.user_id) != uid_str:
+                raise ConversationAccessError("会话已被其他用户占用，禁止跨用户访问或写入。")
+            return
+        bound = self._implicit_owners.get(conversation_uid)
+        if bound is not None:
+            if bound != uid_str:
+                raise ConversationAccessError("会话已被其他用户绑定，禁止跨用户访问或写入。")
+            return
+        if bind_if_missing:
+            self._implicit_owners[conversation_uid] = uid_str
 
     async def create_conversation(
         self,
@@ -119,11 +157,13 @@ class InMemoryConversationStore:
         group_name: str | None = None,
         metadata: dict[str, Any] | None = None,
     ) -> ConversationRecord:
+        uid_str = _normalize_user_id(user_id)
+        assert uid_str is not None
         now = _utc_now()
         async with self._lock:
             existing = self._conversations.get(conversation_uid)
             if existing is not None:
-                if str(existing.user_id) != str(user_id):
+                if str(existing.user_id) != uid_str:
                     raise ConversationAccessError("会话已被其他用户占用，禁止覆盖属主。")
                 updated = existing.model_copy(
                     update={
@@ -140,6 +180,7 @@ class InMemoryConversationStore:
                 self._messages.setdefault(conversation_uid, [])
                 return updated.model_copy(deep=True)
 
+            self._assert_owner_locked(conversation_uid, user_id)
             rec = ConversationRecord(
                 conversation_uid=conversation_uid,
                 user_id=user_id,
@@ -152,6 +193,7 @@ class InMemoryConversationStore:
                 updated_at=now,
             )
             self._conversations[conversation_uid] = rec
+            self._implicit_owners.pop(conversation_uid, None)
             self._messages.setdefault(conversation_uid, [])
             return rec.model_copy(deep=True)
 
@@ -161,11 +203,12 @@ class InMemoryConversationStore:
         *,
         user_id: str | int | None = None,
     ) -> ConversationRecord | None:
+        uid_str = _normalize_user_id(user_id)
         async with self._lock:
             rec = self._conversations.get(conversation_uid)
             if rec is None:
                 return None
-            if user_id is not None and str(rec.user_id) != str(user_id):
+            if uid_str is not None and str(rec.user_id) != uid_str:
                 return None
             return rec.model_copy(deep=True)
 
@@ -178,8 +221,10 @@ class InMemoryConversationStore:
         limit: int = 50,
         offset: int = 0,
     ) -> list[ConversationRecord]:
+        uid_str = _normalize_user_id(user_id)
+        assert uid_str is not None
         async with self._lock:
-            items = [c for c in self._conversations.values() if str(c.user_id) == str(user_id)]
+            items = [c for c in self._conversations.values() if str(c.user_id) == uid_str]
             if mode is not None:
                 items = [c for c in items if c.mode == mode]
             if group_name is not None:
@@ -212,14 +257,30 @@ class InMemoryConversationStore:
             rec.updated_at = _utc_now()
             return rec.model_copy(deep=True)
 
+    async def get_rolling_summary(self, conversation_uid: str) -> str | None:
+        """读取指定会话的跨轮滚动摘要（实现 `SummaryPort`）。"""
+        async with self._lock:
+            rec = self._conversations.get(conversation_uid)
+            return rec.rolling_summary if rec is not None else None
+
+    async def save_rolling_summary(self, conversation_uid: str, rolling_summary: str) -> None:
+        """保存指定会话的跨轮滚动摘要（实现 `SummaryPort`）。"""
+        await self.update_conversation(conversation_uid, rolling_summary=rolling_summary)
+
     async def append_messages(
         self,
         conversation_uid: str,
         messages: list[CanonicalMessage],
+        *,
+        user_id: str | int | None = None,
     ) -> int:
         if not messages:
+            if user_id is not None:
+                async with self._lock:
+                    self._assert_owner_locked(conversation_uid, user_id)
             return 0
         async with self._lock:
+            self._assert_owner_locked(conversation_uid, user_id, bind_if_missing=True)
             rec = self._conversations.get(conversation_uid)
             buf = self._messages.setdefault(conversation_uid, [])
             buf.extend(m.model_copy(deep=True) for m in messages)
@@ -251,12 +312,14 @@ class InMemoryConversationStore:
         *,
         limit: int = 40,
         before_seq: int | None = None,
+        user_id: str | int | None = None,
     ) -> list[CanonicalMessage]:
-        """按倒序取最近 `limit` 条（支持 `before_seq` 游标），再反转为正序返回。"""
+        """按倒序取最近 `limit` 条（支持 `before_seq` 游标与属主校验），再反转为正序返回。"""
         eff_limit = max(0, int(limit))
-        if eff_limit == 0:
-            return []
         async with self._lock:
+            self._assert_owner_locked(conversation_uid, user_id)
+            if eff_limit == 0:
+                return []
             buf = self._messages.get(conversation_uid, [])
             if before_seq is not None:
                 # 内存消息序号以 1 为起始：seq < before_seq 对应切片 [:before_seq - 1]
@@ -275,9 +338,14 @@ class InMemoryConversationStore:
 
     async def delete_conversation(self, conversation_uid: str) -> bool:
         async with self._lock:
-            existed = conversation_uid in self._conversations or conversation_uid in self._messages
+            existed = (
+                conversation_uid in self._conversations
+                or conversation_uid in self._messages
+                or conversation_uid in self._implicit_owners
+            )
             self._conversations.pop(conversation_uid, None)
             self._messages.pop(conversation_uid, None)
+            self._implicit_owners.pop(conversation_uid, None)
             self._delivered_tasks = {pair for pair in self._delivered_tasks if pair[0] != conversation_uid}
             return existed
 

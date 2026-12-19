@@ -60,3 +60,34 @@ class RunAccessError(RuntimeErrorBase):
 
     def __init__(self, message: str = "无权访问或取消其他用户的运行记录。") -> None:
         super().__init__("RUN_FORBIDDEN", message, status_code=403)
+
+
+class TurnTimeoutError(RuntimeErrorBase, TimeoutError):
+    """轮次准备或执行超过墙钟超时上限。"""
+
+    def __init__(self, message: str = "轮次执行超过墙钟超时上限。", *, run_id: str | None = None) -> None:
+        super().__init__("TURN_TIMEOUT", message, status_code=504)
+        self.run_id = run_id
+
+
+class RunConflictError(RuntimeErrorBase):
+    """显式指定的 run_id 已存在，拒绝覆盖已有运行记录。"""
+
+    def __init__(self, run_id: str) -> None:
+        super().__init__("RUN_CONFLICT", f"运行 {run_id} 已存在，请勿重复使用同一 run_id。", status_code=409)
+        self.run_id = run_id
+
+
+class ArtifactTooLargeError(ArtifactSecurityError):
+    """产物文件体积超过配置的 max_size_bytes 上限。"""
+
+    def __init__(
+        self,
+        message: str = "产物文件体积超出允许上限。",
+        *,
+        size_bytes: int | None = None,
+        max_size_bytes: int | None = None,
+    ) -> None:
+        RuntimeErrorBase.__init__(self, "ARTIFACT_TOO_LARGE", message, status_code=413)
+        self.size_bytes = size_bytes
+        self.max_size_bytes = max_size_bytes

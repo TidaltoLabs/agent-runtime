@@ -32,12 +32,15 @@ class TurnHistoryPort(Protocol):
         *,
         limit: int = 40,
         before_seq: int | None = None,
+        user_id: str | int | None = None,
     ) -> list[CanonicalMessage]: ...
 
     async def append_messages(
         self,
         conversation_uid: str,
         messages: list[CanonicalMessage],
+        *,
+        user_id: str | int | None = None,
     ) -> int: ...
 
 
@@ -139,6 +142,37 @@ class ToolResultPairingPort(Protocol):
         """
         ...
 
+    async def upsert_tool_results(
+        self,
+        conversation_uid: str,
+        items: Sequence[ToolResultUpsertItem],
+    ) -> Sequence[bool] | bool | None:
+        """批量原地覆写占位（或幂等落库）工具结果。
+
+        返回与 `items` 等长的布尔序列（逐项指示是否已处理），或 `True`/`None`（全部已处理），
+        或 `False`（全部未处理并回退 `append_messages`）。
+        """
+        ...
+
+
+async def default_upsert_tool_results(
+    pairing: ToolResultPairingPort,
+    conversation_uid: str,
+    items: Sequence[ToolResultUpsertItem],
+) -> list[bool]:
+    """默认批量工具结果覆写辅助函数（供适配器直接委托单条 `upsert_tool_result`）。"""
+    return [
+        await pairing.upsert_tool_result(
+            conversation_uid,
+            call_id=item.call_id,
+            name=item.name,
+            content=item.content,
+            is_error=item.is_error,
+        )
+        is not False
+        for item in items
+    ]
+
 
 @runtime_checkable
 class EmptyReplyFallbackPort(Protocol):
@@ -183,6 +217,16 @@ class AuditSink(Protocol):
     async def record_turn_audit(self, record: TurnAuditRecord) -> TurnAuditRecord: ...
 
     async def record_tool_audit(self, record: ToolAuditRecord) -> ToolAuditRecord: ...
+
+
+@runtime_checkable
+class BatchToolAuditWritePort(Protocol):
+    """支持单事务或单锁批量写入工具调用审计记录的窄扩展端口。"""
+
+    async def record_tool_audits_batch(
+        self,
+        records: Sequence[ToolAuditRecord],
+    ) -> Sequence[ToolAuditRecord]: ...
 
 
 @runtime_checkable
@@ -291,6 +335,7 @@ TaskEventListener = Callable[
 __all__ = [
     "AuditQueryPort",
     "AuditSink",
+    "BatchToolAuditWritePort",
     "CredentialProvider",
     "DeliveryMessagePort",
     "EmptyReplyFallbackPort",
@@ -301,8 +346,10 @@ __all__ = [
     "TaskEventListener",
     "TaskLedgerPort",
     "ToolResultPairingPort",
+    "ToolResultUpsertItem",
     "TurnContextLoader",
     "TurnHistoryPort",
     "TurnLoadRequest",
     "TurnRunOutcome",
+    "default_upsert_tool_results",
 ]

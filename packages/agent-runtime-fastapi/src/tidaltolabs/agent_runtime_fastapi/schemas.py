@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 from pydantic.alias_generators import to_camel
 from tidaltolabs.agent_protocol import (
     AsyncTaskRecord,
@@ -22,13 +22,22 @@ class _CamelModel(BaseModel):
 class HitlResolutionBody(_CamelModel):
     """前端提交 HITL 确认回执的 CamelCase 请求载荷（支持多轮修订与自定义自由输入）。"""
 
-    request_id: str
+    request_id: str = Field(min_length=1)
     selected_option_id: str | None = None
     selected_option_ids: list[str] = Field(default_factory=list)
     approved: bool | None = None
     action: Literal["confirm", "revise", "cancel"] | None = None
     custom_input: str | None = None
     payload: dict[str, Any] = Field(default_factory=dict)
+
+    @model_validator(mode="after")
+    def _validate_action_and_approved(self) -> HitlResolutionBody:
+        """拦截相互矛盾的 action 与 approved 组合，避免下游误判审批意图。"""
+        if self.action in ("cancel", "revise") and self.approved is True:
+            raise ValueError(f"HITL 载荷矛盾：action='{self.action}' 时 approved 不能为 true。")
+        if self.action == "confirm" and self.approved is False:
+            raise ValueError("HITL 载荷矛盾：action='confirm' 时 approved 不能为 false。")
+        return self
 
 
 class StartTurnBody(_CamelModel):

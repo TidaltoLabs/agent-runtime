@@ -84,6 +84,7 @@ def _build_legacy_pg_like_schema(md: MetaData) -> tuple[Table, Table, Table, Tab
         Column("conversation_id", Integer, ForeignKey("t_ai_conversation.id"), nullable=True),
         Column("stage", String(64), nullable=True),
         Column("progress_pct", Integer, nullable=False, default=0),
+        Column("artifact_uid", String(64), nullable=True),
         Column("storage_key", String(256), nullable=True),
         Column("file_name", String(128), nullable=True),
         Column("file_mime", String(64), nullable=True),
@@ -306,7 +307,9 @@ async def test_naive_datetime_task_ledger_timestamps_and_owner_isolation() -> No
         owner_id=42,
     )
     assert done.status == "succeeded"
-    assert done.artifact is not None and done.artifact.expires_at is not None
+    assert done.artifact is not None
+    assert done.artifact.artifact_uid == "art_1" and done.artifact.artifact_uid != done.task_uid
+    assert done.artifact.expires_at is not None
 
     # 验证底层 DateTime(timezone=False) 行中实际写入的是 naive datetime 且 started_at/finished_at/expires_at 均已落库
     async with sf() as session:

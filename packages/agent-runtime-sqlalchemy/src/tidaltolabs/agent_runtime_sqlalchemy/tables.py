@@ -85,6 +85,11 @@ class AgentTableBundle:
         )
         return tuple(tbl for tbl in candidates if tbl is not None)
 
+    @property
+    def included_suffixes(self) -> tuple[str, ...]:
+        """按固定顺序返回当前 Bundle 已启用的全部套表后缀。"""
+        return tuple(suffix for suffix in AGENT_TABLE_SUFFIXES if getattr(self, suffix, None) is not None)
+
     def require(self, suffix: str) -> Table:
         """获取指定后缀的已启用表对象，未启用时抛出清晰异常。"""
         tbl = getattr(self, suffix, None)

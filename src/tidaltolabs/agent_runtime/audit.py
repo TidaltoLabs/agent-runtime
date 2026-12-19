@@ -5,12 +5,12 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Callable, Sequence
 from datetime import datetime, timezone
-from typing import Any, Protocol, cast, runtime_checkable
+from typing import Any, Protocol, runtime_checkable
 
 from tidaltolabs.agent_core import TextSanitizer
 from tidaltolabs.agent_protocol import ToolAuditRecord, ToolAuditStatus, TurnAuditRecord, TurnAuditStatus
 
-from tidaltolabs.agent_runtime.ports import AuditQueryPort, AuditSink
+from tidaltolabs.agent_runtime.ports import AuditQueryPort, AuditSink, BatchToolAuditWritePort
 
 _DEFAULT_SANITIZER = TextSanitizer()
 
@@ -199,13 +199,12 @@ async def record_tool_audits_batch(
     sink: AuditSink | ToolAuditWritePort,
     records: Sequence[ToolAuditRecord],
 ) -> list[ToolAuditRecord]:
-    """优先调用 `sink.record_tool_audits_batch` 批量写入工具审计；未实现时自动回退逐条写入。"""
+    """优先走 `BatchToolAuditWritePort.record_tool_audits_batch` 批量写入；未实现时自动回退逐条写入。"""
     if not records:
         return []
-    batch_fn = getattr(sink, "record_tool_audits_batch", None)
-    if callable(batch_fn):
-        res = await batch_fn(records)
-        return list(cast(Sequence[ToolAuditRecord], res))
+    if isinstance(sink, BatchToolAuditWritePort):
+        res = await sink.record_tool_audits_batch(records)
+        return list(res)
     results: list[ToolAuditRecord] = []
     for rec in records:
         results.append(await sink.record_tool_audit(rec))
@@ -216,6 +215,7 @@ __all__ = [
     "AuditQueryPort",
     "AuditSink",
     "AuditStore",
+    "BatchToolAuditWritePort",
     "InMemoryAuditStore",
     "ToolAuditWritePort",
     "record_tool_audits_batch",

@@ -17,13 +17,14 @@ from tidaltolabs.agent_core import (
     AgentRuntimeApp,
     ArtifactResult,
     CoreError,
+    FailurePolicy,
     GuardRefuse,
-    GuardVerdict,
     ModeSpec,
     ToolResult,
     TurnInput,
     local_tool,
 )
+from tidaltolabs.agent_core.hooks import GuardVerdict
 from tidaltolabs.agent_llm import LlmKitConfig, LlmRouter, ModelSpec, ProviderConfig, SlotBinding
 from tidaltolabs.agent_protocol import (
     AsyncTaskRecord,
@@ -41,7 +42,6 @@ from tidaltolabs.agent_protocol import (
 )
 
 from tidaltolabs.agent_runtime import (
-    AgentSessionService,
     AsyncJobManager,
     ConversationAccessError,
     InMemoryArtifactStore,
@@ -54,10 +54,13 @@ from tidaltolabs.agent_runtime import (
     RedisStreamBroker,
     ScheduledJobRecord,
     ScheduleRunner,
+    TurnLifecycleCoordinator,
     compute_next_cron_run,
     validate_cron_expr,
 )
-from tidaltolabs.agent_runtime.service import _canonical_to_history_dicts
+from tidaltolabs.agent_runtime.coordinator import (
+    canonical_to_history_dicts as _canonical_to_history_dicts,
+)
 
 
 def _sse_response(chunks: list[dict[str, object]]) -> httpx.Response:
@@ -184,17 +187,15 @@ async def test_service_intermediate_steps_and_turn_audit_terminal_states() -> No
 
     audits = InMemoryAuditStore()
     convs = InMemoryConversationStore()
-    svc1 = AgentSessionService(
+    coord1 = TurnLifecycleCoordinator(
         app=app1,
         broker=InMemoryRunBroker(),
-        conversations=convs,
-        task_ledger=InMemoryTaskLedgerStore(),
-        artifacts=InMemoryArtifactStore(),
+        history=convs,
         audits=audits,
         auto_compact_history=False,
     )
-    cid1, rid1 = await svc1.start_turn(message="执行 ping", user_id="u1")
-    frames1 = [f async for f in svc1.stream_run(rid1)]
+    cid1, rid1 = await coord1.start_turn(conversation_uid="c_m03_1", message="执行 ping", user_id="u1")
+    frames1 = [f async for f in coord1.stream_frames(rid1)]
     assert any(f.event == "phase_changed" for f in frames1)
 
     saved1 = await convs.get_messages(cid1)
@@ -208,13 +209,14 @@ async def test_service_intermediate_steps_and_turn_audit_terminal_states() -> No
     # 2. 护栏拒绝：验证审计 status="refused"
     class _BlockHook:
         order = 1
+        failure_policy: FailurePolicy = "fail_closed"
 
         async def evaluate(self, _turn: TurnInput, _mode: ModeSpec, _ctx: AgentContext) -> GuardVerdict:
             return GuardRefuse("BLOCKED", "禁止访问敏感内容")
 
     app1.register_hook(_BlockHook())
-    _, rid_ref = await svc1.start_turn(message="越权请求", user_id="u1", conversation_uid=cid1)
-    _ = [f async for f in svc1.stream_run(rid_ref)]
+    _, rid_ref = await coord1.start_turn(message="越权请求", user_id="u1", conversation_uid=cid1)
+    _ = [f async for f in coord1.stream_frames(rid_ref)]
     ref_audit = [a for a in await audits.list_turn_audits(user_id="u1") if a.run_id == rid_ref][0]
     assert ref_audit.status == "refused"
 
@@ -229,23 +231,23 @@ async def test_service_intermediate_steps_and_turn_audit_terminal_states() -> No
     async def _raise_hook(_step: int, _ctx: AgentContext) -> list[Any]:
         raise RuntimeError("pre_step_crash")
 
-    svc2 = AgentSessionService(
+    coord2 = TurnLifecycleCoordinator(
         app=app2,
         broker=InMemoryRunBroker(),
-        conversations=InMemoryConversationStore(),
-        task_ledger=InMemoryTaskLedgerStore(),
-        artifacts=InMemoryArtifactStore(),
+        history=InMemoryConversationStore(),
         audits=audits,
         auto_compact_history=False,
     )
-    _, rid_err = await svc2.start_turn(message="触发崩溃", user_id="u2", before_step=_raise_hook)
-    err_frames = [f async for f in svc2.stream_run(rid_err)]
+    _, rid_err = await coord2.start_turn(
+        conversation_uid="c_m03_err", message="触发崩溃", user_id="u2", before_step=_raise_hook
+    )
+    err_frames = [f async for f in coord2.stream_frames(rid_err)]
     assert err_frames[-1].event == "error"
     err_audit = [a for a in await audits.list_turn_audits(user_id="u2") if a.run_id == rid_err][0]
     assert err_audit.status == "failed"
 
-    await svc1.shutdown()
-    await svc2.shutdown()
+    await coord1.shutdown()
+    await coord2.shutdown()
     await llm1.aclose()
     await llm2.aclose()
 
@@ -593,7 +595,7 @@ async def test_redis_brokers_fault_injection_hash_expiry_throttle_and_bytes() ->
     # Hash TTL 过期（缺失 user_id/status）后再 publish，get_meta 对残缺 hash 安全返回 None（P0-5 fail-closed）
     orig_meta = await broker.get_meta(rid)
     assert orig_meta is not None
-    fake.hashes.pop(broker._k_meta(rid), None)
+    fake.hashes.pop(broker._key("meta", rid), None)
     new_seq = await broker.publish(
         rid, SseEventFrame(event="content_delta", seq=2, payload=ContentDeltaPayload(seq=2, delta="hi"))
     )
@@ -602,7 +604,7 @@ async def test_redis_brokers_fault_injection_hash_expiry_throttle_and_bytes() ->
 
     # _save_meta 补回完整 meta 时绝不覆写并发 hincrby 产生的新 last_seq
     await broker._save_meta(orig_meta.model_copy(update={"last_seq": 0}))
-    assert fake.hashes[broker._k_meta(rid)]["last_seq"] == "1"
+    assert fake.hashes[broker._key("meta", rid)]["last_seq"] == "1"
     meta_recovered = await broker.get_meta(rid)
     assert meta_recovered is not None and meta_recovered.run_id == rid
 
@@ -620,19 +622,8 @@ async def test_m03_review_fixes_ownership_concurrency_and_incomplete_audit(tmp_p
     router = LlmRouter(LlmKitConfig())
     app = AgentRuntimeApp(llm=router)
     app.register_mode(ModeSpec(name="default", system_prompt="sys"))
-    convs = InMemoryConversationStore()
     ledger = InMemoryTaskLedgerStore()
     broker = InMemoryRunBroker()
-    audits = InMemoryAuditStore()
-    artifacts = LocalFsArtifactStore(tmp_path / "art")
-    svc = AgentSessionService(
-        app=app,
-        conversations=convs,
-        broker=broker,
-        task_ledger=ledger,
-        audits=audits,
-        artifacts=artifacts,
-    )
     # 3. InMemoryRunBroker shutdown 置 interrupted + multi-subscriber wake 互不干扰
     gate = asyncio.Event()
 
@@ -722,7 +713,6 @@ async def test_m03_review_fixes_ownership_concurrency_and_incomplete_audit(tmp_p
         await t_cancel
     assert fake_redis.kv == {}
 
-    await svc.shutdown()
     await app.aclose()
     await router.aclose()
 
@@ -880,7 +870,6 @@ async def test_b6_r2_runtime_atomic_lua_mode_check_and_cleanup(tmp_path: Any) ->
     )
 
     from tidaltolabs.agent_runtime import (
-        AgentSessionService,
         AsyncJobManager,
         InMemoryConversationStore,
         InMemoryRunBroker,
@@ -890,6 +879,7 @@ async def test_b6_r2_runtime_atomic_lua_mode_check_and_cleanup(tmp_path: Any) ->
         RedisDispatchPayloadStore,
         RedisStreamBroker,
         ScheduledJobRecord,
+        TurnLifecycleCoordinator,
         sanitize_turn_audit,
     )
 
@@ -1031,17 +1021,14 @@ async def test_b6_r2_runtime_atomic_lua_mode_check_and_cleanup(tmp_path: Any) ->
     app = AgentRuntimeApp(llm=dummy_llm)
     app.register_mode(ModeSpec(name="default", system_prompt="sys"))
     convs = InMemoryConversationStore()
-    ledger = InMemoryTaskLedgerStore()
     art_store = LocalFsArtifactStore(tmp_path / "r2_arts")
-    svc = AgentSessionService(
+    coord = TurnLifecycleCoordinator(
         app=app,
-        conversations=convs,
+        history=convs,
         broker=InMemoryRunBroker(),
-        task_ledger=ledger,
-        artifacts=art_store,
     )
     try:
-        await svc.start_turn(
+        await coord.start_turn(
             message="bad mode",
             user_id="u1",
             mode="nonexistent_mode",
@@ -1068,7 +1055,7 @@ async def test_b6_r2_runtime_atomic_lua_mode_check_and_cleanup(tmp_path: Any) ->
         task_ledger=err_ledger,
         artifacts=art_store,
         conversations=convs,
-        broker=svc.broker,
+        broker=coord.broker,
     )
     ctx_j = app.create_context(user_id="u1", username="u1")
     t_rec = await job_mgr.submit(handler=_TxtHandler(), task_type="txt_job", title="x", payload={}, ctx=ctx_j)
@@ -1110,6 +1097,6 @@ async def test_b6_r2_runtime_atomic_lua_mode_check_and_cleanup(tmp_path: Any) ->
     assert len(ta.fast_lane_route or "") <= 128
     assert len(ta.error_code or "") <= 128
 
-    await svc.shutdown()
+    await coord.shutdown()
     await app.aclose()
     await dummy_llm.aclose()

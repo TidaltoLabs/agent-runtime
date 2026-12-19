@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import gc
 import json
 import time
 from typing import Any
@@ -31,12 +32,10 @@ from tidaltolabs.agent_protocol import (
 )
 
 from tidaltolabs.agent_runtime import (
-    AgentSessionService,
-    InMemoryArtifactStore,
     InMemoryAuditStore,
     InMemoryConversationStore,
     InMemoryRunBroker,
-    InMemoryTaskLedgerStore,
+    TurnLifecycleCoordinator,
     sanitize_turn_audit,
 )
 
@@ -130,31 +129,43 @@ async def test_session_service_audit_dedup_meta_exclusion_and_async_compaction()
 
     audits = InMemoryAuditStore()
     convs = InMemoryConversationStore()
-    svc = AgentSessionService(
+    coord = TurnLifecycleCoordinator(
         app=app,
         broker=InMemoryRunBroker(),
-        conversations=convs,
-        task_ledger=InMemoryTaskLedgerStore(),
-        artifacts=InMemoryArtifactStore(),
+        history=convs,
         audits=audits,
         auto_compact_history=True,
         compactor_slot="chat.compactor",
         persist_intermediate_steps=False,
     )
-    # P1-3: 共享同一 app 与同一 audits 构造第二个 AgentSessionService 实例时不再重复挂载监听器
-    AgentSessionService(
+    # 实例唯一监听器键 + weakref.finalize：共享 (app, audits) 的多实例互不卸载，GC 自动清理
+    coord2 = TurnLifecycleCoordinator(
         app=app,
         broker=InMemoryRunBroker(),
-        conversations=convs,
-        task_ledger=InMemoryTaskLedgerStore(),
-        artifacts=InMemoryArtifactStore(),
+        history=convs,
         audits=audits,
     )
+    await coord2.shutdown()
     await app.registry.emit_audit_event(
         ToolAuditEvent(tool_name="dedup_probe", status="ok", latency_ms=1),
         app.create_context(user_id="u1", username="alice"),
     )
     assert len(await audits.list_tool_audits()) == 1
+
+    # 验证 GC 回收未显式 shutdown 的实例后监听器自动卸载
+    coord3: TurnLifecycleCoordinator | None = TurnLifecycleCoordinator(
+        app=app,
+        broker=InMemoryRunBroker(),
+        history=convs,
+        audits=audits,
+    )
+    del coord3
+    gc.collect()
+    await app.registry.emit_audit_event(
+        ToolAuditEvent(tool_name="gc_probe", status="ok", latency_ms=1),
+        app.create_context(user_id="u1", username="alice"),
+    )
+    assert len(await audits.list_tool_audits()) == 2
 
     # 先预置两条历史消息确保触发摘要
     await convs.create_conversation("c_async_cmp", user_id="u1")
@@ -167,19 +178,19 @@ async def test_session_service_audit_dedup_meta_exclusion_and_async_compaction()
     )
 
     t0 = time.monotonic()
-    _cid, rid = await svc.start_turn(
+    _cid, rid = await coord.start_turn(
         message="请帮我分析最新指标",
         user_id="u1",
         conversation_uid="c_async_cmp",
     )
-    frames = [f async for f in svc.stream_run(rid)]
+    frames = [f async for f in coord.stream_frames(rid)]
     done_elapsed = time.monotonic() - t0
     assert frames[-1].event == "done"
     # done 帧绝不被尚未释放的 compactor 阻塞
     assert done_elapsed < 1.0
     await asyncio.wait_for(compactor_started.wait(), timeout=2.0)
     compactor_release.set()
-    await svc.wait_background_tasks()
+    await coord.wait_background_tasks()
 
     conv_after = await convs.get_conversation("c_async_cmp")
     assert conv_after is not None and conv_after.rolling_summary == "异步摘要结果"
@@ -192,7 +203,7 @@ async def test_session_service_audit_dedup_meta_exclusion_and_async_compaction()
     # get_recent_messages 在 metadata 暴露 seq
     recent = await convs.get_recent_messages("c_async_cmp", limit=2)
     assert [m.metadata.get("seq") for m in recent] == [3, 4]
-    await svc.shutdown()
+    await coord.shutdown()
     await router.aclose()
 
     # 校验 agent_runtime.__all__ 中声明的全部公开导出符号均真实存在

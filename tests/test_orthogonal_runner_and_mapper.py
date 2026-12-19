@@ -13,6 +13,7 @@ import pytest
 from tidaltolabs.agent_core import (
     AgentContext,
     AgentRuntimeApp,
+    FailurePolicy,
     GuardAllow,
     ModeSpec,
     RiskApprovalBeforeToolHook,
@@ -59,7 +60,10 @@ from tidaltolabs.agent_runtime import (
     to_protocol_task_card,
     to_protocol_usage,
 )
-from tidaltolabs.agent_runtime.runner import _extract_paused_call_id
+from tidaltolabs.agent_runtime.ports import ToolResultUpsertItem, default_upsert_tool_results
+from tidaltolabs.agent_runtime.runner.converters import (
+    extract_paused_call_id as _extract_paused_call_id,
+)
 from tidaltolabs.agent_runtime.testing import verify_tool_result_pairing_contract
 
 
@@ -113,11 +117,19 @@ class _InMemoryPairingStore:
         *,
         limit: int = 40,
         before_seq: int | None = None,
+        user_id: str | int | None = None,
     ) -> list[CanonicalMessage]:
-        _ = before_seq
+        _ = (before_seq, user_id)
         return list(self.messages.get(conversation_uid, []))[-limit:]
 
-    async def append_messages(self, conversation_uid: str, messages: list[CanonicalMessage]) -> int:
+    async def append_messages(
+        self,
+        conversation_uid: str,
+        messages: list[CanonicalMessage],
+        *,
+        user_id: str | int | None = None,
+    ) -> int:
+        _ = user_id
         bucket = self.messages.setdefault(conversation_uid, [])
         bucket.extend(messages)
         return len(bucket)
@@ -185,6 +197,13 @@ class _InMemoryPairingStore:
             )
         )
         return True
+
+    async def upsert_tool_results(
+        self,
+        conversation_uid: str,
+        items: Sequence[ToolResultUpsertItem],
+    ) -> Sequence[bool] | bool | None:
+        return await default_upsert_tool_results(self, conversation_uid, items)
 
     async def find_last_plain_assistant_reply(
         self,
@@ -723,6 +742,13 @@ async def test_turn_runner_clears_paused_call_id_on_call_llm_phase() -> None:
             _ = (call_id, name, content, is_error)
             return False
 
+        async def upsert_tool_results(
+            self,
+            conversation_uid: str,
+            items: Sequence[ToolResultUpsertItem],
+        ) -> list[bool]:
+            return await default_upsert_tool_results(self, conversation_uid, items)
+
     async def _scripted_frames(*args: Any, **kwargs: Any) -> AsyncIterator[SseEventFrame]:
         _ = (args, kwargs)
         m = EventToFrameMapper()
@@ -856,7 +882,9 @@ async def test_turn_runner_b11_per_turn_llm_budget_metadata_refused_and_fallback
     assert seen_prompts == ["DYNAMIC_SYSTEM_PREFIX"]
 
     # 验证 _filter_optional_kwargs 正确跳过 POSITIONAL_ONLY 参数而不抛 TypeError
-    from tidaltolabs.agent_runtime.runner import _filter_optional_kwargs
+    from tidaltolabs.agent_runtime.runner.converters import (
+        filter_optional_kwargs as _filter_optional_kwargs,
+    )
 
     def _pos_only_stub(llm: Any, /, context_window: int | None = None) -> None:
         _ = (llm, context_window)
@@ -870,6 +898,7 @@ async def test_turn_runner_b11_per_turn_llm_budget_metadata_refused_and_fallback
     # 验证 refused 终态不误触发空正文兜底 / default_empty_reply 且不写空 blocks=[] 行
     class _RefuseGuard:
         order = 1
+        failure_policy: FailurePolicy = "fail_closed"
 
         async def evaluate(self, _turn: Any, _mode: Any, _ctx: Any) -> GuardRefuse:
             return GuardRefuse(error_code="POLICY_BLOCK", message="")
@@ -977,6 +1006,7 @@ async def test_b12_runner_guard_prefix_pairing_dedupe_empty_flag_timeout_and_map
 
     class _AppendGuardHook:
         order = 1
+        failure_policy: FailurePolicy = "fail_open"
 
         async def evaluate(self, _turn: Any, _mode: Any, _ctx: Any) -> GuardAllow:
             return GuardAllow(system_prefix_append="[群历史] 小明问了Q1")
@@ -1037,6 +1067,13 @@ async def test_b12_runner_guard_prefix_pairing_dedupe_empty_flag_timeout_and_map
             _ = (name, content, is_error)
             upserted.append(call_id)
             return True
+
+        async def upsert_tool_results(
+            self,
+            conversation_uid: str,
+            items: Sequence[ToolResultUpsertItem],
+        ) -> list[bool]:
+            return await default_upsert_tool_results(self, conversation_uid, items)
 
     async def _fake_tool_stream(*_args: Any, **kwargs: Any) -> AsyncIterator[SseEventFrame]:
         cb = kwargs.get("on_step_persisted")
@@ -1230,7 +1267,8 @@ async def test_b12_runner_guard_prefix_pairing_dedupe_empty_flag_timeout_and_map
     assert [f.seq for f in frames] == list(range(1, 20))
     assert frames[-2].payload.finish_reason == "circuit_breaker"  # type: ignore[union-attr]
     tbl_norm = to_protocol_table({"columns": ["x"], "rows": [], "spaceCode": "sp1", "spaceName": "域1"}, "t2")
-    assert tbl_norm["scopeCode"] == "sp1" and tbl_norm["scopeName"] == "域1"
+    assert "scopeCode" not in tbl_norm and "scopeName" not in tbl_norm and "exportTicket" not in tbl_norm
+    assert tbl_norm["metadata"]["scopeCode"] == "sp1" and tbl_norm["metadata"]["scopeName"] == "域1"
     assert map_finish_reason("custom_x", reason_overrides={"custom_x": "refused"}) == "refused"
 
     # 验证 record_tool_audits_batch 对未实现批量接口的 AuditSink 自动回退
@@ -1340,7 +1378,6 @@ async def test_turn_runner_batch_upsert_tool_results_and_contract() -> None:
     """验证 ToolResultPairingPort 可选批量 upsert_tool_results 与降级回退契约。"""
     from tidaltolabs.agent_llm import LlmContentBlock, LlmMessage
 
-    from tidaltolabs.agent_runtime.ports import ToolResultUpsertItem
     from tidaltolabs.agent_runtime.testing import assert_tool_result_pairing_port_batch_contract
 
     class _BatchPairingStore(_InMemoryPairingStore):
@@ -1419,7 +1456,9 @@ async def test_turn_runner_batch_upsert_tool_results_and_contract() -> None:
     runner = TurnRunner(app=app, history=batch_store, pairing_port=batch_store, auto_compact_history=False)
     from tidaltolabs.agent_core import TurnInput
 
-    from tidaltolabs.agent_runtime.runner import _RunnerExecutionSession
+    from tidaltolabs.agent_runtime.runner.session import (
+        RunnerExecutionSession as _RunnerExecutionSession,
+    )
 
     sess = _RunnerExecutionSession(
         runner=runner,
@@ -1467,8 +1506,6 @@ async def test_turn_runner_parallel_tools_batch_upsert_end_to_end() -> None:
         LlmMessage,
         ToolCall,
     )
-
-    from tidaltolabs.agent_runtime.ports import ToolResultUpsertItem
 
     class _FakeParallelLlm:
         def __init__(self) -> None:

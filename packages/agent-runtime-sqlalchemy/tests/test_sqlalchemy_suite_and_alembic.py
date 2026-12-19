@@ -28,10 +28,11 @@ from tidaltolabs.agent_protocol import (
     TurnAuditRecord,
 )
 from tidaltolabs.agent_runtime import (
-    AgentSessionService,
+    AsyncJobManager,
     InMemoryArtifactStore,
     InMemoryRunBroker,
     ScheduledJobRecord,
+    TurnLifecycleCoordinator,
 )
 
 from tidaltolabs.agent_runtime_sqlalchemy import (
@@ -287,7 +288,7 @@ def test_render_ddl_and_table_name_helper() -> None:
 
 
 async def test_session_service_with_sqlalchemy_suite_persists_snapshot_and_audits() -> None:
-    """端到端验证 AgentSessionService + SqlAlchemyStoreSuite 自动落库 turnSnapshot 与双审计表。"""
+    """端到端验证 TurnLifecycleCoordinator + AsyncJobManager + Suite 落库快照与双审计表。"""
     engine = create_async_engine("sqlite+aiosqlite:///:memory:")
     suite = SqlAlchemyStoreSuite.from_engine(engine, table_prefix="agent_")
     await suite.upgrade_schema()
@@ -305,13 +306,20 @@ async def test_session_service_with_sqlalchemy_suite_persists_snapshot_and_audit
     app.register_mode(ModeSpec(name="default", system_prompt="测试"))
     app.register_tool(_ping)
 
-    svc = AgentSessionService(
-        app=app,
-        broker=InMemoryRunBroker(),
-        conversations=suite.conversations,
+    broker = InMemoryRunBroker()
+    jobs = AsyncJobManager(
         task_ledger=suite.task_ledger,
         artifacts=InMemoryArtifactStore(),
+        conversations=suite.conversations,
+        broker=broker,
+    )
+    coord = TurnLifecycleCoordinator(
+        broker=broker,
+        app=app,
+        history=suite.conversations,
+        summary_port=suite.conversations,
         audits=suite.audits,
+        jobs=jobs,
     )
 
     # 手动触发一次工具调用以验证 listener 自动记入 agent_tool_audit
@@ -323,8 +331,8 @@ async def test_session_service_with_sqlalchemy_suite_persists_snapshot_and_audit
         ctx,
     )
 
-    cid, rid = await svc.start_turn(message="测试持久化", user_id="u_sa", conversation_uid="conv_e2e")
-    frames = [f async for f in svc.stream_run(rid)]
+    cid, rid = await coord.start_turn(message="测试持久化", user_id="u_sa", conversation_uid="conv_e2e")
+    frames = [f async for f in coord.stream_frames(rid)]
     assert frames[-1].event == "done"
 
     msgs = await suite.conversations.get_messages(cid)
@@ -337,6 +345,7 @@ async def test_session_service_with_sqlalchemy_suite_persists_snapshot_and_audit
     tool_audits = await suite.audits.list_tool_audits(user_id="u_sa")
     assert len(tool_audits) == 1 and tool_audits[0].tool_name == "ping_tool"
 
-    await svc.shutdown()
+    await coord.shutdown()
+    await jobs.shutdown()
     await llm.aclose()
     await engine.dispose()

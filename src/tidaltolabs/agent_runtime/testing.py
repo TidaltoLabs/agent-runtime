@@ -19,7 +19,7 @@ from tidaltolabs.agent_protocol import (
 
 from tidaltolabs.agent_runtime.artifacts import ArtifactStore
 from tidaltolabs.agent_runtime.audit import AuditStore
-from tidaltolabs.agent_runtime.errors import ArtifactSecurityError
+from tidaltolabs.agent_runtime.errors import ArtifactSecurityError, ConversationAccessError
 from tidaltolabs.agent_runtime.hitl_store import HitlDraft, HitlDraftStore
 from tidaltolabs.agent_runtime.ports import (
     EmptyReplyFallbackPort,
@@ -38,15 +38,18 @@ async def verify_history_port_contract(
     history: TurnHistoryPort,
     *,
     conversation_uid: str | None = None,
+    user_id: str | int | None = None,
+    other_user_id: str | int | None = None,
+    check_owner_isolation: bool = False,
 ) -> None:
-    """校验 TurnHistoryPort 最小历史读写契约（支持自有消息表同构验证）。"""
+    """校验 TurnHistoryPort 最小历史读写与可选属主隔离契约（支持自有消息表同构验证）。"""
     cid = conversation_uid or f"conv_contract_{uuid.uuid4().hex[:8]}"
     m1 = CanonicalMessage(id=f"m1_{uuid.uuid4().hex[:6]}", role="user", blocks=[TextBlock(text="第一条")])
     m2 = CanonicalMessage(id=f"m2_{uuid.uuid4().hex[:6]}", role="assistant", blocks=[TextBlock(text="第二条")])
     m3 = CanonicalMessage(id=f"m3_{uuid.uuid4().hex[:6]}", role="user", blocks=[TextBlock(text="第三条")])
-    await history.append_messages(cid, [m1, m2, m3])
+    await history.append_messages(cid, [m1, m2, m3], user_id=user_id)
 
-    recent_all = await history.get_recent_messages(cid, limit=10)
+    recent_all = await history.get_recent_messages(cid, limit=10, user_id=user_id)
     assert len(recent_all) >= 3, "append_messages 后 get_recent_messages 必须能读回消息"
     assert [m.blocks[0].text for m in recent_all[-3:] if isinstance(m.blocks[0], TextBlock)] == [
         "第一条",
@@ -54,8 +57,22 @@ async def verify_history_port_contract(
         "第三条",
     ], "get_recent_messages 必须保持正序排列"
 
-    recent_two = await history.get_recent_messages(cid, limit=2)
+    recent_two = await history.get_recent_messages(cid, limit=2, user_id=user_id)
     assert len(recent_two) == 2, "get_recent_messages(limit=2) 必须截取最近 2 条"
+
+    if check_owner_isolation and user_id is not None and other_user_id is not None:
+        try:
+            await history.get_recent_messages(cid, limit=5, user_id=other_user_id)
+        except ConversationAccessError:
+            pass
+        else:
+            raise AssertionError("跨用户 get_recent_messages 必须抛出 ConversationAccessError")
+        try:
+            await history.append_messages(cid, [m1], user_id=other_user_id)
+        except ConversationAccessError:
+            pass
+        else:
+            raise AssertionError("跨用户 append_messages 必须抛出 ConversationAccessError")
 
 
 async def verify_conversation_store_contract(
@@ -78,7 +95,13 @@ async def verify_conversation_store_contract(
     updated = await store.get_conversation(cid)
     assert updated is not None and updated.rolling_summary == "摘要v1"
 
-    await verify_history_port_contract(store, conversation_uid=cid)
+    await verify_history_port_contract(
+        store,
+        conversation_uid=cid,
+        user_id=user_id,
+        other_user_id=other_user_id,
+        check_owner_isolation=True,
+    )
 
     task_uid = f"tsk_{uuid.uuid4().hex[:8]}"
     card = CanonicalMessage(id=f"d_{uuid.uuid4().hex[:6]}", role="assistant", blocks=[TextBlock(text="任务交付")])
@@ -122,6 +145,7 @@ async def verify_task_ledger_contract(
     )
     done = await ledger.complete_task(uid, artifact=art, summary_payload={"ok": True})
     assert done.status == "succeeded"
+    assert done.artifact is not None and done.artifact.artifact_uid == art.artifact_uid
 
     # 终态单调：已 succeeded 不可再被 progress 或 fail_task 回退
     late_prog = await ledger.update_task_progress(uid, status="running", stage="late", progress_pct=50)
@@ -408,7 +432,7 @@ async def verify_artifact_store_contract(
     assert await store.delete(ref.storage_key, expected_owner_id=owner_id) is True
     assert await store.delete(ref.storage_key, expected_owner_id=owner_id) is False
 
-    # 过期清理契约
+    # 过期清理与 get_ref 过滤契约
     exp_uid = f"art_exp_{uuid.uuid4().hex[:8]}"
     await store.save(
         exp_uid,
@@ -421,6 +445,22 @@ async def verify_artifact_store_contract(
     )
     removed = await store.purge_expired(now=datetime.now(timezone.utc) + timedelta(seconds=10))
     assert removed >= 1
+    assert await store.get_ref(exp_uid) is None, "已过期/清理产物的 get_ref 必须返回 None"
+
+    # 非法 storage_key（反斜杠与 NUL 字符）必须抛 ArtifactSecurityError
+    for bad_key in ("contract\\evil\\a.txt", "contract/bad\x00key/a.txt"):
+        try:
+            await store.read_bytes(bad_key, expected_owner_id=owner_id)
+        except ArtifactSecurityError:
+            pass
+        else:
+            raise AssertionError(f"非法 storage_key ({bad_key!r}) read_bytes 必须抛出 ArtifactSecurityError")
+        try:
+            await store.delete(bad_key, expected_owner_id=owner_id)
+        except ArtifactSecurityError:
+            pass
+        else:
+            raise AssertionError(f"非法 storage_key ({bad_key!r}) delete 必须抛出 ArtifactSecurityError")
 
 
 async def assert_tool_result_pairing_port_batch_contract(
@@ -429,9 +469,7 @@ async def assert_tool_result_pairing_port_batch_contract(
     *,
     conversation_uid: str | None = None,
 ) -> None:
-    """校验可选批量 `upsert_tool_results` 契约（幂等覆写 + 无占位回退语义）。"""
-    batch_fn = getattr(pairing, "upsert_tool_results", None)
-    assert callable(batch_fn), "pairing 未实现 upsert_tool_results 批量方法"
+    """校验显式批量 `upsert_tool_results` 契约（幂等覆写 + 无占位回退语义）。"""
     cid = conversation_uid or f"conv_pair_batch_{uuid.uuid4().hex[:8]}"
     await history.append_messages(
         cid,
@@ -447,7 +485,7 @@ async def assert_tool_result_pairing_port_batch_contract(
         ],
     )
     await pairing.repair_paused_siblings(cid, paused_call_id="c1", placeholder_content="占位")
-    res = await batch_fn(
+    res = await pairing.upsert_tool_results(
         cid,
         [
             ToolResultUpsertItem(call_id="c2", name="t2", content="batch-v1"),
@@ -457,7 +495,7 @@ async def assert_tool_result_pairing_port_batch_contract(
     if isinstance(res, Sequence) and not isinstance(res, (str, bytes)):
         assert len(res) == 2
         assert res[0] is not False
-    await batch_fn(cid, [ToolResultUpsertItem(call_id="c2", name="t2", content="batch-v2")])
+    await pairing.upsert_tool_results(cid, [ToolResultUpsertItem(call_id="c2", name="t2", content="batch-v2")])
     recent = await history.get_recent_messages(cid, limit=10)
     c2_texts = [
         blk.content

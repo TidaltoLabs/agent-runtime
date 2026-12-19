@@ -13,14 +13,14 @@ from typing import Any
 from tidaltolabs.agent_core import (
     AgentContext,
     AgentRuntimeApp,
-    BeforeStepCallback,
     HitlResolution,
-    OnStepPersistedCallback,
 )
-from tidaltolabs.agent_protocol import DonePayload, SseEventFrame, TurnAuditRecord
+from tidaltolabs.agent_core.state import BeforeStepCallback, OnStepPersistedCallback
+from tidaltolabs.agent_protocol import DonePayload, SseEventFrame
 
 from tidaltolabs.agent_runtime.async_runner import AsyncJobManager
 from tidaltolabs.agent_runtime.broker import RunMeta, RunStreamBroker
+from tidaltolabs.agent_runtime.errors import TurnTimeoutError
 from tidaltolabs.agent_runtime.ports import (
     AuditSink,
     EmptyReplyFallbackPort,
@@ -33,12 +33,13 @@ from tidaltolabs.agent_runtime.ports import (
     TurnLoadRequest,
 )
 from tidaltolabs.agent_runtime.runner import (
+    DEFAULT_PERSIST_EMPTY_DELIVERABLE_ASSISTANT,
     TurnRunner,
-    _aclosing_iter,
     canonical_to_history_dicts,
     llm_messages_to_canonical,
     stringify_principal,
 )
+from tidaltolabs.agent_runtime.runner.converters import aclosing_iter
 
 
 @dataclass(slots=True)
@@ -74,9 +75,10 @@ class TurnLifecycleCoordinator:
     def __init__(
         self,
         *,
-        app: AgentRuntimeApp,
         broker: RunStreamBroker,
-        history: TurnHistoryPort,
+        runner: TurnRunner | None = None,
+        app: AgentRuntimeApp | None = None,
+        history: TurnHistoryPort | None = None,
         summary_port: SummaryPort | None = None,
         audits: AuditSink | None = None,
         jobs: AsyncJobManager | None = None,
@@ -86,7 +88,7 @@ class TurnLifecycleCoordinator:
         compactor_slot: str = "chat.compactor",
         persist_intermediate_steps: bool = True,
         persist_final_assistant: bool = True,
-        persist_empty_deliverable_assistant: bool = True,
+        persist_empty_deliverable_assistant: bool = DEFAULT_PERSIST_EMPTY_DELIVERABLE_ASSISTANT,
         dedupe_paired_tool_results: bool = True,
         context_loader: TurnContextLoader | None = None,
         pairing_port: ToolResultPairingPort | None = None,
@@ -94,32 +96,42 @@ class TurnLifecycleCoordinator:
         default_empty_reply: str | None = None,
         paused_sibling_placeholder: str = "（该工具调用因人工确认暂停暂未执行。）",
     ) -> None:
-        self.app = app
         self.broker = broker
-        self.history = history
-        self.summary_port = summary_port
-        self.audits = audits
-        self.jobs = jobs
-        self.runner = TurnRunner(
-            app=app,
-            history=history,
-            summary_port=summary_port,
-            context_loader=context_loader,
-            pairing_port=pairing_port,
-            empty_reply_fallback=empty_reply_fallback,
-            audits=audits,
-            jobs=jobs,
-            frame_transform=frame_transform,
-            history_limit=history_limit,
-            auto_compact_history=auto_compact_history,
-            compactor_slot=compactor_slot,
-            persist_intermediate_steps=persist_intermediate_steps,
-            persist_final_assistant=persist_final_assistant,
-            persist_empty_deliverable_assistant=persist_empty_deliverable_assistant,
-            dedupe_paired_tool_results=dedupe_paired_tool_results,
-            default_empty_reply=default_empty_reply,
-            paused_sibling_placeholder=paused_sibling_placeholder,
-        )
+        if runner is not None:
+            self.runner = runner
+            self.app = runner.app
+            self.history = runner.history
+            self.summary_port = runner.summary_port
+            self.audits = runner.audits
+            self.jobs = runner.jobs
+        else:
+            if app is None or history is None:
+                raise ValueError("未注入 runner 时，必须同时提供 app 与 history。")
+            self.app = app
+            self.history = history
+            self.summary_port = summary_port
+            self.audits = audits
+            self.jobs = jobs
+            self.runner = TurnRunner(
+                app=app,
+                history=history,
+                summary_port=summary_port,
+                context_loader=context_loader,
+                pairing_port=pairing_port,
+                empty_reply_fallback=empty_reply_fallback,
+                audits=audits,
+                jobs=jobs,
+                frame_transform=frame_transform,
+                history_limit=history_limit,
+                auto_compact_history=auto_compact_history,
+                compactor_slot=compactor_slot,
+                persist_intermediate_steps=persist_intermediate_steps,
+                persist_final_assistant=persist_final_assistant,
+                persist_empty_deliverable_assistant=persist_empty_deliverable_assistant,
+                dedupe_paired_tool_results=dedupe_paired_tool_results,
+                default_empty_reply=default_empty_reply,
+                paused_sibling_placeholder=paused_sibling_placeholder,
+            )
 
     @property
     def frame_transform(self) -> FrameTransform | None:
@@ -221,6 +233,7 @@ class TurnLifecycleCoordinator:
         """校验模式权限、抢占 Broker 锁、加载历史、落库 user 消息并启动异步运行流。"""
         if timeout_seconds is not None and (isinstance(timeout_seconds, bool) or not (timeout_seconds > 0)):
             raise ValueError(f"timeout_seconds 必须为正数: {timeout_seconds!r}")
+        started_perf = time.perf_counter()
         deadline = (time.monotonic() + float(timeout_seconds)) if timeout_seconds is not None else None
 
         mode_spec = self.app.get_mode(mode)
@@ -246,7 +259,7 @@ class TurnLifecycleCoordinator:
             last_seq = 0
             saw_terminal = False
             timed_out_in_stream = False
-            async with _aclosing_iter(
+            async with aclosing_iter(
                 self.runner.stream_prepared_turn(
                     prepared,
                     conversation_uid=conversation_uid,
@@ -303,28 +316,26 @@ class TurnLifecycleCoordinator:
                         yield frame
 
             if timed_out_in_stream and not saw_terminal:
-                if not session_box and self.audits is not None:
-                    with contextlib.suppress(Exception):
-                        await self.audits.record_turn_audit(
-                            TurnAuditRecord(
-                                run_id=assigned_run_id,
-                                conversation_uid=conversation_uid,
-                                user_id=str(user_id),
-                                principal=stringify_principal(principal),
-                                mode=mode,
-                                status="cancelled",
-                                finish_reason="cancelled",
-                                reason_detail="TURN_TIMEOUT",
-                                phase="cancelled",
-                                error_code="TURN_TIMEOUT",
-                                error_message="轮次执行超过墙钟超时上限",
-                            )
-                        )
+                if not session_box or session_box[-1]._final_audit is None:
+                    elapsed_ms = max(0, int((time.perf_counter() - started_perf) * 1000))
+                    await self.runner.record_timeout_audit(
+                        run_id=assigned_run_id,
+                        conversation_uid=conversation_uid,
+                        user_id=user_id,
+                        principal=principal,
+                        mode=mode,
+                        elapsed_ms=elapsed_ms,
+                        error_message="轮次执行超过墙钟超时上限",
+                    )
                 term_seq = last_seq + 1
                 yield SseEventFrame(
                     event="done",
                     seq=term_seq,
-                    payload=DonePayload(seq=term_seq, finish_reason="cancelled"),
+                    payload=DonePayload(
+                        seq=term_seq,
+                        finish_reason="cancelled",
+                        reason_detail="TURN_TIMEOUT",
+                    ),
                 )
 
         assigned = await self.broker.start_run(
@@ -355,41 +366,38 @@ class TurnLifecycleCoordinator:
                 prep_remaining = max(0.0, deadline - time.monotonic())
                 prepared = await asyncio.wait_for(self.runner.prepare_turn(load_req), timeout=prep_remaining)
         except BaseException as exc:
+            is_timeout = isinstance(exc, (TimeoutError, asyncio.TimeoutError))
             try:
                 gate.abort()
             finally:
-                if isinstance(exc, (TimeoutError, asyncio.TimeoutError)) and self.audits is not None:
-                    with contextlib.suppress(Exception):
-                        await self.audits.record_turn_audit(
-                            TurnAuditRecord(
-                                run_id=assigned,
-                                conversation_uid=conversation_uid,
-                                user_id=str(user_id),
-                                principal=stringify_principal(principal),
-                                mode=mode,
-                                status="cancelled",
-                                finish_reason="cancelled",
-                                reason_detail="TURN_TIMEOUT",
-                                phase="cancelled",
-                                error_code="TURN_TIMEOUT",
-                                error_message="轮次准备阶段超过墙钟超时上限",
-                            )
-                        )
+                if is_timeout:
+                    elapsed_ms = max(0, int((time.perf_counter() - started_perf) * 1000))
+                    await self.runner.record_timeout_audit(
+                        run_id=assigned,
+                        conversation_uid=conversation_uid,
+                        user_id=user_id,
+                        principal=principal,
+                        mode=mode,
+                        elapsed_ms=elapsed_ms,
+                        error_message="轮次准备阶段超过墙钟超时上限",
+                    )
                 with contextlib.suppress(Exception):
                     await asyncio.shield(self.broker.cancel_run(assigned))
+            if is_timeout:
+                raise TurnTimeoutError("轮次准备阶段超过墙钟超时上限。", run_id=assigned) from exc
             raise
         gate.release(prepared)
         return conversation_uid, assigned
 
     async def stream_frames(self, run_id: str, *, after_seq: int = 0) -> AsyncIterator[SseEventFrame]:
         """直接订阅强类型 SseEventFrame 流（供自研网关或自定义流式出口零重编码消费）。"""
-        async with _aclosing_iter(self.broker.subscribe_frames(run_id, after_seq=after_seq)) as stream:
+        async with aclosing_iter(self.broker.subscribe_frames(run_id, after_seq=after_seq)) as stream:
             async for frame in stream:
                 yield frame
 
     async def stream_sse(self, run_id: str, *, after_seq: int = 0) -> AsyncIterator[str]:
         """订阅标准 SSE 文本流（含心跳保活）。"""
-        async with _aclosing_iter(self.broker.subscribe_sse(run_id, after_seq=after_seq)) as stream:
+        async with aclosing_iter(self.broker.subscribe_sse(run_id, after_seq=after_seq)) as stream:
             async for chunk in stream:
                 yield chunk
 

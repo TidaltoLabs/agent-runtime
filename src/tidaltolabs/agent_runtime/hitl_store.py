@@ -15,6 +15,13 @@ from typing import Any, Protocol
 
 from tidaltolabs.agent_core import CoreError
 
+from tidaltolabs.agent_runtime.broker.redis_lua import (
+    RedisEvalClient,
+    RedisScriptLoadClient,
+    decode_redis_text,
+    eval_lua_cached,
+)
+
 logger = logging.getLogger(__name__)
 
 
@@ -96,7 +103,7 @@ class InMemoryHitlDraftStore:
             conversation_uid=str(draft.conversation_uid or ""),
             mode=str(draft.mode or "default"),
             round_num=max(1, int(draft.round_num)),
-            max_revisions=max(1, int(draft.max_revisions)),
+            max_revisions=max(0, int(draft.max_revisions)),
             title=str(draft.title or ""),
             public_args=copy.deepcopy(draft.public_args),
             protected_payload=copy.deepcopy(draft.protected_payload),
@@ -229,9 +236,7 @@ def _validate_draft_id(draft_id: str) -> str:
 
 
 def _decode_redis_text(val: Any) -> str:
-    if isinstance(val, (bytes, bytearray)):
-        return bytes(val).decode("utf-8")
-    return str(val)
+    return decode_redis_text(val)
 
 
 def _serialize_draft(draft: HitlDraft) -> str:
@@ -244,7 +249,7 @@ def _serialize_draft(draft: HitlDraft) -> str:
             "conversation_uid": str(draft.conversation_uid or ""),
             "mode": str(draft.mode or "default"),
             "round_num": max(1, int(draft.round_num)),
-            "max_revisions": max(1, int(draft.max_revisions)),
+            "max_revisions": max(0, int(draft.max_revisions)),
             "title": str(draft.title or ""),
             "public_args": draft.public_args,
             "protected_payload": draft.protected_payload,
@@ -260,6 +265,7 @@ def _deserialize_draft(raw: Any) -> HitlDraft:
     doc = json.loads(_decode_redis_text(raw))
     if not isinstance(doc, Mapping):
         raise ValueError("Redis HITL 草案载荷非 JSON 对象")
+    raw_max_revisions = doc.get("max_revisions")
     return HitlDraft(
         draft_id=str(doc["draft_id"]),
         task_kind=str(doc["task_kind"]),
@@ -268,7 +274,7 @@ def _deserialize_draft(raw: Any) -> HitlDraft:
         conversation_uid=str(doc.get("conversation_uid") or ""),
         mode=str(doc.get("mode") or "default"),
         round_num=max(1, int(doc.get("round_num") or 1)),
-        max_revisions=max(1, int(doc.get("max_revisions") or 3)),
+        max_revisions=max(0, int(raw_max_revisions)) if raw_max_revisions is not None else 3,
         title=str(doc.get("title") or ""),
         public_args=dict(doc.get("public_args") or {}),
         protected_payload=dict(doc.get("protected_payload") or {}),
@@ -338,7 +344,7 @@ class RedisHitlDraftStore:
             conversation_uid=str(draft.conversation_uid or ""),
             mode=str(draft.mode or "default"),
             round_num=max(1, int(draft.round_num)),
-            max_revisions=max(1, int(draft.max_revisions)),
+            max_revisions=max(0, int(draft.max_revisions)),
             title=str(draft.title or ""),
             public_args=copy.deepcopy(draft.public_args),
             protected_payload=copy.deepcopy(draft.protected_payload),
@@ -436,15 +442,23 @@ class RedisHitlDraftStore:
         exp_mode = str(mode) if mode is not None else "default"
         now_wall = str(float(self._clock()))
 
-        eval_fn = getattr(rds, "eval", None)
-        if callable(eval_fn):
+        if isinstance(rds, (RedisScriptLoadClient, RedisEvalClient)):
+            # 保留完整客户端引用供后续异常兜底调用 delete，避免联合类型收窄丢失 delete 签名
+            rds_client: Any = rds
             try:
-                res = eval_fn(_REDIS_CONSUME_LUA, 1, key, exp_uid, exp_conv, mode_specified, exp_mode, now_wall)
-                if inspect.isawaitable(res):
-                    res = await res
+                res = await eval_lua_cached(
+                    rds_client, _REDIS_CONSUME_LUA, 1, key, exp_uid, exp_conv, mode_specified, exp_mode, now_wall
+                )
             except NotImplementedError:
-                pass
+                logger.warning("Redis 客户端不支持 Lua/EVALSHA（consume 降级为非原子回退）key=%s", key)
             except Exception as exc:
+                msg_upper = str(exc).upper()
+                if "NOPERM" in msg_upper or "UNKNOWN COMMAND" in msg_upper:
+                    logger.warning(
+                        "Redis 禁用或不支持脚本命令（%s），按策略降级处理 key=%s",
+                        exc,
+                        key,
+                    )
                 return await self._handle_unavailable("consume", exc).consume(
                     draft_id,
                     user_id=user_id,
@@ -460,7 +474,7 @@ class RedisHitlDraftStore:
                 try:
                     return InMemoryHitlDraftStore._clone_draft(_deserialize_draft(res[1]))
                 except (ValueError, KeyError, TypeError):
-                    await rds.delete(key)
+                    await rds_client.delete(key)
                     return None
         try:
             return await self._consume_without_lua(

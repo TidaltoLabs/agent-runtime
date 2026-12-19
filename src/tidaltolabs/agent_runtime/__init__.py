@@ -37,12 +37,15 @@ from tidaltolabs.agent_runtime.coordinator import (
 )
 from tidaltolabs.agent_runtime.errors import (
     ArtifactSecurityError,
+    ArtifactTooLargeError,
     ConversationAccessError,
     RunAccessError,
     RunBusyError,
+    RunConflictError,
     RunNotFoundError,
     RuntimeErrorBase,
     TaskConflictError,
+    TurnTimeoutError,
 )
 from tidaltolabs.agent_runtime.hitl_store import (
     HitlDraft,
@@ -59,6 +62,7 @@ from tidaltolabs.agent_runtime.mapper import (
     to_protocol_usage,
 )
 from tidaltolabs.agent_runtime.ports import (
+    BatchToolAuditWritePort,
     CredentialProvider,
     DeliveryMessagePort,
     EmptyReplyFallbackPort,
@@ -85,7 +89,6 @@ from tidaltolabs.agent_runtime.scheduler import (
     compute_next_cron_run,
     validate_cron_expr,
 )
-from tidaltolabs.agent_runtime.service import AgentSessionService
 from tidaltolabs.agent_runtime.stores import (
     ConversationAdminPort,
     ConversationRecord,
@@ -99,14 +102,15 @@ __version__ = "1.0.0"
 
 __all__ = [
     "__version__",
-    "AgentSessionService",
     "ArtifactSecurityError",
     "ArtifactStore",
+    "ArtifactTooLargeError",
     "AsyncJobManager",
     "AuditQueryPort",
     "AuditSink",
     "AuditStore",
     "BackgroundTaskPool",
+    "BatchToolAuditWritePort",
     "CanonicalHistoryLoader",
     "ConversationAccessError",
     "ConversationAdminPort",
@@ -135,6 +139,7 @@ __all__ = [
     "RedisStreamBroker",
     "RunAccessError",
     "RunBusyError",
+    "RunConflictError",
     "RunMeta",
     "RunNotFoundError",
     "RunStatus",
@@ -159,6 +164,7 @@ __all__ = [
     "TurnLoadRequest",
     "TurnRunOutcome",
     "TurnRunner",
+    "TurnTimeoutError",
     "build_scoped_object_key",
     "canonical_to_history_dicts",
     "compute_next_cron_run",

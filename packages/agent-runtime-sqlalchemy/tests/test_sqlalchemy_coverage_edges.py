@@ -83,6 +83,7 @@ def _build_flat_artifact_host_tables(md: MetaData) -> tuple[Table, Table, Table,
         Column("progress_pct", Integer, nullable=False, default=0),
         Column("summary_payload", JSON, nullable=False, default=dict),
         Column("error_message", Text, nullable=True),
+        Column("artifact_uid", String(64), nullable=True),
         Column("storage_key", String(256), nullable=True),
         Column("file_name", String(128), nullable=True),
         Column("file_mime", String(128), nullable=True),
@@ -215,14 +216,17 @@ async def test_mapped_adapters_full_lifecycle_and_filters() -> None:
         )
     )
     art = ArtifactRef(
-        artifact_uid="t_flat",
+        artifact_uid="art_flat_distinct_1",
         filename="report.xlsx",
         mime_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
         storage_key="exports/report.xlsx",
         size_bytes=1234,
     )
     done_task = await task_store.complete_task("t_flat", artifact=art, summary_payload={"rows": 50})
-    assert done_task.artifact is not None and done_task.artifact.storage_key == "exports/report.xlsx"
+    assert done_task.artifact is not None
+    assert done_task.artifact.artifact_uid == "art_flat_distinct_1"
+    assert done_task.artifact.artifact_uid != done_task.task_uid
+    assert done_task.artifact.storage_key == "exports/report.xlsx"
     # 终态幂等防倒退
     assert (await task_store.update_task_progress("t_flat", progress_pct=10)).status == "succeeded"
     assert (await task_store.complete_task("t_flat")).status == "succeeded"

@@ -1,4 +1,4 @@
-"""AsyncJobManager、ScheduleRunner 与 AgentSessionService 端到端离线单测。"""
+"""AsyncJobManager、ScheduleRunner 与 TurnLifecycleCoordinator 端到端离线单测。"""
 
 from __future__ import annotations
 
@@ -13,17 +13,17 @@ from tidaltolabs.agent_core import (
     AgentContext,
     AgentRuntimeApp,
     ArtifactResult,
+    FailurePolicy,
     ModeSpec,
     RouteContinue,
     RouteDispatchAsync,
-    RouteVerdict,
     TurnInput,
 )
+from tidaltolabs.agent_core.hooks import ExitVerdict, RouteVerdict
 from tidaltolabs.agent_llm import LlmKitConfig, LlmRouter, ModelSpec, ProviderConfig, SlotBinding
 from tidaltolabs.agent_protocol import AsyncTaskCreatedPayload, ContentDeltaPayload
 
 from tidaltolabs.agent_runtime import (
-    AgentSessionService,
     AsyncJobManager,
     InMemoryArtifactStore,
     InMemoryConversationStore,
@@ -32,6 +32,7 @@ from tidaltolabs.agent_runtime import (
     InMemoryTaskLedgerStore,
     ScheduledJobRecord,
     ScheduleRunner,
+    TurnLifecycleCoordinator,
 )
 
 
@@ -84,6 +85,7 @@ class _FailingExecutor:
 
 class _DispatchReportHook:
     order = 1
+    failure_policy: FailurePolicy = "fail_open"
 
     async def route(self, turn: TurnInput, mode: ModeSpec, ctx: AgentContext) -> RouteVerdict:
         _ = (mode, ctx)
@@ -259,34 +261,34 @@ async def test_agent_session_service_end_to_end_turn_and_async_dispatch() -> Non
     artifacts = InMemoryArtifactStore()
     broker = InMemoryRunBroker()
 
-    svc = AgentSessionService(
+    jobs = AsyncJobManager(task_ledger=ledger, artifacts=artifacts, conversations=convs, broker=broker)
+    coord = TurnLifecycleCoordinator(
         app=app,
         broker=broker,
-        conversations=convs,
-        task_ledger=ledger,
-        artifacts=artifacts,
+        history=convs,
+        jobs=jobs,
     )
 
-    cid, rid1 = await svc.start_turn(message="你好", user_id="u1", username="alice")
-    frames1 = [f async for f in svc.stream_run(rid1, after_seq=0)]
+    cid, rid1 = await coord.start_turn(conversation_uid="c_e2e", message="你好", user_id="u1", username="alice")
+    frames1 = [f async for f in coord.stream_frames(rid1, after_seq=0)]
     assert any(isinstance(f.payload, ContentDeltaPayload) and "已完成分析" in f.payload.delta for f in frames1)
-    meta1 = await svc.get_run_meta(rid1)
+    meta1 = await coord.get_run_meta(rid1)
     assert meta1 is not None and meta1.status == "completed"
-    assert await svc.get_active_run_id(cid) is None
+    assert await coord.get_active_run_id(cid) is None
 
-    cid2, rid2 = await svc.start_turn(message="请帮我生成报告", user_id="u1", username="alice", conversation_uid=cid)
+    cid2, rid2 = await coord.start_turn(message="请帮我生成报告", user_id="u1", username="alice", conversation_uid=cid)
     assert cid2 == cid
-    frames2 = [f async for f in svc.stream_run(rid2, after_seq=0)]
+    frames2 = [f async for f in coord.stream_frames(rid2, after_seq=0)]
     created_payloads = [f.payload for f in frames2 if isinstance(f.payload, AsyncTaskCreatedPayload)]
     assert len(created_payloads) == 1
     task_uid = created_payloads[0].task_uid
 
-    task_final = await svc.jobs.wait_for(task_uid)
+    task_final = await jobs.wait_for(task_uid)
     assert task_final is not None and task_final.status == "succeeded" and task_final.artifact is not None
 
     # 第三轮携带完整历史（包含文本和 ArtifactRefBlock）继续问答，覆盖历史回放转换路径
-    _, rid3 = await svc.start_turn(message="基于刚才的报告总结", user_id="u1", username="alice", conversation_uid=cid)
-    frames3 = [f async for f in svc.stream_run(rid3, after_seq=0)]
+    _, rid3 = await coord.start_turn(message="基于刚才的报告总结", user_id="u1", username="alice", conversation_uid=cid)
+    frames3 = [f async for f in coord.stream_frames(rid3, after_seq=0)]
     assert any(isinstance(f.payload, ContentDeltaPayload) for f in frames3)
 
     history = await convs.get_messages(cid)
@@ -294,14 +296,14 @@ async def test_agent_session_service_end_to_end_turn_and_async_dispatch() -> Non
     serialized = json.dumps([m.model_dump(by_alias=True, mode="json") for m in history], ensure_ascii=False)
     assert "artifact_ref" in serialized
 
-    assert await svc.cancel_run(rid3) is False
-    await svc.shutdown(grace_seconds=0.5)
+    assert await coord.cancel_run(rid3) is False
+    await coord.shutdown(grace_seconds=0.5)
     await app.aclose()
 
 
 async def test_v03_cron_scheduler_and_service_content_reset() -> None:
-    """验证标准 5 段 Cron + 时区调度计算，以及 AgentSessionService 消费 content_reset 清理脏草稿。"""
-    from tidaltolabs.agent_core import ExitForceContinue, ExitVerdict
+    """验证标准 5 段 Cron + 时区调度计算，以及 TurnLifecycleCoordinator 消费 content_reset 清理脏草稿。"""
+    from tidaltolabs.agent_core import ExitForceContinue
 
     from tidaltolabs.agent_runtime import compute_next_cron_run
 
@@ -346,6 +348,7 @@ async def test_v03_cron_scheduler_and_service_content_reset() -> None:
 
     class _RequireCleanGate:
         order = 1
+        failure_policy: FailurePolicy = "fail_open"
 
         async def check_exit(self, draft_text: str, mode: ModeSpec, ctx: AgentContext) -> ExitVerdict:
             _ = (mode, ctx)
@@ -368,19 +371,17 @@ async def test_v03_cron_scheduler_and_service_content_reset() -> None:
     app.register_hook(_RequireCleanGate())
 
     convs = InMemoryConversationStore()
-    svc = AgentSessionService(
+    coord = TurnLifecycleCoordinator(
         app=app,
         broker=InMemoryRunBroker(),
-        conversations=convs,
-        task_ledger=InMemoryTaskLedgerStore(),
-        artifacts=InMemoryArtifactStore(),
+        history=convs,
     )
-    cid, rid = await svc.start_turn(message="生成回答", user_id="u1", username="alice")
-    sse_lines = [line async for line in svc.stream_sse(rid, after_seq=0)]
+    cid, rid = await coord.start_turn(conversation_uid="c_reset", message="生成回答", user_id="u1", username="alice")
+    sse_lines = [line async for line in coord.stream_sse(rid, after_seq=0)]
     assert any("content_reset" in line for line in sse_lines)
     saved = await convs.get_messages(cid)
     asst_msgs = [m for m in saved if m.role == "assistant"]
     assert len(asst_msgs) == 1
     assert asst_msgs[0].blocks[0].text == "终版干净回复"  # type: ignore[union-attr]
-    await svc.shutdown(grace_seconds=0.5)
+    await coord.shutdown(grace_seconds=0.5)
     await app.aclose()

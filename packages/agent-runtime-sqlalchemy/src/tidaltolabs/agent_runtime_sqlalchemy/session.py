@@ -4,9 +4,10 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import functools
 import random
 import weakref
-from collections.abc import AsyncIterator, Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from typing import Any, Protocol, TypeVar, runtime_checkable
 
 from sqlalchemy.exc import OperationalError
@@ -16,6 +17,76 @@ DbExecutor = AsyncConnection | AsyncSession
 
 _SQLITE_WRITE_LOCKS: weakref.WeakKeyDictionary[AsyncEngine, asyncio.Lock] = weakref.WeakKeyDictionary()
 _WriteResT = TypeVar("_WriteResT")
+
+
+def detect_dialect_name(target: Any, *, _depth: int = 0) -> str | None:
+    """递归探测 SQLAlchemy Engine/Connection/Session/sessionmaker 的方言名（上限深度 4）。
+
+    安全捕获 `get_bind()` 异常（如 `UnboundExecutionError`），绝不主动调用任意工厂函数。
+    """
+    if target is None or _depth > 4:
+        return None
+
+    # 1. 直接持有 dialect.name（Engine / Connection / Dialect 等）
+    dialect = getattr(target, "dialect", None)
+    raw_name = getattr(dialect, "name", None)
+    if isinstance(raw_name, str) and raw_name.strip():
+        return raw_name.strip().lower()
+
+    # 2. AsyncEngine / AsyncConnection 暴露 sync_engine
+    sync_engine = getattr(target, "sync_engine", None)
+    if sync_engine is not None and sync_engine is not target:
+        found = detect_dialect_name(sync_engine, _depth=_depth + 1)
+        if found is not None:
+            return found
+
+    # 3. functools.partial 包装的会话构造器
+    if isinstance(target, functools.partial):
+        kw = target.keywords or {}
+        for key in ("bind", "engine"):
+            found = detect_dialect_name(kw.get(key), _depth=_depth + 1)
+            if found is not None:
+                return found
+        for arg in target.args:
+            found = detect_dialect_name(arg, _depth=_depth + 1)
+            if found is not None:
+                return found
+        return detect_dialect_name(target.func, _depth=_depth + 1)
+
+    # 4. Session / AsyncSession 的 get_bind()（安全捕获未绑定异常）
+    get_bind = getattr(target, "get_bind", None)
+    if callable(get_bind):
+        with contextlib.suppress(Exception):
+            bound = get_bind()
+            if bound is not None and bound is not target:
+                found = detect_dialect_name(bound, _depth=_depth + 1)
+                if found is not None:
+                    return found
+
+    # 5. .bind / .engine 属性
+    for attr in ("bind", "engine"):
+        sub = getattr(target, attr, None)
+        if sub is not None and sub is not target:
+            found = detect_dialect_name(sub, _depth=_depth + 1)
+            if found is not None:
+                return found
+
+    # 6. sessionmaker / async_sessionmaker 的 .kw["bind" | "engine"]
+    kw_attr = getattr(target, "kw", None)
+    if isinstance(kw_attr, Mapping):
+        for key in ("bind", "engine"):
+            sub = kw_attr.get(key)
+            if sub is not None and sub is not target:
+                found = detect_dialect_name(sub, _depth=_depth + 1)
+                if found is not None:
+                    return found
+
+    return None
+
+
+def executor_dialect_name(executor: DbExecutor, fallback: str) -> str:
+    """读取当前执行器（AsyncConnection / AsyncSession）的实时方言名，探测失败则回退。"""
+    return detect_dialect_name(executor) or fallback
 
 
 def get_sqlite_write_lock(engine: AsyncEngine) -> asyncio.Lock:
@@ -95,18 +166,36 @@ class EngineSessionProvider:
 
 
 class SessionFactoryProvider:
-    """基于宿主 `async_sessionmaker` / 异步上下文管理器的会话提供者。"""
+    """基于宿主 `async_sessionmaker` / 异步上下文管理器的会话提供者（支持自动探测与首次懒回填方言）。"""
 
     def __init__(
         self,
         session_factory: Callable[[], Any],
         *,
-        dialect_name: str = "postgresql",
+        dialect_name: str | None = None,
         commit_on_write: bool = True,
     ) -> None:
         self._factory = session_factory
-        self._dialect_name = dialect_name
         self._commit_on_write = commit_on_write
+        if dialect_name is not None:
+            self._dialect_name = dialect_name.strip().lower()
+            self._dialect_resolved = True
+        else:
+            detected = detect_dialect_name(session_factory)
+            if detected is not None:
+                self._dialect_name = detected
+                self._dialect_resolved = True
+            else:
+                self._dialect_name = "postgresql"
+                self._dialect_resolved = False
+
+    def _maybe_resolve_dialect(self, session: Any) -> None:
+        """若构造期工厂不透明，则在首次获得真实会话对象后懒回填方言名。"""
+        if not self._dialect_resolved:
+            detected = detect_dialect_name(session)
+            if detected is not None:
+                self._dialect_name = detected
+                self._dialect_resolved = True
 
     @property
     def dialect_name(self) -> str:
@@ -115,11 +204,13 @@ class SessionFactoryProvider:
     @contextlib.asynccontextmanager
     async def read_session(self) -> AsyncIterator[DbExecutor]:
         async with self._factory() as session:
+            self._maybe_resolve_dialect(session)
             yield session
 
     @contextlib.asynccontextmanager
     async def write_session(self) -> AsyncIterator[DbExecutor]:
         async with self._factory() as session:
+            self._maybe_resolve_dialect(session)
             try:
                 yield session
                 if self._commit_on_write:
@@ -135,15 +226,21 @@ class SessionFactoryProvider:
 
 
 class BoundSessionProvider:
-    """直接复用宿主请求内已开启的 AsyncSession（不主动提交或关闭，严格并入宿主外层事务）。"""
+    """直接复用宿主请求内已开启的 AsyncSession（默认用 SAVEPOINT 包裹写入，不污染外层 PG 事务）。"""
 
-    def __init__(self, session: AsyncSession, *, dialect_name: str | None = None) -> None:
+    def __init__(
+        self,
+        session: AsyncSession,
+        *,
+        dialect_name: str | None = None,
+        use_savepoint: bool = True,
+    ) -> None:
         self._session = session
+        self._use_savepoint = bool(use_savepoint)
         if dialect_name is not None:
-            self._dialect_name = dialect_name
+            self._dialect_name = dialect_name.strip().lower()
         else:
-            bind = session.get_bind()
-            self._dialect_name = str(bind.dialect.name) if bind is not None else "postgresql"
+            self._dialect_name = detect_dialect_name(session) or "postgresql"
 
     @property
     def dialect_name(self) -> str:
@@ -155,22 +252,29 @@ class BoundSessionProvider:
 
     @contextlib.asynccontextmanager
     async def write_session(self) -> AsyncIterator[DbExecutor]:
-        yield self._session
+        if self._use_savepoint:
+            async with self._session.begin_nested():
+                yield self._session
+        else:
+            yield self._session
 
     async def run_write(self, fn: Callable[[DbExecutor], Awaitable[_WriteResT]]) -> _WriteResT:
+        if self._use_savepoint:
+            async with self._session.begin_nested():
+                return await fn(self._session)
         return await fn(self._session)
 
 
 def coerce_session_provider(
     target: AsyncEngine | SessionProvider | AsyncSession | Callable[[], Any],
     *,
-    dialect_name: str = "postgresql",
+    dialect_name: str | None = None,
 ) -> SessionProvider:
     """将 AsyncEngine / AsyncSession / async_sessionmaker / SessionProvider 统一归一化为 SessionProvider。"""
     if isinstance(target, AsyncEngine):
         return EngineSessionProvider(target)
     if isinstance(target, AsyncSession):
-        return BoundSessionProvider(target)
+        return BoundSessionProvider(target, dialect_name=dialect_name)
     if isinstance(target, SessionProvider):
         return target
     if callable(target):
@@ -185,6 +289,8 @@ __all__ = [
     "SessionFactoryProvider",
     "SessionProvider",
     "coerce_session_provider",
+    "detect_dialect_name",
+    "executor_dialect_name",
     "get_sqlite_write_lock",
     "run_engine_write_tx",
 ]

@@ -23,7 +23,6 @@ from tidaltolabs.agent_llm import LlmKitConfig, LlmRouter, ModelSpec, ProviderCo
 from tidaltolabs.agent_protocol import CanonicalMessage, SseEventFrame
 
 from tidaltolabs.agent_runtime import (
-    AgentSessionService,
     AsyncJobManager,
     HitlDraft,
     InMemoryArtifactStore,
@@ -34,6 +33,7 @@ from tidaltolabs.agent_runtime import (
     InMemoryTaskLedgerStore,
     RedisHitlDraftStore,
     TurnLifecycleCoordinator,
+    TurnTimeoutError,
     __version__,
     compute_next_cron_run,
 )
@@ -106,11 +106,19 @@ class _MinimalHistoryOnly:
         *,
         limit: int = 40,
         before_seq: int | None = None,
+        user_id: str | int | None = None,
     ) -> list[CanonicalMessage]:
-        _ = before_seq
+        _ = (before_seq, user_id)
         return list(self._msgs.get(conversation_uid, []))[-limit:]
 
-    async def append_messages(self, conversation_uid: str, messages: list[CanonicalMessage]) -> int:
+    async def append_messages(
+        self,
+        conversation_uid: str,
+        messages: list[CanonicalMessage],
+        *,
+        user_id: str | int | None = None,
+    ) -> int:
+        _ = user_id
         buf = self._msgs.setdefault(conversation_uid, [])
         buf.extend(messages)
         return len(buf)
@@ -282,32 +290,32 @@ async def test_session_service_auto_compacts_history_into_rolling_summary() -> N
     )
     app.register_mode(ModeSpec(name="default", system_prompt="你是测试助手"))
 
-    svc = AgentSessionService(
+    convs = InMemoryConversationStore()
+    await convs.create_conversation("conv_cmp", user_id="u1")
+    coord = TurnLifecycleCoordinator(
         app=app,
         broker=InMemoryRunBroker(),
-        conversations=InMemoryConversationStore(),
-        task_ledger=InMemoryTaskLedgerStore(),
-        artifacts=InMemoryArtifactStore(),
+        history=convs,
         auto_compact_history=True,
         compactor_slot="chat.compactor",
     )
 
     for idx in range(2):
-        cid, rid = await svc.start_turn(
+        cid, rid = await coord.start_turn(
             message=f"第 {idx + 1} 轮请详细排查网关超时、内存水位与下游 StarRocks 连接数异常原因。",
             user_id="u1",
             conversation_uid="conv_cmp",
         )
         assert cid == "conv_cmp"
-        frames = [frame async for frame in svc.stream_run(rid)]
+        frames = [frame async for frame in coord.stream_frames(rid)]
         assert frames[-1].event == "done"
 
-    await svc.wait_background_tasks()
-    conv = await svc.conversations.get_conversation("conv_cmp")
+    await coord.wait_background_tasks()
+    conv = await convs.get_conversation("conv_cmp")
     assert conv is not None
     assert conv.rolling_summary == "总结：用户连续追问星环集群与网关指标。"
 
-    await svc.shutdown()
+    await coord.shutdown()
     await llm.aclose()
 
 
@@ -319,12 +327,10 @@ async def test_session_service_passthrough_callbacks_and_cancel() -> None:
     app = AgentRuntimeApp(llm=llm)
     app.register_mode(ModeSpec(name="default", system_prompt="sys"))
 
-    svc = AgentSessionService(
+    coord = TurnLifecycleCoordinator(
         app=app,
         broker=InMemoryRunBroker(),
-        conversations=InMemoryConversationStore(),
-        task_ledger=InMemoryTaskLedgerStore(),
-        artifacts=InMemoryArtifactStore(),
+        history=InMemoryConversationStore(),
         auto_compact_history=False,
     )
 
@@ -338,29 +344,30 @@ async def test_session_service_passthrough_callbacks_and_cancel() -> None:
     async def _on_persisted(_msgs: Any, kind: str) -> None:
         seen_persisted.append(kind)
 
-    conv_uid, run_id = await svc.start_turn(
+    conv_uid, run_id = await coord.start_turn(
+        conversation_uid="conv_cb",
         message="你好",
         user_id="u1",
         before_step=_before_step,
         on_step_persisted=_on_persisted,
     )
-    frames = [f async for f in svc.stream_run(run_id)]
+    frames = [f async for f in coord.stream_frames(run_id)]
     assert conv_uid
     assert seen_before == [1]
     assert "final_answer" in seen_persisted
     assert frames[-1].event == "done"
 
-    _, run_cancel = await svc.start_turn(
+    _, run_cancel = await coord.start_turn(
         message="中断",
         user_id="u1",
         conversation_uid=conv_uid,
         is_cancelled=lambda: asyncio.sleep(0, result=True),
     )
-    c_frames = [f async for f in svc.stream_run(run_cancel)]
+    c_frames = [f async for f in coord.stream_frames(run_cancel)]
     assert c_frames[-1].event == "done"
     assert c_frames[-1].payload.finish_reason == "cancelled"  # type: ignore[union-attr]
 
-    await svc.shutdown()
+    await coord.shutdown()
     await llm.aclose()
 
 
@@ -410,12 +417,13 @@ async def test_coordinator_start_turn_timeout_and_typed_on_context_created() -> 
     stream_frames = [f async for f in coord.stream_frames(rid_stream_to)]
     assert stream_frames[-1].event == "done"
     assert stream_frames[-1].payload.finish_reason == "cancelled"  # type: ignore[union-attr]
+    assert stream_frames[-1].payload.reason_detail == "TURN_TIMEOUT"  # type: ignore[union-attr]
     # 会话防重入锁必须立即释放
     assert await coord.get_active_run_id("c_to_stream") is None
     recorded = await audits.list_turn_audits(conversation_uid="c_to_stream")
     assert any(a.error_code == "TURN_TIMEOUT" and a.status == "cancelled" for a in recorded)
 
-    # prepare_turn 阶段超时也必须释放会话锁、取消 broker 并记录 TURN_TIMEOUT 审计
+    # prepare_turn 阶段超时必须抛 TurnTimeoutError(504)、释放会话锁、取消 broker 并记录 TURN_TIMEOUT 审计
     class _SlowPrepareLoader:
         async def load_turn(self, _req: TurnLoadRequest) -> PreparedTurn:
             await asyncio.sleep(0.3)
@@ -429,13 +437,15 @@ async def test_coordinator_start_turn_timeout_and_typed_on_context_created() -> 
         context_loader=_SlowPrepareLoader(),
         auto_compact_history=False,
     )
-    with pytest.raises((TimeoutError, asyncio.TimeoutError)):
+    with pytest.raises(TurnTimeoutError) as exc_info:
         await coord_prep.start_turn(
             conversation_uid="c_to_prep",
             message="准备超时",
             user_id="u1",
             timeout_seconds=0.05,
         )
+    assert exc_info.value.status_code == 504
+    assert exc_info.value.code == "TURN_TIMEOUT"
     assert await coord_prep.get_active_run_id("c_to_prep") is None
     prep_audits = await audits.list_turn_audits(conversation_uid="c_to_prep")
     assert any(a.error_code == "TURN_TIMEOUT" and a.status == "cancelled" for a in prep_audits)

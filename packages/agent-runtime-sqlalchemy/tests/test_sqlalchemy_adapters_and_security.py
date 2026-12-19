@@ -106,6 +106,7 @@ class _HostTask(_HostBizBase):
     summary_payload: Mapped[dict[str, Any]] = mapped_column(
         __import__("sqlalchemy").JSON, nullable=False, default=dict
     )
+    artifact_uid: Mapped[str | None] = mapped_column(String(64), nullable=True)
     storage_key: Mapped[str | None] = mapped_column(String(500), nullable=True)
     file_name: Mapped[str | None] = mapped_column(String(255), nullable=True)
     file_mime: Mapped[str | None] = mapped_column(String(128), nullable=True)

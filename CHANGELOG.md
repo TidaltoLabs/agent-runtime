@@ -2,6 +2,36 @@
 
 所有重要变更都将记录在本文件中。格式遵循 Keep a Changelog。
 
+## [Unreleased]
+
+### 破坏性变更
+- **删除冗余壳与兼容垫片（`D34` / `C72`）**：物理移除 `service.py`（`AgentSessionService`）、`tidaltolabs.agent_runtime.fastapi` 与 `tidaltolabs.agent_runtime.sqlalchemy`（及空目录），移除覆盖率 `omit`；Web 宿主须直接从规范包导入 `tidaltolabs.agent_runtime_sqlalchemy` / `tidaltolabs.agent_runtime_fastapi` 并直接传入 `TurnLifecycleCoordinator` 与显式窄端口。
+- **两层默认值与端口契约收口（`C72`）**：统一 `DEFAULT_PERSIST_EMPTY_DELIVERABLE_ASSISTANT = False`；`TurnHistoryPort`（`get_recent_messages`/`append_messages`）显式新增 `*, user_id: str | int | None = None` 属主校验参数；`ToolResultPairingPort` 显式声明 `upsert_tool_results`；`ConversationStore` 显式继承 `SummaryPort`；`create_fastapi_router` 移除 `AgentSessionService` 分支并在无表模式下启动期强制校验 `history.get_recent_messages` 支持 `user_id`。
+- **M29 / M30 契约适配**：`BeforeStepCallback`/`OnStepPersistedCallback` 改从 `tidaltolabs.agent_core.state` 导入；`to_protocol_table` 将 `exportTicket`/`scopeCode`/`scopeName` 仅在非 `None` 时合入 `metadata`；`EventToFrameMapper.evidence_meta` 移除 `sql_trace` 形参。
+- **`MappedSqlTaskLedgerStore` 扁平产物模式默认 Fail-Closed（`C73`）**：未配置/映射 `artifact_uid` 列时拒绝静默丢弃真实 `artifact_uid` 并伪造 `task_uid`（抛 `ValueError`，须显式传 `allow_legacy_task_uid_artifact_fallback=True` 才会回退）。
+- **`HitlResolutionBody` 严格校验（`C73`）**：`request_id` 要求非空，拒绝矛盾载荷（`cancel`/`revise` + `approved=True` 或 `confirm` + `approved=False` -> HTTP 422），修正未传 `approved` 时仅 `action == "confirm"` 为 `True`。
+
+### 新增
+- **主包新异常与端口**：导出 `TurnTimeoutError`（504）、`RunConflictError`（409）、`ArtifactTooLargeError`（413，继承 `ArtifactSecurityError`）、`BatchToolAuditWritePort`、`ToolResultUpsertItem`、`InMemoryRunBroker.active_run_ids()` 与 `default_upsert_tool_results`。
+- **`agent-runtime-sqlalchemy`**：新增 `detect_dialect_name` / `executor_dialect_name` 自动方言探测、`AgentTableBundle.included_suffixes`、`SqlAlchemyStoreSuite.upgrade_schema(..., include=...)`、`tool_post_sanitizer` 全构造入口透传、`MappedSqlTaskLedgerStore` 扁平 `artifact_uid` 逻辑列、`MessageCodecAdapter` 可选属主校验参数与 `tests/test_postgres_infra.py`（`@pytest.mark.infra`）。
+- **`agent-runtime-fastapi`**：新增私有 `_helpers.py`（统一 `domain_error_boundary` / `raise_http_for_domain_error` / `stream_sse_response` / `validate_stateless_history_port` / `closing_async_iter`）。
+- **基础设施标记**：三包 `pyproject.toml` 统一注册 `infra` pytest marker。
+
+### 修复
+- **主包（`C72`）**：
+  - `artifacts.py`：`save_file(move=True)` 严格两阶段提交（阶段 2 取消绝不回滚已提交 `target`）、严格拦截 `\x00`/`\`/控制字符、`max_size_bytes`、`WeakValueDictionary` 细粒度锁、`open_stream` 锁内开 fd 消 TOCTOU、`get_ref` 过滤过期/孤儿/损坏记录、`save` `.part`/`.tmp` 原子写盘。
+  - SSE 背压与防泄漏：`frames_to_sse_with_heartbeat(..., max_queue_size=256)` 有界队列（取消路径绝不 `put`），全链路包裹 `contextlib.aclosing`。
+  - `broker/`（由原 `broker.py` 拆分为 7 文件无环子包）：`RedisStreamBroker` 补齐 `xread` 指数退避、Pub/Sub 跨 Worker 取消频道（订阅后二次 `GET`）、`EVALSHA` + `NOSCRIPT`、`xrange_batch_size` 分段读取、`_conv_by_run` `OrderedDict` LRU、`shutdown` 仅关内部 `_url_client`、`_finalize_redis_run` 终态 3 次失败仍更新 `meta` 状态；`InMemoryRunBroker` 补齐 `deque(maxlen=5000)` + `sent_seq` 安全游标、重复 `run_id` 抛 `RunConflictError(409)` 与 `cancel_grace_seconds`。
+  - 其余 P1：`runner/`（拆分为 5 文件无环子包）先判 `handler is None` 再 `pop`、审计监听器实例唯一键 + `weakref.finalize` 自动卸载、统一 `DEFAULT_PERSIST_EMPTY_DELIVERABLE_ASSISTANT = False` 与 `history_limit` 实时传播、`record_timeout_audit` 与准备超时 `TurnTimeoutError`；`scheduler.py` UTC 起点 + 真 DST 往返与重叠小时校验及 `stop(grace_seconds=...)` 显式取消；`async_runner.py` `BackgroundTaskPool._cleanup` 引用比对；`hitl_store.py` 修复 `max_revisions=0` 并复用 `eval_lua_cached`；`src/tidaltolabs/agent_runtime/` 实现 **0 处 `getattr(` / `__getattr__`**。
+- **`agent-runtime-sqlalchemy`（`C73`）**：
+  - `BoundSessionProvider` 默认 `use_savepoint=True`；全部 9 处冲突/写路径改用 `SAVEPOINT`（`begin_nested()`）或 PG/SQLite 原生 `ON CONFLICT DO UPDATE`（含批量 `record_tool_audits_batch` 批内去重）；`SessionFactoryProvider` / `coerce_session_provider` 默认自动探测方言（含不透明工厂懒回填）；修复 Python 3.10 尾随 `'Z'` 解析 bug。
+  - `MappedSqlTaskLedgerStore` & `MappedSqlToolAuditStore` 空串 `owner_id` 防 `int("")` 崩溃，缺失过滤列（`conversation_uid`/`worker_id`/`run_id`/`mode`/`group_name`）全面改 Fail-Closed，`status="interrupted"` 映射 `failed` 时补 `stage == "interrupted"`。
+  - `EmbeddedJsonAuditStore` 写路径 PG `FOR UPDATE`、未命中行/缺父记录告警、全维度 SQL `WHERE` / JSON path 下推彻底消除 `LIMIT 500` 跨租户饿死。
+  - `MessageCodecAdapter` PG `pg_advisory_xact_lock` + `begin_nested()` + 5 次冲突退避重试。
+  - 拆分 `stores.py`（5 文件）与 `adapters.py`（6 文件）+ `_utils.py`，全 `src/` 单文件 `< 800 LOC`。
+- **`agent-runtime-fastapi`（`C73`）**：
+  - `GET /capabilities` 按 `access_policy` 过滤模式；`POST /conversations` / `POST /runs` / `POST /runs/stream` 先鉴权后建会话（零脏会话）；全 16 路由统一 `domain_error_boundary()`；SSE 断连 `aclose()` 与流内异常脱敏 `event: error` 帧；产物下载增 `X-Content-Type-Options: nosniff` 与分块流 `aclose()`。
+
 ## [1.0.0] - 2026-12-19
 
 - **正式版 GA 发布**：全 3 包（主包、`sqlalchemy`、`fastapi`）基于 `v1.0.0-rc.3` 正式升版至 `1.0.0`（PyPI `1.0.0`），内部依赖统一为 `>=1.0.0,<2.0`。

@@ -78,13 +78,12 @@ packages = ["src/tidaltolabs"]
 testpaths = ["tests"]
 asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
+markers = [
+  "infra: 需要真实 Redis/PostgreSQL 容器的基础设施集成测试",
+]
 
 [tool.coverage.run]
 source = ["tidaltolabs.agent_runtime"]
-omit = [
-  "*/agent_runtime/fastapi.py",
-  "*/agent_runtime/sqlalchemy/__init__.py",
-]
 
 [tool.coverage.report]
 fail_under = 85

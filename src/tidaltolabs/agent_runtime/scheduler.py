@@ -109,8 +109,42 @@ def compute_next_cron_run(
 
     tz = ZoneInfo(tz_name)
     aware_after = after.replace(tzinfo=timezone.utc) if after.tzinfo is None else after
-    local_cur = aware_after.astimezone(tz).replace(second=0, microsecond=0) + timedelta(minutes=1)
+    # 统一从 UTC 整分起点推进，避免秋季 DST 回拨期间直接对本地时间加 1 分钟丢失 fold 信息
+    utc_after = aware_after.astimezone(timezone.utc)
+    utc_start = utc_after.replace(second=0, microsecond=0) + timedelta(minutes=1)
+    local_cur = utc_start.astimezone(tz)
     max_year = local_cur.year + 5
+
+    # 若起点落在秋季 DST 回拨重叠小时内，按 15 分钟探测（覆盖 Australia/Lord_Howe 等半小时回拨）
+    y0, m0, d0, h0 = local_cur.year, local_cur.month, local_cur.day, local_cur.hour
+    is_overlap_hour = any(
+        datetime(y0, m0, d0, h0, probe_m, tzinfo=tz, fold=1).astimezone(timezone.utc)
+        > datetime(y0, m0, d0, h0, probe_m, tzinfo=tz, fold=0).astimezone(timezone.utc)
+        for probe_m in (0, 15, 30, 45)
+    )
+    if is_overlap_hour and m0 in months and h0 in hours:
+        cur_d0 = datetime(y0, m0, d0, tzinfo=tz).date()
+        dow0 = (cur_d0.weekday() + 1) % 7
+        if dom_wildcard and dow_wildcard:
+            d0_ok = True
+        elif dom_wildcard:
+            d0_ok = dow0 in dows
+        elif dow_wildcard:
+            d0_ok = d0 in doms
+        else:
+            d0_ok = (d0 in doms) or (dow0 in dows)
+        if d0_ok:
+            overlap_candidates: list[datetime] = []
+            for cand_min in sorted_mins:
+                for fold in (0, 1):
+                    cand = datetime(y0, m0, d0, h0, cand_min, tzinfo=tz, fold=fold)
+                    u_dt = cand.astimezone(timezone.utc)
+                    rt = u_dt.astimezone(tz)
+                    if (rt.year, rt.month, rt.day, rt.hour, rt.minute) == (y0, m0, d0, h0, cand_min):
+                        if u_dt > utc_after and u_dt not in overlap_candidates:
+                            overlap_candidates.append(u_dt)
+            if overlap_candidates:
+                return min(overlap_candidates)
 
     # 基于 月 -> 日 -> 时 -> 分 字段跳进推演，最多数十次迭代覆盖闰年 2 月 29 日
     year, month, day = local_cur.year, local_cur.month, local_cur.day
@@ -182,11 +216,19 @@ def compute_next_cron_run(
                     hour, minute = min_hour, min_min
             continue
 
-        candidate = datetime(year, month, day, hour, minute, tzinfo=tz)
-        # 跳过夏令时回拨/缺失导致的异常本地时间（非合法往返时间点）
-        utc_dt = candidate.astimezone(timezone.utc)
-        if utc_dt > aware_after:
-            return utc_dt
+        # 真 DST 往返校验：春季缺失时间往返不一致直接跳过；秋季重叠时间检查 fold=0/1 防跳失第二次
+        valid_utc_candidates: list[datetime] = []
+        for fold in (0, 1):
+            candidate = datetime(year, month, day, hour, minute, tzinfo=tz, fold=fold)
+            utc_dt = candidate.astimezone(timezone.utc)
+            rt = utc_dt.astimezone(tz)
+            if (rt.year, rt.month, rt.day, rt.hour, rt.minute) == (year, month, day, hour, minute):
+                if utc_dt not in valid_utc_candidates:
+                    valid_utc_candidates.append(utc_dt)
+        valid_utc_candidates.sort()
+        for utc_dt in valid_utc_candidates:
+            if utc_dt > utc_after:
+                return utc_dt
         minute += 1
         if minute >= 60:
             minute = 0
@@ -196,7 +238,7 @@ def compute_next_cron_run(
                 year, month, day = next_date.year, next_date.month, next_date.day
                 hour = 0
 
-    raise ValueError(f"无法在 4 年窗口内推导出下一次 Cron 触发时间: {cron_expr!r}")
+    raise ValueError(f"无法在 5 年窗口内推导出下一次 Cron 触发时间: {cron_expr!r}")
 
 
 class ScheduledJobRecord(BaseModel):
@@ -515,10 +557,13 @@ class ScheduleRunner:
                     executed.append(latest.job_uid)
                 finally:
                     renew_stop.set()
-                    if renew_task is not None:
+                    if not renew_task.done():
+                        renew_task.cancel()
+                    with contextlib.suppress(BaseException):
                         await asyncio.gather(renew_task, return_exceptions=True)
             finally:
-                await self._store.release_due_lock(job.job_uid, self._worker_id)
+                with contextlib.suppress(Exception):
+                    await asyncio.shield(self._store.release_due_lock(job.job_uid, self._worker_id))
 
         return executed
 
@@ -536,9 +581,16 @@ class ScheduleRunner:
             with contextlib.suppress(asyncio.TimeoutError):
                 await asyncio.wait_for(self._stop_event.wait(), timeout=self._poll_interval)
 
-    async def stop(self) -> None:
-        """优雅停止后台轮询循环。"""
+    async def stop(self, *, grace_seconds: float = 0.0) -> None:
+        """优雅停止后台轮询循环，宽限期超时后显式 cancel 并等待收敛。"""
         self._stop_event.set()
-        if self._loop_task is not None and not self._loop_task.done():
-            await asyncio.gather(self._loop_task, return_exceptions=True)
+        task = self._loop_task
+        if task is not None and not task.done():
+            if grace_seconds > 0:
+                _, pending = await asyncio.wait({task}, timeout=grace_seconds)
+            else:
+                pending = {task}
+            if pending and not task.done():
+                task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
         self._loop_task = None

@@ -88,8 +88,10 @@ class BackgroundTaskPool:
         task = asyncio.create_task(coro, name=name or f"{self._name_prefix}-{task_uid[:8]}")
         self._tasks[task_uid] = task
 
-        def _cleanup(_t: asyncio.Task[Any]) -> None:
-            self._tasks.pop(task_uid, None)
+        def _cleanup(finished: asyncio.Task[Any]) -> None:
+            # 仅当注册表仍指向当前任务对象时清理，防止同 task_uid 重建后旧回调误删新任务
+            if self._tasks.get(task_uid) is finished:
+                self._tasks.pop(task_uid, None)
 
         task.add_done_callback(_cleanup)
         return task
@@ -420,8 +422,8 @@ class AsyncJobManager:
                 return
             terminal_status: TaskStatus = "interrupted" if self._pool.is_shutting_down else "cancelled"
             term_msg = "服务停机导致任务中断" if self._pool.is_shutting_down else "任务已取消"
-            await self._ledger.fail_task(
-                task_uid, error_message=term_msg, status=terminal_status
+            await asyncio.shield(
+                self._ledger.fail_task(task_uid, error_message=term_msg, status=terminal_status)
             )
             if ctx.conversation_uid and self._conversations is not None and self._failure_message_builder is not None:
                 try:
@@ -502,7 +504,8 @@ class AsyncJobManager:
                 if cleanup_ref is not None:
                     with contextlib.suppress(Exception):
                         await asyncio.shield(self._artifacts.delete(cleanup_ref.storage_key))
-            if source_cleanup_path is not None:
+            # 仅在阶段 1 产物归档提交成功后才兜底清理临时源文件，避免未提交失败时误删源
+            if source_cleanup_path is not None and (saved_art_ref is not None or task_succeeded):
                 with contextlib.suppress(OSError):
                     await asyncio.shield(asyncio.to_thread(source_cleanup_path.unlink, True))
             self._cancelled_uids.discard(task_uid)

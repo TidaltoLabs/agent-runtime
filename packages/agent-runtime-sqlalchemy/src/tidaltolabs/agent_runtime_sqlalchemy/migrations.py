@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import hashlib
 from collections.abc import Sequence
-from datetime import datetime, timezone
 
 from sqlalchemy import Connection, Engine, inspect, select, text
 from sqlalchemy.dialects import postgresql, sqlite
@@ -12,14 +11,11 @@ from sqlalchemy.engine import Dialect
 from sqlalchemy.ext.asyncio import AsyncEngine
 from sqlalchemy.schema import CreateIndex, CreateTable
 
+from tidaltolabs.agent_runtime_sqlalchemy._utils import _utc_now
 from tidaltolabs.agent_runtime_sqlalchemy.tables import (
     AGENT_SCHEMA_LATEST_VERSION,
     build_agent_tables,
 )
-
-
-def _utc_now() -> datetime:
-    return datetime.now(timezone.utc)
 
 
 def _advisory_lock_key(table_prefix: str, schema: str | None) -> int:

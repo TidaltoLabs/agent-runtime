@@ -165,10 +165,28 @@ def to_protocol_chart(chart: Mapping[str, Any]) -> dict[str, Any]:
 
 
 def to_protocol_table(tbl: Mapping[str, Any], table_id: str) -> dict[str, Any]:
-    """将内部结果表载荷转换为符合 `EvidenceTablePayload` 契约的单帧单表规范字典。"""
+    """将内部结果表载荷转换为符合 `EvidenceTablePayload` 契约的单帧单表规范字典。
+
+    按 M29/M30 协议收口规则，顶层仅保留规范字段；`exportTicket`/`scopeCode`/`scopeName`
+    （兼容入参 `export_ticket`/`scope_code`/`scope_name`/`spaceCode`/`space_code`/`spaceName`/`space_name`）
+    仅在非 `None` 时合并写入 `metadata`。
+    """
     raw_rows = list(tbl.get("rows") or [])
     raw_total = tbl.get("totalRows") if "totalRows" in tbl else tbl.get("total_rows")
     raw_masked = tbl.get("maskedColumns") if "maskedColumns" in tbl else tbl.get("masked_columns")
+    raw_meta = tbl.get("metadata")
+    metadata: dict[str, Any] = dict(raw_meta) if isinstance(raw_meta, Mapping) else {}
+
+    export_ticket = _first_present(tbl, "exportTicket", "export_ticket")
+    scope_code = _first_present(tbl, "scopeCode", "scope_code", "spaceCode", "space_code")
+    scope_name = _first_present(tbl, "scopeName", "scope_name", "spaceName", "space_name")
+    if export_ticket is not None:
+        metadata["exportTicket"] = export_ticket
+    if scope_code is not None:
+        metadata["scopeCode"] = scope_code
+    if scope_name is not None:
+        metadata["scopeName"] = scope_name
+
     return {
         "tableId": str(tbl.get("tableId") or tbl.get("table_id") or table_id),
         "title": str(tbl.get("title") or "数据明细表"),
@@ -176,10 +194,8 @@ def to_protocol_table(tbl: Mapping[str, Any], table_id: str) -> dict[str, Any]:
         "rows": raw_rows,
         "totalRows": int(raw_total if raw_total is not None else len(raw_rows)),
         "truncated": bool(tbl.get("truncated", False)),
-        "exportTicket": tbl.get("exportTicket") if "exportTicket" in tbl else tbl.get("export_ticket"),
-        "scopeCode": _first_present(tbl, "scopeCode", "scope_code", "spaceCode", "space_code"),
-        "scopeName": _first_present(tbl, "scopeName", "scope_name", "spaceName", "space_name"),
         "maskedColumns": [str(c) for c in (raw_masked or [])],
+        "metadata": metadata,
     }
 
 
@@ -474,7 +490,6 @@ class EventToFrameMapper:
         self,
         *,
         citations: Sequence[Mapping[str, Any]] = (),
-        sql_trace: Mapping[str, Any] | None = None,
         metadata: Mapping[str, Any] | None = None,
     ) -> SseEventFrame:
         """构建 `evidence_meta` 引用溯源元数据帧。"""
@@ -485,7 +500,6 @@ class EventToFrameMapper:
             payload=EvidenceMetaPayload(
                 seq=seq,
                 citations=[dict(item) for item in citations],
-                sql_trace=dict(sql_trace) if sql_trace is not None else None,
                 metadata=dict(metadata) if metadata is not None else {},
             ),
         )

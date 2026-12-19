@@ -17,19 +17,20 @@ from tidaltolabs.agent_core import (
     AgentContext,
     AgentRuntimeApp,
     ArtifactResult,
+    FailurePolicy,
     ModeSpec,
     RouteContinue,
     RouteDispatchAsync,
-    RouteVerdict,
     ToolResult,
     TurnInput,
     local_tool,
 )
+from tidaltolabs.agent_core.hooks import RouteVerdict
 from tidaltolabs.agent_llm import LlmKitConfig, LlmRouter, ModelSpec, ProviderConfig, SlotBinding
 from tidaltolabs.agent_protocol import AsyncTaskRecord
 from tidaltolabs.agent_runtime import (
-    AgentSessionService,
     ArtifactSecurityError,
+    AsyncJobManager,
     InMemoryArtifactStore,
     InMemoryAuditStore,
     InMemoryConversationStore,
@@ -123,6 +124,7 @@ class _DemoJobExecutor:
 
 class _DispatchHook:
     order = 10
+    failure_policy: FailurePolicy = "fail_closed"
 
     async def route(self, turn: TurnInput, mode: ModeSpec, ctx: AgentContext) -> RouteVerdict:
         _ = (mode, ctx)
@@ -148,16 +150,34 @@ async def test_fastapi_router_end_to_end_and_ownership_guards() -> None:
     app.register_executor(_DemoJobExecutor())
     app.register_hook(_DispatchHook())
 
-    svc = AgentSessionService(
+    broker = InMemoryRunBroker()
+    conversations = InMemoryConversationStore()
+    task_ledger = InMemoryTaskLedgerStore()
+    artifacts = InMemoryArtifactStore()
+    jobs = AsyncJobManager(
+        task_ledger=task_ledger,
+        artifacts=artifacts,
+        conversations=conversations,
+        broker=broker,
+    )
+    coord = TurnLifecycleCoordinator(
         app=app,
-        broker=InMemoryRunBroker(),
-        conversations=InMemoryConversationStore(),
-        task_ledger=InMemoryTaskLedgerStore(),
-        artifacts=InMemoryArtifactStore(),
+        broker=broker,
+        history=conversations,
+        jobs=jobs,
     )
 
     web = FastAPI()
-    web.include_router(create_fastapi_router(svc, user_resolver=_header_user_resolver))
+    web.include_router(
+        create_fastapi_router(
+            coord,
+            user_resolver=_header_user_resolver,
+            conversations=conversations,
+            task_ledger=task_ledger,
+            artifacts=artifacts,
+            jobs=jobs,
+        )
+    )
 
     headers_alice = {"x-user-id": "u_alice"}
     headers_bob = {"x-user-id": "u_bob"}
@@ -189,9 +209,9 @@ async def test_fastapi_router_end_to_end_and_ownership_guards() -> None:
         assert resume_resp.status_code == 200
         assert resume_resp.text.count("event:") < raw_sse.count("event:")
 
-        tasks_list = await svc.task_ledger.list_tasks(conversation_uid="conv_f1")
+        tasks_list = await task_ledger.list_tasks(conversation_uid="conv_f1")
         assert len(tasks_list) == 1
-        rec = await svc.jobs.wait_for(tasks_list[0].task_uid)
+        rec = await jobs.wait_for(tasks_list[0].task_uid)
         assert rec is not None and rec.status == "succeeded" and rec.artifact is not None
 
         tasks_http = await client.get("/tasks?conversationUid=conv_f1", headers=headers_alice)
@@ -203,6 +223,7 @@ async def test_fastapi_router_end_to_end_and_ownership_guards() -> None:
         assert dl_ok.status_code == 200
         assert "导出成功" in dl_ok.text
         assert "filename*=UTF-8''" in dl_ok.headers["content-disposition"]
+        assert dl_ok.headers["x-content-type-options"] == "nosniff"
 
         active_idle = await client.get("/conversations/conv_f1/active-run", headers=headers_alice)
         assert active_idle.status_code == 200
@@ -223,7 +244,8 @@ async def test_fastapi_router_end_to_end_and_ownership_guards() -> None:
         assert (await client.get("/artifacts/missing_art", headers=headers_alice)).status_code == 404
         assert (await client.post("/tasks/missing_task/cancel", headers=headers_alice)).json() == {"cancelled": False}
 
-    await svc.shutdown()
+    await coord.shutdown()
+    await jobs.shutdown()
     await llm.aclose()
 
 
@@ -234,15 +256,34 @@ async def test_fastapi_busy_conflict_and_cancel_active_run_and_task() -> None:
     app.register_executor(_DemoJobExecutor(hold_seconds=0.3))
     app.register_hook(_DispatchHook())
 
-    svc = AgentSessionService(
-        app=app,
-        broker=InMemoryRunBroker(),
-        conversations=InMemoryConversationStore(),
-        task_ledger=InMemoryTaskLedgerStore(),
-        artifacts=InMemoryArtifactStore(),
+    broker = InMemoryRunBroker()
+    conversations = InMemoryConversationStore()
+    task_ledger = InMemoryTaskLedgerStore()
+    artifacts = InMemoryArtifactStore()
+    jobs = AsyncJobManager(
+        task_ledger=task_ledger,
+        artifacts=artifacts,
+        conversations=conversations,
+        broker=broker,
     )
+    coord = TurnLifecycleCoordinator(
+        app=app,
+        broker=broker,
+        history=conversations,
+        jobs=jobs,
+    )
+
     web = FastAPI()
-    web.include_router(create_fastapi_router(svc, allow_anonymous=True))
+    web.include_router(
+        create_fastapi_router(
+            coord,
+            allow_anonymous=True,
+            conversations=conversations,
+            task_ledger=task_ledger,
+            artifacts=artifacts,
+            jobs=jobs,
+        )
+    )
 
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=web), base_url="http://test") as client:
         r1 = await client.post("/runs", json={"message": "普通聊天先挂起一会儿", "conversationUid": "conv_busy"})
@@ -259,20 +300,21 @@ async def test_fastapi_busy_conflict_and_cancel_active_run_and_task() -> None:
         cancel_res = await client.post(f"/runs/{run_id}/cancel")
         assert cancel_res.status_code == 200
         assert cancel_res.json()["cancelled"] is True
-        async for _ in svc.stream_run(run_id):
+        async for _ in coord.stream_sse(run_id):
             pass
 
         r2 = await client.post("/runs", json={"message": "帮我导出长报表", "conversationUid": "conv_busy"})
         assert r2.status_code == 200
-        async for _ in svc.stream_run(r2.json()["runId"]):
+        async for _ in coord.stream_sse(r2.json()["runId"]):
             pass
-        tasks = await svc.task_ledger.list_tasks(conversation_uid="conv_busy")
+        tasks = await task_ledger.list_tasks(conversation_uid="conv_busy")
         assert len(tasks) == 1
         t_cancel = await client.post(f"/tasks/{tasks[0].task_uid}/cancel")
         assert t_cancel.status_code == 200
         assert t_cancel.json()["cancelled"] is True
 
-    await svc.shutdown()
+    await coord.shutdown()
+    await jobs.shutdown()
     await llm.aclose()
 
 
@@ -292,17 +334,37 @@ async def test_fastapi_new_endpoints_conversations_snapshots_and_audits() -> Non
 
     app.register_tool(_echo)
 
-    svc = AgentSessionService(
+    conversations = InMemoryConversationStore()
+    audits = InMemoryAuditStore()
+    task_ledger = InMemoryTaskLedgerStore()
+    artifacts = InMemoryArtifactStore()
+    broker = InMemoryRunBroker()
+    jobs = AsyncJobManager(
+        task_ledger=task_ledger,
+        artifacts=artifacts,
+        conversations=conversations,
+        broker=broker,
+    )
+    coord = TurnLifecycleCoordinator(
         app=app,
-        broker=InMemoryRunBroker(),
-        conversations=InMemoryConversationStore(),
-        task_ledger=InMemoryTaskLedgerStore(),
-        artifacts=InMemoryArtifactStore(),
-        audits=InMemoryAuditStore(),
+        broker=broker,
+        history=conversations,
+        audits=audits,
+        jobs=jobs,
         auto_compact_history=False,
     )
     web = FastAPI()
-    web.include_router(create_fastapi_router(svc, user_resolver=_header_user_resolver))
+    web.include_router(
+        create_fastapi_router(
+            coord,
+            user_resolver=_header_user_resolver,
+            conversations=conversations,
+            task_ledger=task_ledger,
+            artifacts=artifacts,
+            audits=audits,
+            jobs=jobs,
+        )
+    )
 
     headers_alice = {"x-user-id": "u_alice"}
     headers_bob = {"x-user-id": "u_bob"}
@@ -361,7 +423,8 @@ async def test_fastapi_new_endpoints_conversations_snapshots_and_audits() -> Non
         del_resp = await client.delete("/conversations/conv_crud_1", headers=headers_alice)
         assert del_resp.status_code == 200 and del_resp.json()["deleted"] is True
 
-    await svc.shutdown()
+    await coord.shutdown()
+    await jobs.shutdown()
     await llm.aclose()
 
 
@@ -376,28 +439,30 @@ async def test_fastapi_multitenant_security_and_modular_port_mounting(
 
     fs_artifacts = LocalFsArtifactStore(tmp_path / "art_root")
     ledger = InMemoryTaskLedgerStore()
-    svc = AgentSessionService(
-        app=app,
-        broker=InMemoryRunBroker(),
-        conversations=InMemoryConversationStore(),
+    conversations = InMemoryConversationStore()
+    broker = InMemoryRunBroker()
+    jobs = AsyncJobManager(
         task_ledger=ledger,
         artifacts=fs_artifacts,
+        conversations=conversations,
+        broker=broker,
+    )
+    coord = TurnLifecycleCoordinator(
+        app=app,
+        broker=broker,
+        history=conversations,
+        jobs=jobs,
     )
 
     # 默认 allow_anonymous=False 时未传 user_resolver 必抛 ValueError
     with pytest.raises(ValueError, match="user_resolver"):
-        create_fastapi_router(svc)
+        create_fastapi_router(coord)
 
     with caplog.at_level(logging.WARNING, logger="tidaltolabs.agent_runtime_fastapi.router"):
-        _ = create_fastapi_router(svc, allow_anonymous=True)
+        _ = create_fastapi_router(coord, allow_anonymous=True)
     assert any("user_resolver" in rec.message for rec in caplog.records)
 
-    # 测试裸 TurnLifecycleCoordinator 动态挂载（无 audits/ledger/artifacts/conversations）
-    coord = TurnLifecycleCoordinator(
-        app=app,
-        broker=InMemoryRunBroker(),
-        history=InMemoryConversationStore(),
-    )
+    # 测试最小 TurnLifecycleCoordinator 动态挂载（无 audits/ledger/artifacts）
     minimal_api = FastAPI()
     minimal_api.include_router(
         create_fastapi_router(
@@ -412,12 +477,16 @@ async def test_fastapi_multitenant_security_and_modular_port_mounting(
     assert "/tasks" not in openapi["paths"]
     assert "StartTurnResponse" in openapi["components"]["schemas"]
 
-    # 完整服务校验结构化 404/403 与 HitlResolutionBody 解析
+    # 完整路由校验结构化 404/403 与 HitlResolutionBody 解析
     full_api = FastAPI()
     full_api.include_router(
         create_fastapi_router(
-            svc,
+            coord,
             user_resolver=lambda req: RequestUser(user_id=req.headers.get("X-User", "u1"), username="u1"),
+            conversations=conversations,
+            task_ledger=ledger,
+            artifacts=fs_artifacts,
+            jobs=jobs,
         )
     )
     tc = TestClient(full_api)
@@ -453,8 +522,8 @@ async def test_fastapi_multitenant_security_and_modular_port_mounting(
     assert r_mode.status_code == 404
     assert r_mode.headers.get("X-Error-Code") == "MODE_NOT_FOUND"
 
-    await svc.shutdown()
     await coord.shutdown()
+    await jobs.shutdown()
     await llm.aclose()
 
 
@@ -466,6 +535,7 @@ async def test_fastapi_hitl_resolution_passthrough_and_dispatch_summary_isolatio
 
     class _CaptureRouterHook:
         order = 5
+        failure_policy: FailurePolicy = "fail_closed"
 
         async def route(self, turn: TurnInput, mode: ModeSpec, ctx: AgentContext) -> RouteVerdict:
             _ = (mode, ctx)
@@ -514,17 +584,36 @@ async def test_fastapi_hitl_resolution_passthrough_and_dispatch_summary_isolatio
     app.register_executor(_SecretExecutor())
 
     ledger = InMemoryTaskLedgerStore()
-    svc = AgentSessionService(
-        app=app,
-        broker=InMemoryRunBroker(),
-        conversations=InMemoryConversationStore(),
+    conversations = InMemoryConversationStore()
+    artifacts = InMemoryArtifactStore()
+    audits = InMemoryAuditStore()
+    broker = InMemoryRunBroker()
+    jobs = AsyncJobManager(
         task_ledger=ledger,
-        artifacts=InMemoryArtifactStore(),
-        audits=InMemoryAuditStore(),
+        artifacts=artifacts,
+        conversations=conversations,
+        broker=broker,
+    )
+    coord = TurnLifecycleCoordinator(
+        app=app,
+        broker=broker,
+        history=conversations,
+        audits=audits,
+        jobs=jobs,
     )
 
     api = FastAPI()
-    api.include_router(create_fastapi_router(svc, allow_anonymous=True))
+    api.include_router(
+        create_fastapi_router(
+            coord,
+            allow_anonymous=True,
+            conversations=conversations,
+            task_ledger=ledger,
+            artifacts=artifacts,
+            audits=audits,
+            jobs=jobs,
+        )
+    )
 
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=api), base_url="http://test") as client:
         resp = await client.post(
@@ -551,7 +640,7 @@ async def test_fastapi_hitl_resolution_passthrough_and_dispatch_summary_isolatio
         {
             "request_id": "hitl_req_1",
             "selected_option_id": "",
-            "approved": True,
+            "approved": False,
             "action": "revise",
             "custom_input": "仅导出近7天",
         }
@@ -559,5 +648,6 @@ async def test_fastapi_hitl_resolution_passthrough_and_dispatch_summary_isolatio
     assert seen_exec_payloads[0]["sql"] == "SELECT secret_col FROM private_tbl"
     task_rec = await ledger.get_task("tsk_iso_01")
     assert task_rec is not None and "sql" not in task_rec.summary_payload
-    await svc.shutdown()
+    await coord.shutdown()
+    await jobs.shutdown()
     await router.aclose()
