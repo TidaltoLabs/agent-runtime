@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 import asyncio
-from datetime import datetime, timezone
+from datetime import datetime
 from typing import Any, Protocol, runtime_checkable
 
 from pydantic import BaseModel, ConfigDict, Field
 from pydantic.alias_generators import to_camel
 from tidaltolabs.agent_protocol import ArtifactRef, AsyncTaskRecord, CanonicalMessage, TaskStatus
 
+from tidaltolabs.agent_runtime._time import utc_now as _utc_now
 from tidaltolabs.agent_runtime.errors import ConversationAccessError
 from tidaltolabs.agent_runtime.ports import (
     DeliveryMessagePort,
@@ -17,10 +18,6 @@ from tidaltolabs.agent_runtime.ports import (
     TaskLedgerPort,
     TurnHistoryPort,
 )
-
-
-def _utc_now() -> datetime:
-    return datetime.now(timezone.utc)
 
 
 def _normalize_user_id(user_id: str | int | None) -> str | None:

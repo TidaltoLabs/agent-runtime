@@ -27,12 +27,12 @@ from tidaltolabs.agent_runtime._artifact_io import (
     _file_lock_sync,
     _has_control_or_nul,
     _sanitize_filename,
-    _utc_now,
     _validate_max_size_bytes,
     _validate_segment,
     build_scoped_object_key,
     validate_object_key,
 )
+from tidaltolabs.agent_runtime._time import utc_now as _utc_now
 from tidaltolabs.agent_runtime.errors import ArtifactSecurityError
 
 logger = logging.getLogger(__name__)

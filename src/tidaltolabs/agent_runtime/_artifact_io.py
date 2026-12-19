@@ -12,10 +12,11 @@ import shutil
 import threading
 import uuid
 from collections.abc import Callable, Iterator
-from datetime import datetime, timezone
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+from tidaltolabs.agent_runtime._time import utc_now as _utc_now
 from tidaltolabs.agent_runtime.errors import ArtifactSecurityError, ArtifactTooLargeError
 
 try:
@@ -29,10 +30,6 @@ _SAFE_SEGMENT_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 _SAFE_UID_RE = re.compile(r"[^A-Za-z0-9_-]")
 _SAFE_EXT_RE = re.compile(r"^[a-z0-9]{1,10}$")
 _ENCODED_TRAVERSAL_RE = re.compile(r"%(?:2e%2e|2f|5c|00)", re.IGNORECASE)
-
-
-def _utc_now() -> datetime:
-    return datetime.now(timezone.utc)
 
 
 def _has_control_or_nul(value: str) -> bool:

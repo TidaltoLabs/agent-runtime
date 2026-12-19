@@ -5,12 +5,14 @@ from __future__ import annotations
 import asyncio
 import contextlib
 from collections.abc import AsyncIterator, Callable
-from datetime import datetime, timezone
+from datetime import datetime
 from typing import Any, Literal, Protocol, TypeVar, runtime_checkable
 
 from pydantic import BaseModel, ConfigDict, Field
 from pydantic.alias_generators import to_camel
 from tidaltolabs.agent_protocol import SseEventFrame
+
+from tidaltolabs.agent_runtime._time import utc_now
 
 RunStatus = Literal["running", "completed", "failed", "cancelled", "interrupted"]
 
@@ -18,11 +20,6 @@ TERMINAL_EVENTS = frozenset({"done", "error"})
 SSE_SENTINEL = object()
 
 _IterItemT = TypeVar("_IterItemT")
-
-
-def utc_now() -> datetime:
-    """返回当前 UTC 感知时间戳。"""
-    return datetime.now(timezone.utc)
 
 
 @runtime_checkable

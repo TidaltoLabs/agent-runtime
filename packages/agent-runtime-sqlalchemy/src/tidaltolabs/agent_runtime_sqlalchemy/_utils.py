@@ -6,11 +6,7 @@ from datetime import datetime, timezone
 from typing import Any
 
 from sqlalchemy import Table
-
-
-def _utc_now() -> datetime:
-    """返回当前 UTC aware 时间戳。"""
-    return datetime.now(timezone.utc)
+from tidaltolabs.agent_runtime.broker.types import utc_now as _utc_now
 
 
 def _as_utc(value: Any) -> datetime | None:
@@ -65,3 +61,13 @@ def _normalize_owner_for_write(owner_id: Any) -> Any:
     if isinstance(owner_id, str) and not owner_id.strip():
         return None
     return owner_id
+
+
+__all__ = [
+    "_adapt_dt_for_column",
+    "_as_utc",
+    "_as_utc_req",
+    "_normalize_owner_for_write",
+    "_resolve_sa_table",
+    "_utc_now",
+]

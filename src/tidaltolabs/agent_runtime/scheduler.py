@@ -14,11 +14,9 @@ from zoneinfo import ZoneInfo
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 from pydantic.alias_generators import to_camel
 
+from tidaltolabs.agent_runtime._time import utc_now as _utc_now
+
 logger = logging.getLogger(__name__)
-
-
-def _utc_now() -> datetime:
-    return datetime.now(timezone.utc)
 
 
 def _parse_cron_field(expr: str, low: int, high: int, *, sunday_seven: bool = False) -> set[int]:

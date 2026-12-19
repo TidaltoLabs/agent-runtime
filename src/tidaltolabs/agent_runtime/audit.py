@@ -4,19 +4,15 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Callable, Sequence
-from datetime import datetime, timezone
 from typing import Any, Protocol, runtime_checkable
 
 from tidaltolabs.agent_core import TextSanitizer
 from tidaltolabs.agent_protocol import ToolAuditRecord, ToolAuditStatus, TurnAuditRecord, TurnAuditStatus
 
+from tidaltolabs.agent_runtime._time import utc_now as _utc_now
 from tidaltolabs.agent_runtime.ports import AuditQueryPort, AuditSink, BatchToolAuditWritePort
 
 _DEFAULT_SANITIZER = TextSanitizer()
-
-
-def _utc_now() -> datetime:
-    return datetime.now(timezone.utc)
 
 
 def sanitize_turn_audit(
