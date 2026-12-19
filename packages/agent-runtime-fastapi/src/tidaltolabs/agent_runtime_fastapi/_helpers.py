@@ -327,7 +327,7 @@ async def open_sse_response(
         if isinstance(raw_stream, _AsyncClosable):
             await raw_stream.aclose()
         raise raise_http_for_domain_error(exc) from exc
-    except BaseException:
+    except BaseException as exc:
         if not first_task.done():
             first_task.cancel()
             with contextlib.suppress(BaseException):
@@ -335,6 +335,16 @@ async def open_sse_response(
         if isinstance(raw_stream, _AsyncClosable):
             with contextlib.suppress(BaseException):
                 await asyncio.shield(raw_stream.aclose())
+        if on_disconnect is not None:
+            with contextlib.suppress(BaseException):
+                await asyncio.shield(on_disconnect())
+        if isinstance(exc, Exception):
+            if not isinstance(
+                exc,
+                (HTTPException, RuntimeErrorBase, CoreError, ProtocolValidationError, PermissionError, ValueError),
+            ):
+                logger.warning("SSE 建流首帧探测异常（run_id=%s）: %s", run_id, exc, exc_info=True)
+            raise raise_http_for_domain_error(exc) from exc
         raise
     return stream_sse_response(
         coord,

@@ -168,20 +168,38 @@ def to_protocol_task_card(card: Mapping[str, Any]) -> dict[str, Any]:
 
 def to_protocol_chart(chart: Mapping[str, Any]) -> dict[str, Any]:
     """将内部图表载荷转换为符合 `ChartArtifactPayload` 契约的规范 camelCase 字典。"""
+    chart_type = str(chart.get("chartType") or chart.get("chart_type") or "echarts")
+    opt_raw = chart.get("option")
+    option = dict(opt_raw) if isinstance(opt_raw, Mapping) else {}
     out: dict[str, Any] = {
         "chartId": str(chart.get("chartId") or chart.get("chart_id") or "ch_1"),
-        "chartType": str(chart.get("chartType") or chart.get("chart_type") or "echarts"),
+        "chartType": chart_type,
         "title": str(chart.get("title") or "数据图表"),
-        "option": dict(chart.get("option") or {}),
+        "option": option,
     }
     diag = chart.get("diagramCode") if "diagramCode" in chart else chart.get("diagram_code")
+    if (
+        chart_type.strip().lower() == "mermaid"
+        and (diag is None or (isinstance(diag, str) and not diag.strip()))
+    ):
+        opt_code = option.get("code")
+        if isinstance(opt_code, str) and opt_code.strip():
+            diag = opt_code
     if diag is not None:
         out["diagramCode"] = diag
-    for opt_k in ("caption", "theme", "echartsTheme"):
+    for opt_k in ("caption", "theme", "echartsTheme", "height", "aspectRatio", "yamlFence"):
         if opt_k in chart and chart[opt_k] is not None:
             out[opt_k] = chart[opt_k]
-    if "echartsTheme" not in out and chart.get("echarts_theme") is not None:
-        out["echartsTheme"] = chart["echarts_theme"]
+    for camel_k, snake_k in (
+        ("echartsTheme", "echarts_theme"),
+        ("aspectRatio", "aspect_ratio"),
+        ("yamlFence", "yaml_fence"),
+    ):
+        if camel_k not in out and chart.get(snake_k) is not None:
+            out[camel_k] = chart[snake_k]
+    meta_raw = chart.get("metadata")
+    if meta_raw is not None:
+        out["metadata"] = dict(meta_raw) if isinstance(meta_raw, Mapping) else meta_raw
     return out
 
 

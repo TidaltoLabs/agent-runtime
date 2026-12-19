@@ -34,6 +34,7 @@ from tidaltolabs.agent_runtime import (
     canonical_to_history_dicts,
     llm_messages_to_canonical,
     map_terminal_state,
+    to_protocol_chart,
     to_protocol_task_card,
     to_protocol_usage,
 )
@@ -321,3 +322,120 @@ async def test_turn_runner_on_context_created_sets_prefix_override() -> None:
     assert seen_meta == [None]
     assert seen_ctx == ["TRUSTED_PREFIX"]
     await runner.shutdown()
+
+
+def test_m37_to_protocol_chart_preserves_fields_and_promotes_mermaid_code() -> None:
+    """M37-Fix：to_protocol_chart 完整保留 height/aspectRatio/yamlFence/metadata 并提升 Mermaid option.code。"""
+    echarts_out = to_protocol_chart(
+        {
+            "chart_id": "ch_e1",
+            "chart_type": "echarts",
+            "title": "销售趋势",
+            "option": {"xAxis": {}},
+            "height": "360px",
+            "aspect_ratio": 1.6,
+            "yaml_fence": "```echarts\nseries: []\n```",
+            "echarts_theme": "dark",
+            "metadata": {"source": "dw"},
+        }
+    )
+    assert echarts_out["chartId"] == "ch_e1"
+    assert echarts_out["height"] == "360px"
+    assert echarts_out["aspectRatio"] == 1.6
+    assert echarts_out["yamlFence"] == "```echarts\nseries: []\n```"
+    assert echarts_out["echartsTheme"] == "dark"
+    assert echarts_out["metadata"] == {"source": "dw"}
+
+    mermaid_out = to_protocol_chart(
+        {
+            "chartId": "ch_m1",
+            "chartType": "mermaid",
+            "title": "流程图",
+            "option": {"code": "graph TD\nA-->B"},
+        }
+    )
+    assert mermaid_out["diagramCode"] == "graph TD\nA-->B"
+
+    mermaid_keep = to_protocol_chart(
+        {
+            "chartId": "ch_m2",
+            "chartType": "mermaid",
+            "title": "已有图",
+            "diagramCode": "sequenceDiagram\nA->>B: ok",
+            "option": {"code": "graph TD\nX-->Y"},
+        }
+    )
+    assert mermaid_keep["diagramCode"] == "sequenceDiagram\nA->>B: ok"
+
+
+@pytest.mark.asyncio
+async def test_m37_redis_empty_stream_gap_raises_410_and_normal_tail_ok() -> None:
+    """M37-Fix：stream_key 被淘汰为空且 meta.last_seq > after_seq 抛 410；after_seq >= last_seq 正常结束。"""
+
+    class _EvictedFakeRedis:
+        def __init__(self, status: str, last_seq: str) -> None:
+            self.meta = {
+                "run_id": "r_empty_gap",
+                "conversation_uid": "c1",
+                "user_id": "u1",
+                "status": status,
+                "last_seq": last_seq,
+            }
+
+        async def hgetall(self, _key: str) -> dict[str, str]:
+            return dict(self.meta)
+
+        async def xrange(self, _key: str, min: str = "-", max: str = "+", count: int = 200) -> list[Any]:
+            _ = (min, max, count)
+            return []
+
+    # 终态但 last_seq > after_seq -> 抛 RunStreamGapError(410)
+    broker_gap = RedisStreamBroker(redis_client=_EvictedFakeRedis("completed", "5"))
+    with pytest.raises(RunStreamGapError) as exc_info:
+        _ = [f async for f in broker_gap.subscribe("r_empty_gap", after_seq=2)]
+    assert exc_info.value.requested_after_seq == 2
+    assert exc_info.value.earliest_seq == 6
+    assert exc_info.value.status_code == 410
+
+    # 运行中且流为空但 last_seq > after_seq -> 同样显式抛 RunStreamGapError(410)
+    broker_running_gap = RedisStreamBroker(redis_client=_EvictedFakeRedis("running", "4"))
+    with pytest.raises(RunStreamGapError) as exc_run:
+        _ = [f async for f in broker_running_gap.subscribe("r_empty_gap", after_seq=1)]
+    assert exc_run.value.earliest_seq == 5
+
+    # 正常尾态（after_seq >= last_seq）-> 正常结束不抛 410
+    broker_tail = RedisStreamBroker(redis_client=_EvictedFakeRedis("completed", "5"))
+    assert [f async for f in broker_tail.subscribe("r_empty_gap", after_seq=5)] == []
+
+
+@pytest.mark.asyncio
+async def test_m37_scheduler_logs_warning_when_record_execution_returns_false(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """M37-Fix：ScheduleRunner 异常写回分支检测到 record_execution 返回 False 时记录 warning 告警。"""
+    store = InMemoryScheduleStore()
+    now = datetime.now(timezone.utc)
+    await store.upsert_job(
+        ScheduledJobRecord(
+            job_uid="j_warn",
+            name="warn-job",
+            interval_seconds=60,
+            next_run_at=now - timedelta(seconds=1),
+            prompt="boom",
+            owner_id="u1",
+        )
+    )
+
+    async def _fail_trigger(_j: ScheduledJobRecord) -> None:
+        raise RuntimeError("trigger-failed")
+
+    async def _fenced_out(*args: Any, **kwargs: Any) -> bool:
+        _ = (args, kwargs)
+        return False
+
+    store.record_execution = _fenced_out  # type: ignore[method-assign]
+    runner = ScheduleRunner(store=store, trigger_fn=_fail_trigger, worker_id="w_stale", lock_ttl_seconds=30)
+    with caplog.at_level("WARNING", logger="tidaltolabs.agent_runtime.scheduler"):
+        executed = await runner.tick_once(now=now)
+    assert executed == []
+    assert any("失败状态写回未生效" in rec.message for rec in caplog.records)

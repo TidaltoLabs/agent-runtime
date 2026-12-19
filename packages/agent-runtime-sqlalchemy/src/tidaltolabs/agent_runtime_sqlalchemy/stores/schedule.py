@@ -5,7 +5,7 @@ from __future__ import annotations
 from datetime import datetime, timedelta
 from typing import Any, cast
 
-from sqlalchemy import CursorResult, RowMapping, and_, or_, select, update
+from sqlalchemy import CursorResult, RowMapping, and_, func, or_, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncEngine
 from tidaltolabs.agent_runtime import ScheduledJobRecord
@@ -15,6 +15,7 @@ from tidaltolabs.agent_runtime_sqlalchemy.session import (
     DbExecutor,
     SessionProvider,
     coerce_session_provider,
+    executor_dialect_name,
 )
 from tidaltolabs.agent_runtime_sqlalchemy.tables import AgentTableBundle
 
@@ -211,21 +212,26 @@ class SqlAlchemyScheduleStore:
         ttl_seconds: int = 60,
         now: datetime | None = None,
     ) -> bool:
+        ttl = max(1, ttl_seconds)
         cur = _as_utc_req(now) if now is not None else _utc_now()
-        expires_at = cur + timedelta(seconds=max(1, ttl_seconds))
         tbl = self._tables.require("scheduled_job")
 
         async def _op(conn: DbExecutor) -> bool:
+            use_pg_now = now is None and executor_dialect_name(conn, self._sp.dialect_name) == "postgresql"
+            now_expr: Any = func.now() if use_pg_now else cur
+            expires_expr: Any = (
+                func.now() + timedelta(seconds=ttl) if use_pg_now else cur + timedelta(seconds=ttl)
+            )
             res = await conn.execute(
                 update(tbl)
                 .where(
                     and_(
                         tbl.c.job_uid == job_uid,
                         tbl.c.lease_owner == worker_id,
-                        tbl.c.lease_expires_at > cur,
+                        tbl.c.lease_expires_at > now_expr,
                     )
                 )
-                .values(lease_expires_at=expires_at)
+                .values(lease_expires_at=expires_expr)
             )
             return int(cast(CursorResult[Any], res).rowcount or 0) > 0
 
@@ -243,17 +249,19 @@ class SqlAlchemyScheduleStore:
     ) -> bool:
         cur = _as_utc_req(now) if now is not None else _utc_now()
         tbl = self._tables.require("scheduled_job")
-        conds = [tbl.c.job_uid == job_uid]
-        if worker_id is not None:
-            conds.append(tbl.c.lease_owner == worker_id)
-            conds.append(tbl.c.lease_expires_at > cur)
 
         async def _op(conn: DbExecutor) -> bool:
+            use_pg_now = now is None and executor_dialect_name(conn, self._sp.dialect_name) == "postgresql"
+            now_expr: Any = func.now() if use_pg_now else cur
+            conds = [tbl.c.job_uid == job_uid]
+            if worker_id is not None:
+                conds.append(tbl.c.lease_owner == worker_id)
+                conds.append(tbl.c.lease_expires_at > now_expr)
             res = await conn.execute(
                 update(tbl)
                 .where(and_(*conds))
                 .values(
-                    last_run_at=cur,
+                    last_run_at=now_expr,
                     last_status=status,
                     last_error=error,
                     next_run_at=_as_utc_req(next_run_at),

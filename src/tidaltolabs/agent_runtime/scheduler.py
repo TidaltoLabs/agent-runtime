@@ -583,14 +583,20 @@ class ScheduleRunner:
                     if lease_lost.is_set():
                         continue
                     next_at = _calc_next_at()
-                    await self._store.record_execution(
+                    recorded = await self._store.record_execution(
                         latest.job_uid,
                         status="failed",
                         next_run_at=next_at,
                         error=str(exc),
-                        now=max(cur, _utc_now()) if now is None else cur,
+                        now=None if now is None else cur,
                         worker_id=self._worker_id,
                     )
+                    if recorded is False:
+                        logger.warning(
+                            "定时任务失败状态写回未生效（租约锁已丢失或被接管）job_uid=%s worker_id=%s",
+                            latest.job_uid,
+                            self._worker_id,
+                        )
                 else:
                     if lease_lost.is_set():
                         continue
@@ -600,11 +606,17 @@ class ScheduleRunner:
                         status="succeeded",
                         next_run_at=next_at,
                         error=None,
-                        now=max(cur, _utc_now()) if now is None else cur,
+                        now=None if now is None else cur,
                         worker_id=self._worker_id,
                     )
                     if recorded is not False:
                         executed.append(latest.job_uid)
+                    else:
+                        logger.warning(
+                            "定时任务成功状态写回未生效（租约锁已丢失或被接管）job_uid=%s worker_id=%s",
+                            latest.job_uid,
+                            self._worker_id,
+                        )
                 finally:
                     renew_stop.set()
                     if not trigger_task.done():

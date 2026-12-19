@@ -24,6 +24,7 @@ from tidaltolabs.agent_runtime import (
     InMemoryConversationStore,
     InMemoryRunBroker,
     InMemoryTaskLedgerStore,
+    RunAccessError,
     RunStreamGapError,
     TurnLifecycleCoordinator,
 )
@@ -287,3 +288,121 @@ async def test_p0g_conversation_cursor_pagination_and_capabilities() -> None:
     with TestClient(api_stateless) as client2:
         assert client2.get("/capabilities").json()["features"]["conversations"] is False
     await broker2.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_m37_open_sse_response_preheader_cancel_and_error_mapping() -> None:
+    """M37-Fix：open_sse_response 头前取消/异常均触发 on_disconnect，且非 404/410 领域异常转为脱敏 HTTP 错误。"""
+    started = asyncio.Event()
+    disc_calls = 0
+    closed = False
+
+    class _CancelCoord:
+        async def get_run_meta(self, _run_id: str) -> Any:
+            return object()
+
+        async def stream_sse(self, _run_id: str, *, after_seq: int = 0) -> AsyncIterator[str]:
+            nonlocal closed
+            _ = after_seq
+            started.set()
+            try:
+                await asyncio.sleep(5.0)
+                yield ""  # pragma: no cover
+            finally:
+                closed = True
+
+    async def _on_disc() -> None:
+        nonlocal disc_calls
+        disc_calls += 1
+
+    task = asyncio.create_task(
+        open_sse_response(
+            cast(TurnLifecycleCoordinator, _CancelCoord()),
+            "r_pre_cancel",
+            on_disconnect=_on_disc,
+            first_chunk_timeout_seconds=5.0,
+        )
+    )
+    await asyncio.wait_for(started.wait(), timeout=1.0)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert closed is True
+    assert disc_calls == 1
+
+    # 非 404/410 领域异常（RunAccessError）转为 HTTP 403 且触发 on_disconnect
+    disc_access = 0
+
+    class _AccessErrorCoord:
+        async def get_run_meta(self, _run_id: str) -> Any:
+            return object()
+
+        async def stream_sse(self, _run_id: str, *, after_seq: int = 0) -> AsyncIterator[str]:
+            _ = after_seq
+            raise RunAccessError("无权访问该运行流")
+            yield ""  # pragma: no cover
+
+    async def _on_disc_access() -> None:
+        nonlocal disc_access
+        disc_access += 1
+
+    with pytest.raises(HTTPException) as exc_info:
+        await open_sse_response(
+            cast(TurnLifecycleCoordinator, _AccessErrorCoord()),
+            "r_forbid",
+            on_disconnect=_on_disc_access,
+            first_chunk_timeout_seconds=1.0,
+        )
+    assert exc_info.value.status_code == 403
+    assert exc_info.value.headers is not None and exc_info.value.headers["X-Error-Code"] == "RUN_FORBIDDEN"
+    assert disc_access == 1
+
+    # 未知内部异常转为脱敏 HTTP 500 且不泄露内部细节
+    disc_internal = 0
+
+    class _InternalErrorCoord:
+        async def get_run_meta(self, _run_id: str) -> Any:
+            return object()
+
+        async def stream_sse(self, _run_id: str, *, after_seq: int = 0) -> AsyncIterator[str]:
+            _ = after_seq
+            raise RuntimeError("secret-db-password-leak")
+            yield ""  # pragma: no cover
+
+    async def _on_disc_internal() -> None:
+        nonlocal disc_internal
+        disc_internal += 1
+
+    with pytest.raises(HTTPException) as exc_500:
+        await open_sse_response(
+            cast(TurnLifecycleCoordinator, _InternalErrorCoord()),
+            "r_err",
+            on_disconnect=_on_disc_internal,
+            first_chunk_timeout_seconds=1.0,
+        )
+    assert exc_500.value.status_code == 500
+    assert "secret-db-password-leak" not in str(exc_500.value.detail)
+    assert disc_internal == 1
+
+
+@pytest.mark.asyncio
+async def test_m37_conversation_bodies_reject_reserved_metadata_keys() -> None:
+    """M37-Fix：POST/PATCH 会话接口与 StartTurnBody 一致拒绝保留系统提示词覆盖键。"""
+    api, convs, _ledger, _arts, broker = await _build_app(with_conversations=True)
+    await convs.create_conversation("c_meta", user_id="u1", mode="default", title="t")
+    with TestClient(api) as client:
+        r_create = client.post(
+            "/conversations",
+            json={"title": "bad", "metadata": {"System_Prefix_Override": "evil"}},
+        )
+        assert r_create.status_code == 422
+
+        r_patch = client.patch(
+            "/conversations/c_meta",
+            json={"metadata": {"guard_system_prefix_append": "evil"}},
+        )
+        assert r_patch.status_code == 422
+
+        r_patch_ok = client.patch("/conversations/c_meta", json={"title": "ok", "metadata": {"tag": "v1"}})
+        assert r_patch_ok.status_code == 200
+    await broker.shutdown()

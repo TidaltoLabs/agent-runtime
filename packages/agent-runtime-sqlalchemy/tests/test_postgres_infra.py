@@ -445,3 +445,55 @@ async def test_postgres_embedded_json_variant_and_type_decorator_jsonb_typeof() 
         async with engine.begin() as conn:
             await conn.run_sync(md.drop_all)
         await engine.dispose()
+
+
+async def test_postgres_schedule_fencing_uses_db_server_now() -> None:
+    """基于真实 PostgreSQL 验证 renew_due_lock 与 record_execution(worker_id=...) 在 now=None 时使用 DB 服务端时间。"""
+    async with _pg_infra_env() as (_engine, _sf, suite, _outer_tbl, _msg_tbl, _m_conv_tbl, _prefix, now):
+        await suite.schedules.upsert_job(
+            ScheduledJobRecord(
+                job_uid="pg_f1",
+                name="pg-fence",
+                interval_seconds=60,
+                next_run_at=now - timedelta(seconds=5),
+                prompt="ping",
+                owner_id="u1",
+            )
+        )
+        assert await suite.schedules.acquire_due_lock("pg_f1", "w1", ttl_seconds=60, now=now) is True
+        # 未传 now -> 使用 PostgreSQL func.now() 续约与 Fencing
+        assert await suite.schedules.renew_due_lock("pg_f1", "w1", ttl_seconds=120) is True
+        assert (
+            await suite.schedules.record_execution(
+                "pg_f1",
+                status="failed",
+                next_run_at=now + timedelta(minutes=1),
+                worker_id="w_other",
+            )
+            is False
+        )
+        assert (
+            await suite.schedules.record_execution(
+                "pg_f1",
+                status="succeeded",
+                next_run_at=now + timedelta(minutes=1),
+                worker_id="w1",
+            )
+            is True
+        )
+        # 租约已过期（相对 DB now()）-> 未传 now 不可续约或写回
+        tbl = suite.tables.require("scheduled_job")
+        async with _engine.begin() as conn:
+            await conn.execute(
+                tbl.update().where(tbl.c.job_uid == "pg_f1").values(lease_expires_at=now - timedelta(seconds=30))
+            )
+        assert await suite.schedules.renew_due_lock("pg_f1", "w1", ttl_seconds=60) is False
+        assert (
+            await suite.schedules.record_execution(
+                "pg_f1",
+                status="failed",
+                next_run_at=now + timedelta(minutes=2),
+                worker_id="w1",
+            )
+            is False
+        )

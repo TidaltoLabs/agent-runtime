@@ -16,6 +16,7 @@ from tidaltolabs.agent_runtime import (
     RedisHitlDraftStore,
     RedisStreamBroker,
     RunConflictError,
+    RunStreamGapError,
 )
 from tidaltolabs.agent_runtime.testing import verify_hitl_draft_store_contract
 
@@ -83,6 +84,52 @@ async def test_real_redis_streams_pubsub_cancel_and_evalsha() -> None:
     finally:
         await worker_a.shutdown()
         await worker_b.shutdown()
+        keys = [k async for k in client.scan_iter(f"{prefix}*")]
+        if keys:
+            await client.delete(*keys)
+        await client.aclose()
+
+
+async def test_real_redis_empty_stream_eviction_raises_gap_410() -> None:
+    """基于真实 Redis 验证 stream_key 被 DEL/淘汰为空且 meta.last_seq > after_seq 时抛 410。"""
+    import redis.asyncio as aioredis
+
+    client = aioredis.from_url(TEST_REDIS_URL, decode_responses=True)
+    prefix = f"agent:itgap:{uuid.uuid4().hex[:8]}:"
+    broker = RedisStreamBroker(redis_client=client, key_prefix=prefix)
+
+    async def _runner(_rid: str) -> AsyncIterator[SseEventFrame]:
+        yield SseEventFrame(event="content_delta", seq=1, payload=ContentDeltaPayload(seq=1, delta="a"))
+        yield SseEventFrame(event="content_delta", seq=2, payload=ContentDeltaPayload(seq=2, delta="b"))
+        yield SseEventFrame(event="done", seq=3, payload=DonePayload(seq=3, finish_reason="stop"))
+
+    try:
+        rid = await broker.start_run(
+            conversation_uid=f"cg_{uuid.uuid4().hex[:8]}",
+            user_id="u1",
+            runner_factory=_runner,
+            run_id=f"rg_{uuid.uuid4().hex[:8]}",
+        )
+        meta = None
+        for _ in range(50):
+            meta = await broker.get_meta(rid)
+            if meta is not None and meta.status == "completed":
+                break
+            await asyncio.sleep(0.05)
+        assert meta is not None and meta.last_seq >= 3 and meta.status == "completed"
+
+        # 模拟 TTL/MAXLEN 淘汰清空 events stream，但 meta 仍保留
+        await client.delete(f"{prefix}{rid}:events")
+        with pytest.raises(RunStreamGapError) as exc_info:
+            _ = [f async for f in broker.subscribe(rid, after_seq=1)]
+        assert exc_info.value.status_code == 410
+        assert exc_info.value.requested_after_seq == 1
+        assert exc_info.value.earliest_seq == meta.last_seq + 1
+
+        # 正常尾态（after_seq == meta.last_seq）不抛 410
+        assert [f async for f in broker.subscribe(rid, after_seq=meta.last_seq)] == []
+    finally:
+        await broker.shutdown()
         keys = [k async for k in client.scan_iter(f"{prefix}*")]
         if keys:
             await client.delete(*keys)

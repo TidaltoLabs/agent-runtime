@@ -48,6 +48,17 @@
   - **Redis / 产物 / 调度**：`RedisStreamBroker` 新增 `MAXLEN` 裁剪缺口检测（抛 `RunStreamGapError` 410）；`LocalFsArtifactStore` 新增 `fcntl.flock` 跨进程文件锁（统一收口至 `.locks/` 不污染业务目录）与 O(#scopes) / 有界 `os.scandir`；`ScheduleRunner` 续约失锁取消执行任务，并在 `record_execution` 增加 `worker_id` Fencing 校验；`to_protocol_task_card` 透传 `artifactUid` 与 `metadata`。
   - **模块化瘦身**：拆出 `_artifact_io.py`、`runner/_audit_helper.py`、`broker/_redis_helpers.py`、`stores/_conversation_pairing.py`。
 
+### M37-Fix 盲审修复（增量）
+- **`agent-runtime-fastapi`**：
+  - `open_sse_response` 在头前探测期发生取消或异常（除已显式映射的 404/410 外）时，通过 `asyncio.shield` 触发 `on_disconnect()` 杜绝孤儿后台 Run，并将非 404/410 领域异常与未知内部异常映射为标准脱敏 HTTP 响应；
+  - `CreateConversationBody` / `UpdateConversationBody` 复用 `_check_reserved_metadata_keys` 拒绝保留系统提示词覆盖键。
+- **主包（`tidaltolabs-agent-runtime`）**：
+  - `broker/redis_codec.py`：当 `after_seq > 0` 且 `stream_key` 因 TTL/MAXLEN 被淘汰为空、但 `meta` 仍存在且 `last_seq > after_seq` 时显式抛出 `RunStreamGapError`（HTTP 410）；
+  - `mapper.py`：`to_protocol_chart()` 完整保留 `height`、`aspectRatio`、`yamlFence`、`metadata`（兼容 snake_case 入参），并在 `chartType == "mermaid"` 且缺失/空白 `diagramCode` 时自动从非空 `option.code` 提升；
+  - `scheduler.py`：`ScheduleRunner` 在异常/成功写回分支传入 `now=None if now is None else cur` 并检查 `record_execution` 返回值，为 `False` 时记录 `logger.warning` 告警。
+- **`agent-runtime-sqlalchemy`**：
+  - `SqlAlchemyScheduleStore.renew_due_lock` 与带 `worker_id` Fencing 的 `record_execution` 在 `now=None` 且方言为 PostgreSQL 时改用 DB 服务端时间（`sa.func.now()`），SQLite 及显式传入 `now` 场景保持兼容。
+
 ## [1.0.0] - 2026-12-19
 
 - **正式版 GA 发布**：全 3 包（主包、`sqlalchemy`、`fastapi`）基于 `v1.0.0-rc.3` 正式升版至 `1.0.0`（PyPI `1.0.0`），内部依赖统一为 `>=1.0.0,<2.0`。

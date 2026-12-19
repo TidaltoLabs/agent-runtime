@@ -19,6 +19,18 @@ RESERVED_METADATA_KEYS_FOLDED: frozenset[str] = frozenset(
 )
 
 
+def _check_reserved_metadata_keys(value: dict[str, Any]) -> dict[str, Any]:
+    """在 HTTP 入口拒绝保留系统提示词覆盖键（casefold 比较），防止远程提示词劫持。"""
+    bad = [
+        k
+        for k in value
+        if isinstance(k, str) and k.casefold() in RESERVED_METADATA_KEYS_FOLDED
+    ]
+    if bad:
+        raise ValueError(f"metadata 不允许包含保留系统键: {bad}")
+    return value
+
+
 class _CamelModel(BaseModel):
     model_config = ConfigDict(alias_generator=to_camel, populate_by_name=True)
 
@@ -57,14 +69,7 @@ class StartTurnBody(_CamelModel):
     @classmethod
     def _reject_reserved_metadata_keys(cls, value: dict[str, Any]) -> dict[str, Any]:
         """P0-A：在 HTTP 入口拒绝保留系统提示词覆盖键（casefold 比较），防止远程提示词劫持。"""
-        bad = [
-            k
-            for k in value
-            if isinstance(k, str) and k.casefold() in RESERVED_METADATA_KEYS_FOLDED
-        ]
-        if bad:
-            raise ValueError(f"metadata 不允许包含保留系统键: {bad}")
-        return value
+        return _check_reserved_metadata_keys(value)
 
 
 class CreateConversationBody(_CamelModel):
@@ -76,6 +81,12 @@ class CreateConversationBody(_CamelModel):
     group_name: str | None = None
     metadata: dict[str, Any] = Field(default_factory=dict)
 
+    @field_validator("metadata")
+    @classmethod
+    def _reject_reserved_metadata_keys(cls, value: dict[str, Any]) -> dict[str, Any]:
+        """拒绝保留系统提示词覆盖键（casefold 比较），防止远程提示词劫持。"""
+        return _check_reserved_metadata_keys(value)
+
 
 class UpdateConversationBody(_CamelModel):
     """前端更新会话元信息的标准 CamelCase 请求体。"""
@@ -84,6 +95,12 @@ class UpdateConversationBody(_CamelModel):
     group_name: str | None = None
     rolling_summary: str | None = None
     metadata: dict[str, Any] | None = None
+
+    @field_validator("metadata")
+    @classmethod
+    def _reject_reserved_metadata_keys(cls, value: dict[str, Any] | None) -> dict[str, Any] | None:
+        """拒绝保留系统提示词覆盖键（casefold 比较），防止远程提示词劫持。"""
+        return None if value is None else _check_reserved_metadata_keys(value)
 
 
 class StartTurnResponse(_CamelModel):

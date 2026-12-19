@@ -375,6 +375,20 @@ async def stream_redis_events(
         with contextlib.suppress(asyncio.TimeoutError):
             await asyncio.wait_for(wake.wait(), timeout=delay)
 
+    def _raise_if_empty_stream_gap(cur_meta: RunMeta | None) -> None:
+        if (
+            not checked_gap
+            and last_redis_id == "-"
+            and after_seq > 0
+            and cur_meta is not None
+            and cur_meta.last_seq > after_seq
+        ):
+            raise RunStreamGapError(
+                run_id,
+                requested_after_seq=after_seq,
+                earliest_seq=cur_meta.last_seq + 1,
+            )
+
     saw_terminal = False
     checked_gap = False
     while not saw_terminal:
@@ -384,6 +398,7 @@ async def stream_redis_events(
             entries = await xrange_batch(sub_client, stream_key, start_id, batch_size, count_cache)
             if not entries:
                 cur_meta = await get_meta(run_id)
+                _raise_if_empty_stream_gap(cur_meta)
                 if cur_meta is None or cur_meta.status != "running":
                     async for frame in _drain():
                         yield frame
@@ -400,7 +415,7 @@ async def stream_redis_events(
                 if xread_res:
                     entries = list(xread_res[0][1])
             err_count = 0
-        except asyncio.CancelledError:
+        except (asyncio.CancelledError, RunStreamGapError):
             raise
         except Exception:
             # xrange / xread / get_meta 任意环节断连均先尝试探查终态，失败则统一指数退避不崩流
@@ -443,15 +458,16 @@ async def stream_redis_events(
         if not entries:
             try:
                 cur_meta = await get_meta(run_id)
-                if cur_meta is None or cur_meta.status != "running":
-                    async for frame in _drain():
-                        yield frame
-                    break
             except asyncio.CancelledError:
                 raise
             except Exception:
                 await _backoff_sleep()
                 continue
+            _raise_if_empty_stream_gap(cur_meta)
+            if cur_meta is None or cur_meta.status != "running":
+                async for frame in _drain():
+                    yield frame
+                break
             if not has_xread and not wake.is_set():
                 with contextlib.suppress(asyncio.TimeoutError):
                     await asyncio.wait_for(wake.wait(), timeout=poll_interval)
