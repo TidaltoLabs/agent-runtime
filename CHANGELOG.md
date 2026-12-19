@@ -2,6 +2,11 @@
 
 所有重要变更都将记录在本文件中。格式遵循 Keep a Changelog。
 
+## [1.0.0] - 2026-12-19
+
+- **正式版 GA 发布**：全 3 包（主包、`sqlalchemy`、`fastapi`）基于 `v1.0.0-rc.3` 正式升版至 `1.0.0`（PyPI `1.0.0`），内部依赖统一为 `>=1.0.0,<2.0`。
+- 修复 `tests/test_coordinator_compaction_and_hitl.py` 兼容 Python 3.10 `asyncio.TimeoutError`。
+
 ## [1.0.0-rc.3] - 2026-12-19
 
 - `AsyncTaskRunner`：在 `complete_task` 确认 `succeeded` 后隔离 `delivery_message_builder` + `append_delivery_message_atomic` 异常，避免交付卡片写入失败误入 `fail_task` / `status="failed"` 分支。

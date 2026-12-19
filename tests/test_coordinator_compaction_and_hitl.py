@@ -118,7 +118,7 @@ class _MinimalHistoryOnly:
 
 async def test_minimal_turn_lifecycle_coordinator_and_frame_transform() -> None:
     """验证 TurnLifecycleCoordinator 仅凭最小 TurnHistoryPort 即可运行，并支持 FrameTransform 与流直读。"""
-    assert __version__ == "1.0.0rc3"
+    assert __version__ == "1.0.0"
     llm = _build_llm()
     app = AgentRuntimeApp(llm=llm)
     app.register_mode(ModeSpec(name="default", system_prompt="sys"))
@@ -429,7 +429,7 @@ async def test_coordinator_start_turn_timeout_and_typed_on_context_created() -> 
         context_loader=_SlowPrepareLoader(),
         auto_compact_history=False,
     )
-    with pytest.raises(TimeoutError):
+    with pytest.raises((TimeoutError, asyncio.TimeoutError)):
         await coord_prep.start_turn(
             conversation_uid="c_to_prep",
             message="准备超时",
