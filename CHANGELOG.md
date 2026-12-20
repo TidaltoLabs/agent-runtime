@@ -2,6 +2,12 @@
 
 所有重要变更都将记录在本文件中。格式遵循 Keep a Changelog。
 
+## [1.2.0] - 2026-12-21
+
+### 正式版切正说明（GA）
+- 经两大生产业务宿主（`huanxi-menagement` 与 `big-data-project`）基于 `v1.2.0-rc.3` 联合复验并签字 **`Go for v1.2.0 GA`**，且通过 `agent-kit` `R07` 终局深度自审与三轮双路红队复审（**`PASS · 0 P0 / 0 P1`**），与 `v1.2.0-rc.3` **零业务逻辑差异**锁步切正发布正式版 `1.2.0`（全 3 包）。
+- 汇总 `v1.2.0-rc.1 ~ rc.3` 核心演进：`TurnRunnerConfig.timeout_grace_seconds` 双层超时与三态审计栅栏、终态落库超时竞态与 5 路径 `_flush_task` 纳管、占位 metadata 双写/双认/双清、`verify_tool_result_pairing_contract` 默认 `check_placeholder_protection=False`、`InMemoryTurnPorts`/`InMemoryConversationStore`、`RedisStreamBroker` Hash-Tag/Lua 直传 `stream_maxlen`/禁用 `SCRIPT` 回退、`UNKNOWN_DIALECT` 与 `dialect=` 兼容、`ObjectStorageSqlArtifactStore`（对称 `owner_codec`/`base_where`/`fixed_values`/跨属主拒写/TOCTOU/`wait_background_tasks`）、`AgentRuntimeHandlers` 及 FastAPI 首帧超时断连取消修复。
+
 ## [1.2.0-rc.3] - 2026-12-21
 
 ### 修复与加固
