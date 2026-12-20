@@ -3,6 +3,10 @@
 from tidaltolabs.agent_runtime.broker.dispatch_store import RedisDispatchPayloadStore
 from tidaltolabs.agent_runtime.broker.memory import InMemoryRunBroker
 from tidaltolabs.agent_runtime.broker.redis_broker import RedisStreamBroker
+from tidaltolabs.agent_runtime.broker.redis_config import (
+    RedisBrokerConfig,
+    RedisBrokerConnection,
+)
 from tidaltolabs.agent_runtime.broker.types import (
     RunMeta,
     RunnerFactory,
@@ -13,6 +17,8 @@ from tidaltolabs.agent_runtime.broker.types import (
 
 __all__ = [
     "InMemoryRunBroker",
+    "RedisBrokerConfig",
+    "RedisBrokerConnection",
     "RedisDispatchPayloadStore",
     "RedisStreamBroker",
     "RunMeta",

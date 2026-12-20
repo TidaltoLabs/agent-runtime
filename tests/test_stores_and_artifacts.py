@@ -10,6 +10,7 @@ from tidaltolabs.agent_protocol import ArtifactRefBlock, AsyncTaskRecord, Canoni
 
 from tidaltolabs.agent_runtime import (
     ArtifactSecurityError,
+    AsyncJobConfig,
     InMemoryArtifactStore,
     InMemoryConversationStore,
     InMemoryTaskLedgerStore,
@@ -252,8 +253,7 @@ async def test_async_task_runner_delivery_card_failure_keeps_succeeded() -> None
         artifacts=artifacts,
         broker=broker,
         conversations=conversations,
-        task_event_listener=_listener,
-        failure_message_builder=_fail_builder,
+        config=AsyncJobConfig(task_event_listener=_listener, failure_message_builder=_fail_builder),
     )
     ctx = AgentContext(
         user_id="u1",
@@ -310,7 +310,7 @@ async def test_async_task_runner_delivery_card_failure_keeps_succeeded() -> None
         artifacts=artifacts,
         broker=broker,
         conversations=cancel_conv,
-        task_event_listener=_cancel_listener,
+        config=AsyncJobConfig(task_event_listener=_cancel_listener),
     )
     rec_c = await cancel_mgr.submit(
         handler=_DummyHandler(),

@@ -14,6 +14,7 @@ from tidaltolabs.agent_protocol import DonePayload, SseEventFrame
 
 from tidaltolabs.agent_runtime import (
     ArtifactSecurityError,
+    AsyncJobConfig,
     AsyncJobManager,
     BackgroundTaskPool,
     InMemoryArtifactStore,
@@ -140,8 +141,7 @@ async def test_redis_dispatch_payload_store_heartbeat_and_job_cancellation() -> 
         yield SseEventFrame(event="done", seq=1, payload=DonePayload(seq=1, finish_reason="stop"))
 
     sse_chunks = [
-        chunk
-        async for chunk in frames_to_sse_with_heartbeat(_slow_frames(), heartbeat_interval_seconds=0.015)
+        chunk async for chunk in frames_to_sse_with_heartbeat(_slow_frames(), heartbeat_interval_seconds=0.015)
     ]
     assert ": ping\n\n" in sse_chunks
     assert any("event: done" in c for c in sse_chunks)
@@ -177,7 +177,7 @@ async def test_redis_dispatch_payload_store_heartbeat_and_job_cancellation() -> 
         task_ledger=ledger,
         artifacts=InMemoryArtifactStore(),
         conversations=convs,
-        max_concurrency=2,
+        config=AsyncJobConfig(max_concurrency=2),
     )
     ctx = AgentContext(
         user_id="u1",

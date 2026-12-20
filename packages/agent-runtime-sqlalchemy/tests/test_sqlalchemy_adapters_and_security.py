@@ -32,11 +32,15 @@ from tidaltolabs.agent_runtime.testing import (
 from tidaltolabs.agent_runtime_sqlalchemy import (
     AGENT_SCHEMA_LATEST_VERSION,
     BoundSessionProvider,
+    EmbeddedAuditOptions,
+    EmbeddedAuditTableSpec,
     EmbeddedJsonAuditStore,
     MappedSqlConversationStore,
     MappedSqlTaskLedgerStore,
     MappedSqlToolAuditStore,
     MessageCodecAdapter,
+    MessageCodecTableSpec,
+    MessageRowCodec,
     SessionFactoryProvider,
     SqlAlchemyConversationStore,
     SqlAlchemyStoreSuite,
@@ -84,9 +88,7 @@ class _HostMsg(_HostBizBase):
     mode: Mapped[str] = mapped_column(String(16), nullable=False, default="data")
     content: Mapped[str] = mapped_column(Text, nullable=False, default="")
     active: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
-    evidence: Mapped[dict[str, Any]] = mapped_column(
-        __import__("sqlalchemy").JSON, nullable=False, default=dict
-    )
+    evidence: Mapped[dict[str, Any]] = mapped_column(__import__("sqlalchemy").JSON, nullable=False, default=dict)
     create_time: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
 
 
@@ -103,9 +105,7 @@ class _HostTask(_HostBizBase):
     progress_pct: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     title: Mapped[str] = mapped_column(String(200), nullable=False, default="")
     conversation_uid: Mapped[str | None] = mapped_column(String(64), nullable=True)
-    summary_payload: Mapped[dict[str, Any]] = mapped_column(
-        __import__("sqlalchemy").JSON, nullable=False, default=dict
-    )
+    summary_payload: Mapped[dict[str, Any]] = mapped_column(__import__("sqlalchemy").JSON, nullable=False, default=dict)
     artifact_uid: Mapped[str | None] = mapped_column(String(64), nullable=True)
     storage_key: Mapped[str | None] = mapped_column(String(500), nullable=True)
     file_name: Mapped[str | None] = mapped_column(String(255), nullable=True)
@@ -124,12 +124,8 @@ class _HostToolAudit(_HostBizBase):
     mode: Mapped[str] = mapped_column(String(16), nullable=False)
     tool_name: Mapped[str] = mapped_column(String(100), nullable=False)
     ok: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
-    args_summary: Mapped[dict[str, Any]] = mapped_column(
-        __import__("sqlalchemy").JSON, nullable=False, default=dict
-    )
-    result_summary: Mapped[dict[str, Any]] = mapped_column(
-        __import__("sqlalchemy").JSON, nullable=False, default=dict
-    )
+    args_summary: Mapped[dict[str, Any]] = mapped_column(__import__("sqlalchemy").JSON, nullable=False, default=dict)
+    result_summary: Mapped[dict[str, Any]] = mapped_column(__import__("sqlalchemy").JSON, nullable=False, default=dict)
     create_time: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
 
 
@@ -392,26 +388,27 @@ async def test_isomorphic_three_mode_host_adapters_and_session_providers(tmp_pat
     now = datetime.now(timezone.utc)
     msg_adapter = MessageCodecAdapter(
         sp,
-        table=_HostMsg,
-        active_where=(_HostMsg.active.is_(True),),
-        row_to_message=lambda r: CanonicalMessage(
-            id=str(r["message_uid"]),
-            role=r["role"],
-            blocks=[TextBlock(text=str(r["content"]))],
-            metadata={"runId": r["run_id"], "seq": r["seq"]},
+        MessageCodecTableSpec(table=_HostMsg, active_where=(_HostMsg.active.is_(True),)),
+        MessageRowCodec(
+            row_to_message=lambda r: CanonicalMessage(
+                id=str(r["message_uid"]),
+                role=r["role"],
+                blocks=[TextBlock(text=str(r["content"]))],
+                metadata={"runId": r["run_id"], "seq": r["seq"]},
+            ),
+            message_to_row_values=lambda cid, m, seq: {
+                "message_uid": m.id or "m",
+                "conversation_uid": cid,
+                "run_id": str(m.metadata.get("runId") or "run_h1"),
+                "seq": seq,
+                "role": m.role,
+                "mode": "data",
+                "content": m.plain_text(),
+                "active": True,
+                "evidence": {},
+                "create_time": now,
+            },
         ),
-        message_to_row_values=lambda cid, m, seq: {
-            "message_uid": m.id or "m",
-            "conversation_uid": cid,
-            "run_id": str(m.metadata.get("runId") or "run_h1"),
-            "seq": seq,
-            "role": m.role,
-            "mode": "data",
-            "content": m.plain_text(),
-            "active": True,
-            "evidence": {},
-            "create_time": now,
-        },
     )
     await verify_history_port_contract(msg_adapter, conversation_uid="conv_host_1")
 
@@ -420,10 +417,7 @@ async def test_isomorphic_three_mode_host_adapters_and_session_providers(tmp_pat
     sa_suite = SqlAlchemyStoreSuite.from_engine(sa_engine)
     await sa_suite.upgrade_schema()
     await sa_suite.conversations.create_conversation("sa_long", user_id="u1")
-    long_msgs = [
-        CanonicalMessage(id=f"m_{i}", role="user", blocks=[TextBlock(text=f"hi {i}")])
-        for i in range(1, 101)
-    ]
+    long_msgs = [CanonicalMessage(id=f"m_{i}", role="user", blocks=[TextBlock(text=f"hi {i}")]) for i in range(1, 101)]
     await sa_suite.conversations.append_messages("sa_long", long_msgs)
     sa_recent = await sa_suite.conversations.get_recent_messages("sa_long", limit=40)
     assert [m.id for m in sa_recent] == [f"m_{i}" for i in range(61, 101)]
@@ -441,13 +435,15 @@ async def test_isomorphic_three_mode_host_adapters_and_session_providers(tmp_pat
         bound_sp = BoundSessionProvider(ext_sess, dialect_name="sqlite")
         emb_audit = EmbeddedJsonAuditStore(
             bound_sp,
-            table=_HostMsg,
-            json_column="evidence",
-            nested_key="turn_audit",
-            run_id_column="run_id",
-            conversation_uid_column="conversation_uid",
-            created_at_column="create_time",
-            legacy_guard_source_aliases={"d3": "decision_model"},
+            EmbeddedAuditTableSpec(
+                table=_HostMsg,
+                json_column="evidence",
+                nested_key="turn_audit",
+                run_id_column="run_id",
+                conversation_uid_column="conversation_uid",
+                created_at_column="create_time",
+            ),
+            options=EmbeddedAuditOptions(legacy_guard_source_aliases={"d3": "decision_model"}),
         )
         await emb_audit.record_turn_audit(
             TurnAuditRecord(

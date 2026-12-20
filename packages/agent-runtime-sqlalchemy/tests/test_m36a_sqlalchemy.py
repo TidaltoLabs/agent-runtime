@@ -22,6 +22,7 @@ from tidaltolabs.agent_runtime import ScheduledJobRecord
 
 from tidaltolabs.agent_runtime_sqlalchemy import (
     BoundSessionProvider,
+    EmbeddedAuditTableSpec,
     EmbeddedJsonAuditStore,
     MappedSqlConversationStore,
     MappedSqlTaskLedgerStore,
@@ -118,7 +119,9 @@ async def test_embedded_audit_composite_pk_exact_update() -> None:
                     {"tenant_id": "t2", "id": 1, "run_id": "r1", "evidence": {}, "created_at": now},
                 ],
             )
-        emb = EmbeddedJsonAuditStore(engine, table=t_comp, json_column="evidence", primary_key_column="id")
+        emb = EmbeddedJsonAuditStore(
+            engine, EmbeddedAuditTableSpec(table=t_comp, json_column="evidence", primary_key_column="id")
+        )
         await emb.record_turn_audit(
             TurnAuditRecord(
                 run_id="r1",
@@ -396,9 +399,7 @@ async def test_postgres_p1_1_id_codec_integer_columns() -> None:
             ),
         )
         await ledger.create_task(
-            AsyncTaskRecord(
-                task_uid="101", task_type="exp", title="pg", status="queued", conversation_uid="55"
-            )
+            AsyncTaskRecord(task_uid="101", task_type="exp", title="pg", status="queued", conversation_uid="55")
         )
         assert len(await ledger.list_tasks(conversation_uid="55")) == 1
         assert await ledger.list_tasks(conversation_uid="not_int") == []
@@ -408,9 +409,7 @@ async def test_postgres_p1_1_id_codec_integer_columns() -> None:
         assert got is not None and got.status == "succeeded"
 
         await ledger.create_task(
-            AsyncTaskRecord(
-                task_uid="102", task_type="exp", title="pg2", status="running", conversation_uid="55"
-            )
+            AsyncTaskRecord(task_uid="102", task_type="exp", title="pg2", status="running", conversation_uid="55")
         )
         await ledger.fail_task("102", error_message="err", status="failed")
         got2 = await ledger.get_task("102")

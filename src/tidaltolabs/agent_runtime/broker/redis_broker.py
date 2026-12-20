@@ -9,7 +9,7 @@ import time
 import uuid
 import weakref
 from collections import OrderedDict
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator
 from typing import Any, cast
 
 from tidaltolabs.agent_protocol import SseEventFrame
@@ -40,6 +40,10 @@ from tidaltolabs.agent_runtime.broker.redis_codec import (
     decode_meta_hash,
     encode_meta_mapping,
     stream_redis_events,
+)
+from tidaltolabs.agent_runtime.broker.redis_config import (
+    RedisBrokerConfig,
+    RedisBrokerConnection,
 )
 from tidaltolabs.agent_runtime.broker.redis_lua import (
     RedisPublishClient,
@@ -77,47 +81,37 @@ class RedisStreamBroker:
 
     def __init__(
         self,
+        connection: RedisBrokerConnection | None = None,
         *,
-        redis_client: Any = None,
-        sub_redis_client: Any = None,
-        redis_provider: Callable[[], Any] | None = None,
-        sub_redis_provider: Callable[[], Any] | None = None,
-        redis_url: str | None = None,
-        key_prefix: str = "agent:run:",
-        stream_ttl_seconds: int = 3600,
-        active_lock_ttl_seconds: int = 600,
-        ttl_provider: Callable[[], int] | None = None,
-        active_ttl_provider: Callable[[], int] | None = None,
-        poll_interval_seconds: float = 0.05,
-        xread_block_ms: int = 5000,
-        heartbeat_interval_seconds: float = 15.0,
-        auto_fallback: bool = False,
-        stream_maxlen: int = 5000,
-        cancel_check_interval_seconds: float = 0.2,
-        cancel_grace_seconds: float = 0.2,
-        xrange_batch_size: int = 200,
+        config: RedisBrokerConfig | None = None,
     ) -> None:
-        if isinstance(xrange_batch_size, bool) or not isinstance(xrange_batch_size, int) or xrange_batch_size < 1:
-            raise ValueError(f"xrange_batch_size 必须为 >= 1 的整数: {xrange_batch_size!r}")
-        self._static_client = redis_client
-        self._static_sub_client = sub_redis_client
-        self._redis_provider = redis_provider
-        self._sub_redis_provider = sub_redis_provider
+        conn = connection or RedisBrokerConnection()
+        cfg = config or RedisBrokerConfig()
+        if (
+            isinstance(cfg.xrange_batch_size, bool)
+            or not isinstance(cfg.xrange_batch_size, int)
+            or cfg.xrange_batch_size < 1
+        ):
+            raise ValueError(f"xrange_batch_size 必须为 >= 1 的整数: {cfg.xrange_batch_size!r}")
+        self._static_client = conn.redis_client
+        self._static_sub_client = conn.sub_redis_client
+        self._redis_provider = conn.redis_provider
+        self._sub_redis_provider = conn.sub_redis_provider
         self._url_client: Any = None
-        self._redis_url = redis_url
-        self._prefix = key_prefix
-        self._stream_ttl = max(1, int(stream_ttl_seconds))
-        self._active_ttl = max(1, int(active_lock_ttl_seconds))
-        self._ttl_provider = ttl_provider
-        self._active_ttl_provider = active_ttl_provider
-        self._poll_interval = float(poll_interval_seconds)
-        self._xread_block_ms = max(50, int(xread_block_ms))
-        self._heartbeat_interval = float(heartbeat_interval_seconds)
-        self._auto_fallback = auto_fallback
-        self._stream_maxlen = max(100, int(stream_maxlen))
-        self._cancel_check_interval = max(0.0, float(cancel_check_interval_seconds))
-        self._cancel_grace_seconds = max(0.0, float(cancel_grace_seconds))
-        self._xrange_batch_size = xrange_batch_size
+        self._redis_url = conn.redis_url
+        self._prefix = cfg.key_prefix
+        self._stream_ttl = max(1, int(cfg.stream_ttl_seconds))
+        self._active_ttl = max(1, int(cfg.active_lock_ttl_seconds))
+        self._ttl_provider = cfg.ttl_provider
+        self._active_ttl_provider = cfg.active_ttl_provider
+        self._poll_interval = float(cfg.poll_interval_seconds)
+        self._xread_block_ms = max(50, int(cfg.xread_block_ms))
+        self._heartbeat_interval = float(cfg.heartbeat_interval_seconds)
+        self._auto_fallback = cfg.auto_fallback
+        self._stream_maxlen = max(100, int(cfg.stream_maxlen))
+        self._cancel_check_interval = max(0.0, float(cfg.cancel_check_interval_seconds))
+        self._cancel_grace_seconds = max(0.0, float(cfg.cancel_grace_seconds))
+        self._xrange_batch_size = cfg.xrange_batch_size
         self._fallback = InMemoryRunBroker(
             retention_seconds=self._stream_ttl,
             cancel_grace_seconds=self._cancel_grace_seconds,
@@ -145,10 +139,34 @@ class RedisStreamBroker:
                     if not self._auto_fallback:
                         raise
                     self._static_fallback = self._last_fallback_state = True
-        elif self._static_client is None and self._redis_provider is None:
+        if self._static_client is None and self._redis_provider is None and self._redis_url is None:
             if not self._auto_fallback:
                 raise ValueError("未提供 redis_client、redis_provider 或 redis_url，且默认禁用了 auto_fallback。")
             self._static_fallback = self._last_fallback_state = True
+
+    @classmethod
+    def from_url(
+        cls,
+        redis_url: str,
+        *,
+        config: RedisBrokerConfig | None = None,
+    ) -> RedisStreamBroker:
+        """通过 Redis 连接 URL 创建经纪人实例。"""
+        return cls(RedisBrokerConnection(redis_url=redis_url), config=config)
+
+    @classmethod
+    def from_client(
+        cls,
+        redis_client: Any,
+        *,
+        sub_redis_client: Any = None,
+        config: RedisBrokerConfig | None = None,
+    ) -> RedisStreamBroker:
+        """通过已有 Redis 客户端实例创建经纪人实例。"""
+        return cls(
+            RedisBrokerConnection(redis_client=redis_client, sub_redis_client=sub_redis_client),
+            config=config,
+        )
 
     def _resolve_stream_ttl(self) -> int:
         return max(1, int(self._ttl_provider())) if self._ttl_provider is not None else self._stream_ttl

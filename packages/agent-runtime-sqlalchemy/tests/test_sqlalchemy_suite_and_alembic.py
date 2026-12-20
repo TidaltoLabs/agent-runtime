@@ -19,7 +19,7 @@ from tidaltolabs.agent_core import (
     ToolResult,
     local_tool,
 )
-from tidaltolabs.agent_llm import LlmKitConfig, LlmRouter, ModelSpec, ProviderConfig, SlotBinding
+from tidaltolabs.agent_llm import LlmKitConfig, LlmRouter, ModelSpec, ProviderConfig, RouterOptions, SlotBinding
 from tidaltolabs.agent_protocol import (
     AsyncTaskRecord,
     CanonicalMessage,
@@ -33,6 +33,7 @@ from tidaltolabs.agent_runtime import (
     InMemoryRunBroker,
     ScheduledJobRecord,
     TurnLifecycleCoordinator,
+    TurnPorts,
 )
 
 from tidaltolabs.agent_runtime_sqlalchemy import (
@@ -84,7 +85,7 @@ def _build_mock_llm() -> LlmRouter:
         },
         slots={"chat.main": SlotBinding(slot="chat.main", kind="chat", primary="mock/chat-m")},
     )
-    return LlmRouter(cfg, http_client=httpx.AsyncClient(transport=httpx.MockTransport(_handler)))
+    return LlmRouter(cfg, options=RouterOptions(http_client=httpx.AsyncClient(transport=httpx.MockTransport(_handler))))
 
 
 class _BizBase(DeclarativeBase):
@@ -316,10 +317,7 @@ async def test_session_service_with_sqlalchemy_suite_persists_snapshot_and_audit
     coord = TurnLifecycleCoordinator(
         broker=broker,
         app=app,
-        history=suite.conversations,
-        summary_port=suite.conversations,
-        audits=suite.audits,
-        jobs=jobs,
+        ports=TurnPorts(history=suite.conversations, summary_port=suite.conversations, audits=suite.audits, jobs=jobs),
     )
 
     # 手动触发一次工具调用以验证 listener 自动记入 agent_tool_audit

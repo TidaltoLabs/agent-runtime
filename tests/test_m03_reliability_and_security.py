@@ -25,7 +25,7 @@ from tidaltolabs.agent_core import (
     local_tool,
 )
 from tidaltolabs.agent_core.hooks import GuardVerdict
-from tidaltolabs.agent_llm import LlmKitConfig, LlmRouter, ModelSpec, ProviderConfig, SlotBinding
+from tidaltolabs.agent_llm import LlmKitConfig, LlmRouter, ModelSpec, ProviderConfig, RouterOptions, SlotBinding
 from tidaltolabs.agent_protocol import (
     AsyncTaskRecord,
     CanonicalMessage,
@@ -42,6 +42,7 @@ from tidaltolabs.agent_protocol import (
 )
 
 from tidaltolabs.agent_runtime import (
+    AsyncJobConfig,
     AsyncJobManager,
     ConversationAccessError,
     InMemoryArtifactStore,
@@ -51,10 +52,14 @@ from tidaltolabs.agent_runtime import (
     InMemoryScheduleStore,
     InMemoryTaskLedgerStore,
     LocalFsArtifactStore,
+    RedisBrokerConfig,
+    RedisBrokerConnection,
     RedisStreamBroker,
     ScheduledJobRecord,
     ScheduleRunner,
     TurnLifecycleCoordinator,
+    TurnPorts,
+    TurnRunnerConfig,
     compute_next_cron_run,
     validate_cron_expr,
 )
@@ -83,7 +88,7 @@ def _make_llm(handler: Callable[[httpx.Request], httpx.Response]) -> LlmRouter:
         },
         slots={"chat.main": SlotBinding(slot="chat.main", kind="chat", primary="mock/chat-m")},
     )
-    return LlmRouter(cfg, http_client=httpx.AsyncClient(transport=httpx.MockTransport(handler)))
+    return LlmRouter(cfg, options=RouterOptions(http_client=httpx.AsyncClient(transport=httpx.MockTransport(handler))))
 
 
 # =====================================================================
@@ -190,9 +195,8 @@ async def test_service_intermediate_steps_and_turn_audit_terminal_states() -> No
     coord1 = TurnLifecycleCoordinator(
         app=app1,
         broker=InMemoryRunBroker(),
-        history=convs,
-        audits=audits,
-        auto_compact_history=False,
+        ports=TurnPorts(history=convs, audits=audits),
+        config=TurnRunnerConfig(auto_compact_history=False),
     )
     cid1, rid1 = await coord1.start_turn(conversation_uid="c_m03_1", message="执行 ping", user_id="u1")
     frames1 = [f async for f in coord1.stream_frames(rid1)]
@@ -234,9 +238,8 @@ async def test_service_intermediate_steps_and_turn_audit_terminal_states() -> No
     coord2 = TurnLifecycleCoordinator(
         app=app2,
         broker=InMemoryRunBroker(),
-        history=InMemoryConversationStore(),
-        audits=audits,
-        auto_compact_history=False,
+        ports=TurnPorts(history=InMemoryConversationStore(), audits=audits),
+        config=TurnRunnerConfig(auto_compact_history=False),
     )
     _, rid_err = await coord2.start_turn(
         conversation_uid="c_m03_err", message="触发崩溃", user_id="u2", before_step=_raise_hook
@@ -354,10 +357,16 @@ async def test_async_job_manager_semaphore_queued_and_dual_pod_recovery() -> Non
     convs = InMemoryConversationStore()
 
     pod_a = AsyncJobManager(
-        task_ledger=ledger, artifacts=artifacts, conversations=convs, max_concurrency=1, worker_id="pod-a"
+        task_ledger=ledger,
+        artifacts=artifacts,
+        conversations=convs,
+        config=AsyncJobConfig(max_concurrency=1, worker_id="pod-a"),
     )
     pod_b = AsyncJobManager(
-        task_ledger=ledger, artifacts=artifacts, conversations=convs, max_concurrency=1, worker_id="pod-b"
+        task_ledger=ledger,
+        artifacts=artifacts,
+        conversations=convs,
+        config=AsyncJobConfig(max_concurrency=1, worker_id="pod-b"),
     )
 
     gate_a1 = asyncio.Event()
@@ -565,10 +574,8 @@ async def test_redis_brokers_fault_injection_hash_expiry_throttle_and_bytes() ->
 
     fake = _PipelineFakeRedis()
     broker = RedisStreamBroker(
-        redis_client=fake,
-        cancel_check_interval_seconds=0.2,
-        cancel_grace_seconds=0.05,
-        stream_maxlen=1234,
+        RedisBrokerConnection(redis_client=fake),
+        config=RedisBrokerConfig(cancel_check_interval_seconds=0.2, cancel_grace_seconds=0.05, stream_maxlen=1234),
     )
 
     started = asyncio.Event()
@@ -697,7 +704,7 @@ async def test_m03_review_fixes_ownership_concurrency_and_incomplete_audit(tmp_p
             return 1
 
     fake_redis = _CancelLockRedis()
-    r_broker = RedisStreamBroker(redis_url="redis://fake", redis_client=fake_redis)
+    r_broker = RedisStreamBroker(RedisBrokerConnection(redis_url="redis://fake", redis_client=fake_redis))
 
     async def _dummy_runner(_rid: str) -> AsyncIterator[SseEventFrame]:
         if False:
@@ -796,7 +803,7 @@ async def test_b6_runtime_rc_fixes(tmp_path: Path) -> None:
     await p_store.stash("tsk_dt", {"ts": datetime(2026, 1, 1, tzinfo=timezone.utc)})
     assert "2026-01-01" in saved_kv["agent:dispatch_payload:tsk_dt"][0]
 
-    rb = RedisStreamBroker(redis_client=mini_r)
+    rb = RedisStreamBroker(RedisBrokerConnection(redis_client=mini_r))
 
     async def _never_started(_rid: str) -> AsyncIterator[SseEventFrame]:
         yield SseEventFrame(event="done", seq=1, payload=DonePayload(seq=1, finish_reason="stop"))
@@ -813,7 +820,9 @@ async def test_b6_runtime_rc_fixes(tmp_path: Path) -> None:
     ledger = InMemoryTaskLedgerStore()
     art_store = LocalFsArtifactStore(tmp_path / "orphan_art")
     convs = InMemoryConversationStore()
-    mgr = AsyncJobManager(task_ledger=ledger, artifacts=art_store, conversations=convs, worker_id="w_cas")
+    mgr = AsyncJobManager(
+        task_ledger=ledger, artifacts=art_store, conversations=convs, config=AsyncJobConfig(worker_id="w_cas")
+    )
     cancelled_externally = asyncio.Event()
 
     class _RaceHandler:
@@ -963,7 +972,7 @@ async def test_b6_r2_redis_legacy_pop_atomic_lua_and_cancel_race() -> None:
             return 0
 
     atomic_redis = _AtomicLuaFakeRedis()
-    r_broker = RedisStreamBroker(redis_client=atomic_redis)
+    r_broker = RedisStreamBroker(RedisBrokerConnection(redis_client=atomic_redis))
     gate = asyncio.Event()
 
     async def _holding_runner(rid: str) -> Any:
@@ -1029,11 +1038,7 @@ async def test_b6_r2_mode_precheck_orphan_cleanup_schedule_owner_and_audit_width
     app.register_mode(ModeSpec(name="default", system_prompt="sys"))
     convs = InMemoryConversationStore()
     art_store = LocalFsArtifactStore(tmp_path / "r2_arts")
-    coord = TurnLifecycleCoordinator(
-        app=app,
-        history=convs,
-        broker=InMemoryRunBroker(),
-    )
+    coord = TurnLifecycleCoordinator(app=app, broker=InMemoryRunBroker(), ports=TurnPorts(history=convs))
 
     try:
         try:

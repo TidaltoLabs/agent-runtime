@@ -8,7 +8,11 @@ from tidaltolabs.agent_runtime.artifacts import (
     build_scoped_object_key,
     validate_object_key,
 )
-from tidaltolabs.agent_runtime.async_runner import AsyncJobManager, BackgroundTaskPool
+from tidaltolabs.agent_runtime.async_runner import (
+    AsyncJobConfig,
+    AsyncJobManager,
+    BackgroundTaskPool,
+)
 from tidaltolabs.agent_runtime.audit import (
     AuditQueryPort,
     AuditSink,
@@ -21,6 +25,8 @@ from tidaltolabs.agent_runtime.audit import (
 )
 from tidaltolabs.agent_runtime.broker import (
     InMemoryRunBroker,
+    RedisBrokerConfig,
+    RedisBrokerConnection,
     RedisDispatchPayloadStore,
     RedisStreamBroker,
     RunMeta,
@@ -81,7 +87,14 @@ from tidaltolabs.agent_runtime.ports import (
     TurnLoadRequest,
     TurnRunOutcome,
 )
-from tidaltolabs.agent_runtime.runner import CanonicalHistoryLoader, TurnRunner
+from tidaltolabs.agent_runtime.runner import (
+    CanonicalHistoryLoader,
+    SessionIdentity,
+    SessionRunOptions,
+    TurnPorts,
+    TurnRunner,
+    TurnRunnerConfig,
+)
 from tidaltolabs.agent_runtime.scheduler import (
     InMemoryScheduleStore,
     JobTriggerFn,
@@ -100,13 +113,14 @@ from tidaltolabs.agent_runtime.stores import (
     TaskLedgerStore,
 )
 
-__version__ = "1.1.0rc1"
+__version__ = "1.1.0rc2"
 
 __all__ = [
     "__version__",
     "ArtifactSecurityError",
     "ArtifactStore",
     "ArtifactTooLargeError",
+    "AsyncJobConfig",
     "AsyncJobManager",
     "AuditQueryPort",
     "AuditSink",
@@ -136,6 +150,8 @@ __all__ = [
     "JobTriggerFn",
     "LocalFsArtifactStore",
     "PreparedTurn",
+    "RedisBrokerConfig",
+    "RedisBrokerConnection",
     "RedisDispatchPayloadStore",
     "RedisHitlDraftStore",
     "RedisStreamBroker",
@@ -152,6 +168,8 @@ __all__ = [
     "ScheduleRunner",
     "ScheduleStore",
     "ScheduledJobRecord",
+    "SessionIdentity",
+    "SessionRunOptions",
     "StoredArtifactRecord",
     "SummaryPort",
     "TaskConflictError",
@@ -165,8 +183,10 @@ __all__ = [
     "TurnHistoryPort",
     "TurnLifecycleCoordinator",
     "TurnLoadRequest",
+    "TurnPorts",
     "TurnRunOutcome",
     "TurnRunner",
+    "TurnRunnerConfig",
     "TurnTimeoutError",
     "build_scoped_object_key",
     "canonical_to_history_dicts",

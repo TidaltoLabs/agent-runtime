@@ -26,11 +26,16 @@ from tidaltolabs.agent_runtime import (
     InMemoryScheduleStore,
     LocalFsArtifactStore,
     PreparedTurn,
+    RedisBrokerConnection,
     RedisStreamBroker,
     RunStreamGapError,
     ScheduledJobRecord,
     ScheduleRunner,
+    SessionIdentity,
+    SessionRunOptions,
+    TurnPorts,
     TurnRunner,
+    TurnRunnerConfig,
     canonical_to_history_dicts,
     llm_messages_to_canonical,
     map_terminal_state,
@@ -133,19 +138,19 @@ async def test_p0e_circuit_breaker_and_p0d_reasoning_tokens_audit() -> None:
 
     app.run_turn = _fake_run_turn  # type: ignore[method-assign]
     audits = InMemoryAuditStore()
-    runner = TurnRunner(app=app, audits=audits, default_empty_reply="不应使用兜底", auto_compact_history=False)
+    runner = TurnRunner(
+        app=app,
+        ports=TurnPorts(audits=audits),
+        config=TurnRunnerConfig(default_empty_reply="不应使用兜底", auto_compact_history=False),
+    )
     session = RunnerExecutionSession(
-        runner=runner,
-        run_id="r_cb",
-        conversation_uid="c_cb",
-        user_id="u1",
-        username="u1",
-        mode="m",
-        principal=None,
-        turn_input=TurnInput(message="go", mode="m"),
-        is_cancelled=None,
-        before_step=None,
-        on_step_persisted=None,
+        runner,
+        identity=SessionIdentity(
+            run_id="r_cb", conversation_uid="c_cb", user_id="u1", username="u1", mode="m", principal=None
+        ),
+        options=SessionRunOptions(
+            turn_input=TurnInput(message="go", mode="m"), is_cancelled=None, before_step=None, on_step_persisted=None
+        ),
     )
     _ = [f async for f in session.run_stream()]
     outcome = session.build_outcome()
@@ -198,7 +203,7 @@ async def test_redis_broker_default_fail_closed_and_trim_gap_detection() -> None
             _ = (min, max, count)
             return [("10-0", {"seq": "10", "event": "content_delta", "payload": '{"seq": 10, "delta": "hi"}'})]
 
-    broker = RedisStreamBroker(redis_client=_TrimmedFakeRedis())
+    broker = RedisStreamBroker(RedisBrokerConnection(redis_client=_TrimmedFakeRedis()))
     with pytest.raises(RunStreamGapError) as exc_info:
         _ = [f async for f in broker.subscribe("r_gap", after_seq=3)]
     assert exc_info.value.requested_after_seq == 3
@@ -313,7 +318,7 @@ async def test_turn_runner_on_context_created_sets_prefix_override() -> None:
         yield SseEventFrame(event="done", seq=1, payload=DonePayload(seq=1, finish_reason="stop"))
 
     app.run_turn = _fake_run_turn  # type: ignore[method-assign]
-    runner = TurnRunner(app=app, auto_compact_history=False)
+    runner = TurnRunner(app=app, config=TurnRunnerConfig(auto_compact_history=False))
     prep = PreparedTurn(
         turn_input=TurnInput(message="hi", mode="m", metadata={"system_prefix_override": "EVIL", "k": "v"}),
         system_prefix_override="TRUSTED_PREFIX",
@@ -390,7 +395,7 @@ async def test_m37_redis_empty_stream_gap_raises_410_and_normal_tail_ok() -> Non
             return []
 
     # 终态但 last_seq > after_seq -> 抛 RunStreamGapError(410)
-    broker_gap = RedisStreamBroker(redis_client=_EvictedFakeRedis("completed", "5"))
+    broker_gap = RedisStreamBroker(RedisBrokerConnection(redis_client=_EvictedFakeRedis("completed", "5")))
     with pytest.raises(RunStreamGapError) as exc_info:
         _ = [f async for f in broker_gap.subscribe("r_empty_gap", after_seq=2)]
     assert exc_info.value.requested_after_seq == 2
@@ -398,13 +403,13 @@ async def test_m37_redis_empty_stream_gap_raises_410_and_normal_tail_ok() -> Non
     assert exc_info.value.status_code == 410
 
     # 运行中且流为空但 last_seq > after_seq -> 同样显式抛 RunStreamGapError(410)
-    broker_running_gap = RedisStreamBroker(redis_client=_EvictedFakeRedis("running", "4"))
+    broker_running_gap = RedisStreamBroker(RedisBrokerConnection(redis_client=_EvictedFakeRedis("running", "4")))
     with pytest.raises(RunStreamGapError) as exc_run:
         _ = [f async for f in broker_running_gap.subscribe("r_empty_gap", after_seq=1)]
     assert exc_run.value.earliest_seq == 5
 
     # 正常尾态（after_seq >= last_seq）-> 正常结束不抛 410
-    broker_tail = RedisStreamBroker(redis_client=_EvictedFakeRedis("completed", "5"))
+    broker_tail = RedisStreamBroker(RedisBrokerConnection(redis_client=_EvictedFakeRedis("completed", "5")))
     assert [f async for f in broker_tail.subscribe("r_empty_gap", after_seq=5)] == []
 
 

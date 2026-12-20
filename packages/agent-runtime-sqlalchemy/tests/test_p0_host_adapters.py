@@ -31,6 +31,8 @@ from tidaltolabs.agent_runtime.testing import verify_audit_store_contract
 
 from tidaltolabs.agent_runtime_sqlalchemy import (
     CompositeAuditStore,
+    EmbeddedAuditOptions,
+    EmbeddedAuditTableSpec,
     EmbeddedJsonAuditStore,
     MappedSqlTaskLedgerStore,
     MappedSqlToolAuditStore,
@@ -154,15 +156,16 @@ async def test_embedded_json_multi_row_safety_parent_join_and_composite_contract
 
     turn_store = EmbeddedJsonAuditStore(
         sf,
-        table=t_msg,
-        json_column="evidence",
-        nested_key="turn_audit",
-        conversation_uid_column=None,
-        base_where=[t_msg.c.role == "assistant"],
-        primary_key_column="id",
-        by_alias=False,
-        before_write_json=_crop,
-        parent_join=pj_msg,
+        EmbeddedAuditTableSpec(
+            table=t_msg,
+            json_column="evidence",
+            nested_key="turn_audit",
+            conversation_uid_column=None,
+            base_where=[t_msg.c.role == "assistant"],
+            primary_key_column="id",
+            parent_join=pj_msg,
+        ),
+        options=EmbeddedAuditOptions(by_alias=False, before_write_json=_crop),
     )
     tool_store = MappedSqlToolAuditStore(
         sf,
@@ -538,10 +541,7 @@ async def test_parent_join_owner_isolation_fail_closed_and_non_nullable_fk_guard
 
     # 3. EmbeddedJsonAuditStore 在 JSON 含空 conversation_uid 时仍能从父表回填，且缺省列 adapt_datetime 返回 aware UTC
     emb = EmbeddedJsonAuditStore(
-        sf,
-        table=t_msg_empty_conv,
-        conversation_uid_column=None,
-        parent_join=pj_user,
+        sf, EmbeddedAuditTableSpec(table=t_msg_empty_conv, conversation_uid_column=None, parent_join=pj_user)
     )
     turns = await emb.list_turn_audits(user_id=101)
     assert len(turns) == 1 and turns[0].conversation_uid == "c_u1"
@@ -646,10 +646,9 @@ async def test_b11_p0_parent_user_id_backfill_and_fk_guard() -> None:
         )
         emb = EmbeddedJsonAuditStore(
             sf,
-            table=t_msg,
-            conversation_uid_column=None,
-            base_where=[t_msg.c.role == "assistant"],
-            parent_join=pj,
+            EmbeddedAuditTableSpec(
+                table=t_msg, conversation_uid_column=None, base_where=[t_msg.c.role == "assistant"], parent_join=pj
+            ),
         )
 
         # list_turn_audits 从父表回填 user_id 与 conversation_uid
@@ -919,11 +918,13 @@ async def test_b12_embedded_backfill_contract_and_batch_parent_query_count() -> 
     try:
         emb = EmbeddedJsonAuditStore(
             sf,
-            table=t_msg,
-            json_column="evidence",
-            nested_key="turn_audit",
-            base_where=[t_msg.c.role == "assistant"],
-            parent_join=pj,
+            EmbeddedAuditTableSpec(
+                table=t_msg,
+                json_column="evidence",
+                nested_key="turn_audit",
+                base_where=[t_msg.c.role == "assistant"],
+                parent_join=pj,
+            ),
         )
         legacy_turns = await emb.list_turn_audits(user_id=42, conversation_uid="c_b12")
         assert len(legacy_turns) == 1
@@ -977,9 +978,7 @@ async def test_b12_status_resolver_heterogeneous_batch_and_std_audit_batch() -> 
         resolver_store = MappedSqlToolAuditStore(
             sf,
             TableMappingSpec(table=t_tool, columns={"message_uid": "message_id"}, parent_join=pj, id_codec=int),
-            status_resolver=lambda r: (
-                "cached" if r["ok"] else ("warn" if r["error_code"] == "SQL_ERR" else "blocked")
-            ),
+            status_resolver=lambda r: "cached" if r["ok"] else ("warn" if r["error_code"] == "SQL_ERR" else "blocked"),
         )
         await resolver_store.record_tool_audits_batch(_build_b12_batch_records())
         warn_rows = await resolver_store.list_tool_audits(user_id=42, run_id="r_batch", status="warn")
@@ -1150,11 +1149,9 @@ async def test_rc2_owner_codec_fail_closed_enricher_and_mode_backfill(
 
     emb_store = EmbeddedJsonAuditStore(
         engine,
-        table=msgs,
-        json_column="evidence",
-        nested_key="turn_audit",
-        mode_column="mode",
-        parent_join=pj,
+        EmbeddedAuditTableSpec(
+            table=msgs, json_column="evidence", nested_key="turn_audit", mode_column="mode", parent_join=pj
+        ),
     )
     assert await emb_store.list_turn_audits(user_id="not-an-int") == []
     turn_rows = await emb_store.list_turn_audits(user_id=7, mode="bi")

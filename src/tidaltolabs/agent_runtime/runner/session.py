@@ -7,12 +7,11 @@ import inspect
 import logging
 import time
 import uuid
-from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
+from collections.abc import AsyncIterator, Sequence
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Any
 
-from tidaltolabs.agent_core import AgentContext, TurnInput
-from tidaltolabs.agent_core.state import BeforeStepCallback, OnStepPersistedCallback
+from tidaltolabs.agent_core import AgentContext
 from tidaltolabs.agent_llm import LlmMessage
 from tidaltolabs.agent_protocol import (
     AsyncTaskCreatedPayload,
@@ -30,6 +29,7 @@ from tidaltolabs.agent_protocol import (
 
 from tidaltolabs.agent_runtime.ports import ToolResultUpsertItem, TurnRunOutcome
 from tidaltolabs.agent_runtime.runner._audit_helper import build_turn_audit_record
+from tidaltolabs.agent_runtime.runner.config import SessionIdentity, SessionRunOptions
 from tidaltolabs.agent_runtime.runner.converters import (
     aclosing_iter,
     extract_paused_call_id,
@@ -48,46 +48,30 @@ class RunnerExecutionSession:
 
     def __init__(
         self,
-        *,
         runner: TurnRunner,
-        run_id: str,
-        conversation_uid: str,
-        user_id: str | int,
-        username: str,
-        mode: str,
-        principal: Any,
-        turn_input: TurnInput,
-        is_cancelled: Callable[[], Awaitable[bool]] | None,
-        before_step: BeforeStepCallback | None,
-        on_step_persisted: OnStepPersistedCallback | None,
-        llm: Any | None = None,
-        system_prompt_override: str | None = None,
-        system_prefix_override: str | None = None,
-        context_window: int | None = None,
-        micro_compact_trigger_tokens: int | None = None,
-        overflow_hard_limit_tokens: int | None = None,
-        fallback_since: datetime | None = None,
-        on_context_created: Callable[[AgentContext], Awaitable[None] | None] | None = None,
+        *,
+        identity: SessionIdentity,
+        options: SessionRunOptions,
     ) -> None:
         self._runner = runner
-        self._run_id = run_id
-        self._conversation_uid = conversation_uid
-        self._user_id = user_id
-        self._username = username
-        self._mode = mode
-        self._principal = principal
-        self._turn_input = turn_input
-        self._user_is_cancelled = is_cancelled
-        self._before_step = before_step
-        self._user_on_step_persisted = on_step_persisted
-        self._llm = llm
-        self._system_prompt_override = system_prompt_override
-        self._system_prefix_override = system_prefix_override
-        self._context_window = context_window
-        self._micro_compact_trigger_tokens = micro_compact_trigger_tokens
-        self._overflow_hard_limit_tokens = overflow_hard_limit_tokens
-        self._fallback_since = fallback_since
-        self._user_on_context_created = on_context_created
+        self._run_id = identity.run_id
+        self._conversation_uid = identity.conversation_uid
+        self._user_id = identity.user_id
+        self._username = identity.username
+        self._mode = identity.mode
+        self._principal = identity.principal
+        self._turn_input = options.turn_input
+        self._user_is_cancelled = options.is_cancelled
+        self._before_step = options.before_step
+        self._user_on_step_persisted = options.on_step_persisted
+        self._llm = options.llm
+        self._system_prompt_override = options.system_prompt_override
+        self._system_prefix_override = options.system_prefix_override
+        self._context_window = options.context_window
+        self._micro_compact_trigger_tokens = options.micro_compact_trigger_tokens
+        self._overflow_hard_limit_tokens = options.overflow_hard_limit_tokens
+        self._fallback_since = options.fallback_since
+        self._user_on_context_created = options.on_context_created
         self._ctx: AgentContext | None = None
 
         self._assistant_chunks: list[str] = []
@@ -106,9 +90,9 @@ class RunnerExecutionSession:
         self._final_snapshot: TurnSnapshot | None = None
         self._final_audit: TurnAuditRecord | None = None
         self._acc = TurnFrameAccumulator(
-            run_id=run_id,
-            conversation_uid=conversation_uid,
-            mode=mode,
+            run_id=identity.run_id,
+            conversation_uid=identity.conversation_uid,
+            mode=identity.mode,
         )
 
     async def _combined_is_cancelled(self) -> bool:

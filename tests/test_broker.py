@@ -16,6 +16,8 @@ from tidaltolabs.agent_protocol import (
 
 from tidaltolabs.agent_runtime import (
     InMemoryRunBroker,
+    RedisBrokerConfig,
+    RedisBrokerConnection,
     RedisStreamBroker,
     RunBusyError,
     RunNotFoundError,
@@ -179,7 +181,9 @@ async def test_inmemory_broker_cancel_and_shutdown() -> None:
 async def test_redis_stream_broker_resumption_cancel_and_fallback() -> None:
     """验证 RedisStreamBroker（Mock Redis 客户端）跨订阅者续流、Lua 解锁与无 Redis 自动降级。"""
     fake = _FakeAsyncRedis()
-    broker = RedisStreamBroker(redis_client=fake, poll_interval_seconds=0.01)
+    broker = RedisStreamBroker(
+        RedisBrokerConnection(redis_client=fake), config=RedisBrokerConfig(poll_interval_seconds=0.01)
+    )
     assert broker.is_using_fallback is False
 
     gate = asyncio.Event()
@@ -232,7 +236,7 @@ async def test_redis_stream_broker_resumption_cancel_and_fallback() -> None:
     assert await broker.is_cancelled(rid_c) is True
 
     # 测试无 Redis 凭据时自动降级到 InMemoryRunBroker
-    fallback_broker = RedisStreamBroker(auto_fallback=True)
+    fallback_broker = RedisStreamBroker(config=RedisBrokerConfig(auto_fallback=True))
     assert fallback_broker.is_using_fallback is True
 
     async def ok_runner(run_id: str) -> AsyncIterator[SseEventFrame]:
@@ -273,10 +277,8 @@ async def test_v03_subscribe_sse_heartbeat_xread_and_deferred_conv_uid() -> None
     pub_redis = _XreadFakeRedis()
     sub_redis = pub_redis
     broker = RedisStreamBroker(
-        redis_provider=lambda: pub_redis,
-        sub_redis_provider=lambda: sub_redis,
-        xread_block_ms=50,
-        heartbeat_interval_seconds=0.02,
+        RedisBrokerConnection(redis_provider=lambda: pub_redis, sub_redis_provider=lambda: sub_redis),
+        config=RedisBrokerConfig(xread_block_ms=50, heartbeat_interval_seconds=0.02),
     )
 
     gate = asyncio.Event()
@@ -334,10 +336,8 @@ async def test_m21_lazy_provider_no_lockin_metadata_ttl_and_owner_cancel() -> No
         return state_box["redis"]
 
     broker = RedisStreamBroker(
-        redis_provider=async_provider,
-        sub_redis_provider=async_provider,
-        ttl_provider=lambda: int(state_box["ttl"]),
-        auto_fallback=True,
+        RedisBrokerConnection(redis_provider=async_provider, sub_redis_provider=async_provider),
+        config=RedisBrokerConfig(ttl_provider=lambda: int(state_box["ttl"]), auto_fallback=True),
     )
     # 构造期绝不急切求值锁死降级态
     assert broker.is_using_fallback is False

@@ -8,7 +8,7 @@ from typing import Any
 
 import httpx
 import pytest
-from tidaltolabs.agent_llm import LlmKitConfig, LlmRouter, ModelSpec, ProviderConfig, SlotBinding
+from tidaltolabs.agent_llm import LlmKitConfig, LlmRouter, ModelSpec, ProviderConfig, RouterOptions, SlotBinding
 from tidaltolabs.agent_protocol import CanonicalMessage
 
 
@@ -40,7 +40,7 @@ def make_mock_llm(
         },
         slots={slot: SlotBinding(slot=slot, kind="chat", primary=model_id)},
     )
-    return LlmRouter(cfg, http_client=httpx.AsyncClient(transport=httpx.MockTransport(handler)))
+    return LlmRouter(cfg, options=RouterOptions(http_client=httpx.AsyncClient(transport=httpx.MockTransport(handler))))
 
 
 class MinimalHistoryOnly:

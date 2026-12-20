@@ -21,9 +21,13 @@ from tidaltolabs.agent_runtime import ConversationAccessError, ScheduledJobRecor
 
 from tidaltolabs.agent_runtime_sqlalchemy import (
     BoundSessionProvider,
+    EmbeddedAuditOptions,
+    EmbeddedAuditTableSpec,
     EmbeddedJsonAuditStore,
     MappedSqlConversationStore,
     MessageCodecAdapter,
+    MessageCodecTableSpec,
+    MessageRowCodec,
     SqlAlchemyStoreSuite,
     TableMappingSpec,
 )
@@ -192,22 +196,24 @@ async def test_postgres_concurrent_append_messages_advisory_lock_and_utc() -> No
     async with _pg_infra_env() as (_engine, sf, suite, _outer_tbl, msg_tbl, _m_conv_tbl, _prefix, now):
         codec = MessageCodecAdapter(
             sf,
-            table=msg_tbl,
-            row_to_message=lambda r: CanonicalMessage(
-                id=str(r["id"]),
-                role=r["role"],
-                blocks=[TextBlock(text=str(r["content"]))],
-                metadata={"seq": r["seq"]},
+            MessageCodecTableSpec(table=msg_tbl),
+            MessageRowCodec(
+                row_to_message=lambda r: CanonicalMessage(
+                    id=str(r["id"]),
+                    role=r["role"],
+                    blocks=[TextBlock(text=str(r["content"]))],
+                    metadata={"seq": r["seq"]},
+                ),
+                message_to_row_values=lambda cid, m, seq: {
+                    "conversation_uid": cid,
+                    "seq": seq,
+                    "role": m.role,
+                    "content": m.plain_text(),
+                    "evidence": {"seed": seq},
+                    "aware_ts": now,
+                    "naive_ts": now.replace(tzinfo=None),
+                },
             ),
-            message_to_row_values=lambda cid, m, seq: {
-                "conversation_uid": cid,
-                "seq": seq,
-                "role": m.role,
-                "content": m.plain_text(),
-                "evidence": {"seed": seq},
-                "aware_ts": now,
-                "naive_ts": now.replace(tzinfo=None),
-            },
         )
         await asyncio.gather(
             *[
@@ -308,13 +314,15 @@ async def test_postgres_embedded_jsonb_for_update_pushdown_and_typeof_guard() ->
             )
         emb = EmbeddedJsonAuditStore(
             sf,
-            table=msg_tbl,
-            run_id_column="conversation_uid",
-            conversation_uid_column=None,
-            user_id_column=None,
-            mode_column=None,
-            created_at_column="aware_ts",
-            before_write_json=lambda b: dict(b),
+            EmbeddedAuditTableSpec(
+                table=msg_tbl,
+                run_id_column="conversation_uid",
+                conversation_uid_column=None,
+                user_id_column=None,
+                mode_column=None,
+                created_at_column="aware_ts",
+            ),
+            options=EmbeddedAuditOptions(before_write_json=lambda b: dict(b)),
         )
         await asyncio.gather(
             emb.record_turn_audit(
@@ -344,13 +352,15 @@ async def test_postgres_embedded_jsonb_for_update_pushdown_and_typeof_guard() ->
         # jsonb_typeof 脏数据防护 + 含双引号 nested_key
         emb_quote = EmbeddedJsonAuditStore(
             sf,
-            table=msg_tbl,
-            nested_key='a"b',
-            run_id_column="conversation_uid",
-            conversation_uid_column=None,
-            user_id_column=None,
-            mode_column=None,
-            created_at_column="aware_ts",
+            EmbeddedAuditTableSpec(
+                table=msg_tbl,
+                nested_key='a"b',
+                run_id_column="conversation_uid",
+                conversation_uid_column=None,
+                user_id_column=None,
+                mode_column=None,
+                created_at_column="aware_ts",
+            ),
         )
         clean_rows = await emb_quote.list_turn_audits(limit=20)
         assert [r.run_id for r in clean_rows] == ["pg_quote_ok"]
@@ -434,10 +444,7 @@ async def test_postgres_embedded_json_variant_and_type_decorator_jsonb_typeof() 
         for tbl in (tbl_variant, tbl_wrapped):
             emb = EmbeddedJsonAuditStore(
                 engine,
-                table=tbl,
-                conversation_uid_column=None,
-                user_id_column=None,
-                mode_column=None,
+                EmbeddedAuditTableSpec(table=tbl, conversation_uid_column=None, user_id_column=None, mode_column=None),
             )
             found = await emb.list_turn_audits(user_id="u1", mode="default", status="succeeded", limit=10)
             assert [r.run_id for r in found] == ["r_ok"]

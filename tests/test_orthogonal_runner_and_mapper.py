@@ -29,6 +29,7 @@ from tidaltolabs.agent_llm import (
     LlmRouter,
     ModelSpec,
     ProviderConfig,
+    RouterOptions,
     SlotBinding,
 )
 from tidaltolabs.agent_protocol import (
@@ -52,7 +53,9 @@ from tidaltolabs.agent_runtime import (
     PreparedTurn,
     TurnLifecycleCoordinator,
     TurnLoadRequest,
+    TurnPorts,
     TurnRunner,
+    TurnRunnerConfig,
     map_finish_reason,
     record_tool_audits_batch,
     to_protocol_chart,
@@ -98,7 +101,7 @@ def _build_llm(scripted_steps: list[list[dict[str, object]]]) -> LlmRouter:
             "chat.compactor": SlotBinding(slot="chat.compactor", kind="chat", primary="p/chat"),
         },
     )
-    return LlmRouter(cfg, http_client=http)
+    return LlmRouter(cfg, options=RouterOptions(http_client=http))
 
 
 class _InMemoryPairingStore:
@@ -238,7 +241,9 @@ async def test_turn_runner_inband_execution_without_broker() -> None:
 
     history = InMemoryConversationStore()
     audits = InMemoryAuditStore()
-    runner = TurnRunner(app=app, history=history, audits=audits, auto_compact_history=False)
+    runner = TurnRunner(
+        app=app, ports=TurnPorts(history=history, audits=audits), config=TurnRunnerConfig(auto_compact_history=False)
+    )
 
     async_consumed: list[SseEventFrame] = []
 
@@ -334,11 +339,8 @@ async def test_turn_runner_pairing_and_empty_reply_fallback() -> None:
 
     runner = TurnRunner(
         app=app,
-        history=store,
-        pairing_port=store,
-        empty_reply_fallback=store,
-        auto_compact_history=False,
-        default_empty_reply="兜底提示文案",
+        ports=TurnPorts(history=store, pairing_port=store, empty_reply_fallback=store),
+        config=TurnRunnerConfig(auto_compact_history=False, default_empty_reply="兜底提示文案"),
     )
     pause_outcome = await runner.run_turn(
         TurnLoadRequest(conversation_uid="conv_hitl", message="run both", user_id="u1", mode="im_hitl")
@@ -359,10 +361,8 @@ async def test_turn_runner_pairing_and_empty_reply_fallback() -> None:
     store.fallback_reply_to_return = "历史最后一段纯正文"
     runner2 = TurnRunner(
         app=app2,
-        history=store,
-        empty_reply_fallback=store,
-        auto_compact_history=False,
-        default_empty_reply="固定兜底",
+        ports=TurnPorts(history=store, empty_reply_fallback=store),
+        config=TurnRunnerConfig(auto_compact_history=False, default_empty_reply="固定兜底"),
     )
     fb_outcome = await runner2.run_turn(
         TurnLoadRequest(conversation_uid="conv_fb", message="go", user_id="u1", mode="m2")
@@ -489,12 +489,8 @@ async def test_cooperative_cancellation_skips_empty_fallback_and_compaction() ->
     tracker = _CompactionTracker()
     runner = TurnRunner(
         app=app,
-        history=history,
-        audits=audits,
-        summary_port=tracker,
-        empty_reply_fallback=fallback,
-        default_empty_reply="默认兜底文案",
-        auto_compact_history=True,
+        ports=TurnPorts(history=history, audits=audits, summary_port=tracker, empty_reply_fallback=fallback),
+        config=TurnRunnerConfig(default_empty_reply="默认兜底文案", auto_compact_history=True),
     )
     scheduled_runs: list[str] = []
     runner.schedule_compaction = lambda **kw: scheduled_runs.append(str(kw.get("run_id")))  # type: ignore[method-assign]
@@ -535,7 +531,9 @@ async def test_frame_consumer_exception_early_exit_flushes_audit_via_aclosing() 
 
     history = InMemoryConversationStore()
     audits = InMemoryAuditStore()
-    runner = TurnRunner(app=app, history=history, audits=audits, auto_compact_history=False)
+    runner = TurnRunner(
+        app=app, ports=TurnPorts(history=history, audits=audits), config=TurnRunnerConfig(auto_compact_history=False)
+    )
 
     def _boom_consumer(frame: SseEventFrame) -> None:
         if frame.event == "content_delta":
@@ -611,8 +609,8 @@ async def test_extract_paused_call_id_reused_fallback_snapshot_and_coordinator_p
     coord = TurnLifecycleCoordinator(
         app=app,
         broker=broker,
-        history=history,
-        paused_sibling_placeholder="custom-placeholder",
+        ports=TurnPorts(history=history),
+        config=TurnRunnerConfig(paused_sibling_placeholder="custom-placeholder"),
     )
     assert coord.runner.paused_sibling_placeholder == "custom-placeholder"
     coord.auto_compact_history = False
@@ -651,11 +649,8 @@ async def test_extract_paused_call_id_reused_fallback_snapshot_and_coordinator_p
     app.run_turn = _step_then_max_steps_stream  # type: ignore[method-assign]
     runner = TurnRunner(
         app=app,
-        history=history,
-        audits=audits,
-        empty_reply_fallback=_SimpleFallback(),
-        auto_compact_history=False,
-        persist_empty_deliverable_assistant=True,
+        ports=TurnPorts(history=history, audits=audits, empty_reply_fallback=_SimpleFallback()),
+        config=TurnRunnerConfig(auto_compact_history=False, persist_empty_deliverable_assistant=True),
     )
     outcome = await runner.run_turn(
         TurnLoadRequest(conversation_uid="conv_reused_steps", message="go", user_id="u1", mode="im")
@@ -670,10 +665,8 @@ async def test_extract_paused_call_id_reused_fallback_snapshot_and_coordinator_p
     # 默认 persist_empty_deliverable_assistant=False 下（IM/C7 宿主）不应追加空 blocks=[] assistant 行
     runner_c7 = TurnRunner(
         app=app,
-        history=history,
-        audits=audits,
-        empty_reply_fallback=_SimpleFallback(),
-        auto_compact_history=False,
+        ports=TurnPorts(history=history, audits=audits, empty_reply_fallback=_SimpleFallback()),
+        config=TurnRunnerConfig(auto_compact_history=False),
     )
     outcome_c7 = await runner_c7.run_turn(
         TurnLoadRequest(conversation_uid="conv_reused_c7_no_empty", message="go", user_id="u1", mode="im")
@@ -688,7 +681,9 @@ async def test_extract_paused_call_id_reused_fallback_snapshot_and_coordinator_p
     llm2 = _build_llm([[{"choices": [{"index": 0, "delta": {"content": "ok"}, "finish_reason": "stop"}]}]])
     app2 = AgentRuntimeApp(llm=llm2)
     app2.register_mode(ModeSpec(name="im", system_prompt="sys", model_slots={"main": "chat.main"}))
-    runner2 = TurnRunner(app=app2, history=history, audits=audits, auto_compact_history=False)
+    runner2 = TurnRunner(
+        app=app2, ports=TurnPorts(history=history, audits=audits), config=TurnRunnerConfig(auto_compact_history=False)
+    )
 
     captured_meta_prefix: list[Any] = []
     captured_ctx_prefix: list[Any] = []
@@ -782,9 +777,8 @@ async def test_turn_runner_clears_paused_call_id_on_call_llm_phase() -> None:
     app.run_turn = _scripted_frames  # type: ignore[method-assign]
     runner = TurnRunner(
         app=app,
-        history=InMemoryConversationStore(),
-        pairing_port=_RecordingPairingPort(),
-        auto_compact_history=False,
+        ports=TurnPorts(history=InMemoryConversationStore(), pairing_port=_RecordingPairingPort()),
+        config=TurnRunnerConfig(auto_compact_history=False),
     )
     outcome = await runner.run_turn(
         TurnLoadRequest(conversation_uid="conv_call_llm_reset", message="go", user_id="u1", mode="im")
@@ -822,14 +816,12 @@ async def test_turn_runner_b11_per_turn_llm_budget_metadata_refused_and_fallback
     override_cfg = LlmKitConfig(
         providers={"p": ProviderConfig(id="p", base_url="https://api.local/v1")},
         models={
-            "p/m": ModelSpec(
-                id="p/m", provider="p", model_name="per-turn-model", kind="chat", api="openai-completions"
-            )
+            "p/m": ModelSpec(id="p/m", provider="p", model_name="per-turn-model", kind="chat", api="openai-completions")
         },
         slots={"chat.main": SlotBinding(slot="chat.main", kind="chat", primary="p/m")},
     )
     override_hc = httpx.AsyncClient(transport=httpx.MockTransport(_override_handler))
-    override_llm = LlmRouter(override_cfg, http_client=override_hc)
+    override_llm = LlmRouter(override_cfg, options=RouterOptions(http_client=override_hc))
 
     app = AgentRuntimeApp(llm=default_llm)
     app.register_mode(ModeSpec(name="im", system_prompt="DEFAULT_SYS", model_slots={"main": "chat.main"}))
@@ -848,10 +840,8 @@ async def test_turn_runner_b11_per_turn_llm_budget_metadata_refused_and_fallback
     history = InMemoryConversationStore()
     runner = TurnRunner(
         app=app,
-        history=history,
-        context_loader=_DynamicLoader(),
-        auto_compact_history=False,
-        persist_final_assistant=False,
+        ports=TurnPorts(history=history, context_loader=_DynamicLoader()),
+        config=TurnRunnerConfig(auto_compact_history=False, persist_final_assistant=False),
     )
 
     seen_created_ctx: list[Any] = []
@@ -899,9 +889,7 @@ async def test_turn_runner_b11_per_turn_llm_budget_metadata_refused_and_fallback
     def _pos_only_stub(llm: Any, /, context_window: int | None = None) -> None:
         _ = (llm, context_window)
 
-    assert _filter_optional_kwargs(_pos_only_stub, {"llm": "x", "context_window": 100}) == {
-        "context_window": 100
-    }
+    assert _filter_optional_kwargs(_pos_only_stub, {"llm": "x", "context_window": 100}) == {"context_window": 100}
     # persist_final_assistant=False 时不再向 CanonicalHistory 追加终版 assistant 消息
     assert not any(m.role == "assistant" for m in await history.get_recent_messages("conv_b11_1", limit=10))
 
@@ -933,10 +921,8 @@ async def test_turn_runner_b11_per_turn_llm_budget_metadata_refused_and_fallback
 
     refuse_runner = TurnRunner(
         app=refuse_app,
-        history=history,
-        empty_reply_fallback=_FallbackRecorder(),
-        default_empty_reply="通用兜底",
-        auto_compact_history=False,
+        ports=TurnPorts(history=history, empty_reply_fallback=_FallbackRecorder()),
+        config=TurnRunnerConfig(default_empty_reply="通用兜底", auto_compact_history=False),
     )
     refuse_outcome = await refuse_runner.run_turn(
         TurnLoadRequest(conversation_uid="conv_b11_refuse", message="禁止内容", user_id="u1", mode="im")
@@ -958,9 +944,8 @@ async def test_turn_runner_b11_per_turn_llm_budget_metadata_refused_and_fallback
     refuse_app2.run_turn = _empty_done  # type: ignore[method-assign]
     fb_runner = TurnRunner(
         app=refuse_app2,
-        history=history,
-        empty_reply_fallback=_FallbackRecorder(),
-        auto_compact_history=False,
+        ports=TurnPorts(history=history, empty_reply_fallback=_FallbackRecorder()),
+        config=TurnRunnerConfig(auto_compact_history=False),
     )
     fb_outcome = await fb_runner.run_turn(
         TurnLoadRequest(
@@ -1011,7 +996,7 @@ async def test_b12_runner_guard_prefix_and_async_context_hook() -> None:
             },
             slots={"chat.main": SlotBinding(slot="chat.main", kind="chat", primary="p/m")},
         ),
-        http_client=per_turn_hc,
+        options=RouterOptions(http_client=per_turn_hc),
     )
 
     class _AppendGuardHook:
@@ -1038,7 +1023,11 @@ async def test_b12_runner_guard_prefix_and_async_context_hook() -> None:
         await asyncio.sleep(0)
         ctx_hooks_seen.append(ctx.run_id)
 
-    runner = TurnRunner(app=app_no_llm, context_loader=_HostPrefixLoader(), auto_compact_history=False)
+    runner = TurnRunner(
+        app=app_no_llm,
+        ports=TurnPorts(context_loader=_HostPrefixLoader()),
+        config=TurnRunnerConfig(auto_compact_history=False),
+    )
     try:
         outcome = await runner.run_turn(
             TurnLoadRequest(conversation_uid="conv_b12_guard", message="hello", user_id="u1", mode="im"),
@@ -1116,10 +1105,8 @@ async def test_b12_runner_pairing_dedupe_and_default_empty_reply() -> None:
     dedupe_history = InMemoryConversationStore()
     dedupe_runner = TurnRunner(
         app=fake_app,
-        history=dedupe_history,
-        pairing_port=_PairingPort(),
-        dedupe_paired_tool_results=True,
-        auto_compact_history=False,
+        ports=TurnPorts(history=dedupe_history, pairing_port=_PairingPort()),
+        config=TurnRunnerConfig(dedupe_paired_tool_results=True, auto_compact_history=False),
     )
 
     async def _on_step(msgs: Sequence[LlmMessage], kind: str) -> None:
@@ -1134,9 +1121,8 @@ async def test_b12_runner_pairing_dedupe_and_default_empty_reply() -> None:
     empty_app.run_turn = _empty_stream  # type: ignore[method-assign]
     empty_runner = TurnRunner(
         app=empty_app,
-        history=dedupe_history,
-        default_empty_reply="默认兜底",
-        auto_compact_history=False,
+        ports=TurnPorts(history=dedupe_history),
+        config=TurnRunnerConfig(default_empty_reply="默认兜底", auto_compact_history=False),
     )
 
     try:
@@ -1172,7 +1158,9 @@ async def test_b12_runner_timeout_deadline_and_user_cancel() -> None:
     slow_app = AgentRuntimeApp(llm=None)
     slow_app.register_mode(ModeSpec(name="im", system_prompt="sys", model_slots={"main": "chat.main"}))
     slow_app.run_turn = _slow_stream  # type: ignore[method-assign]
-    timeout_runner = TurnRunner(app=slow_app, history=history, auto_compact_history=False)
+    timeout_runner = TurnRunner(
+        app=slow_app, ports=TurnPorts(history=history), config=TurnRunnerConfig(auto_compact_history=False)
+    )
 
     async def _fast_delta_stream(*_args: Any, **_kwargs: Any) -> AsyncIterator[SseEventFrame]:
         yield EventToFrameMapper().content_delta("partial")
@@ -1182,7 +1170,9 @@ async def test_b12_runner_timeout_deadline_and_user_cancel() -> None:
     hang_app = AgentRuntimeApp(llm=None)
     hang_app.register_mode(ModeSpec(name="im", system_prompt="sys", model_slots={"main": "chat.main"}))
     hang_app.run_turn = _fast_delta_stream  # type: ignore[method-assign]
-    hang_runner = TurnRunner(app=hang_app, history=history, auto_compact_history=False)
+    hang_runner = TurnRunner(
+        app=hang_app, ports=TurnPorts(history=history), config=TurnRunnerConfig(auto_compact_history=False)
+    )
 
     async def _slow_consumer(_frame: SseEventFrame) -> None:
         await asyncio.sleep(0.5)
@@ -1197,9 +1187,8 @@ async def test_b12_runner_timeout_deadline_and_user_cancel() -> None:
     prep_audits = InMemoryAuditStore()
     prep_timeout_runner = TurnRunner(
         app=slow_app,
-        context_loader=_SlowLoader(),
-        audits=prep_audits,
-        auto_compact_history=False,
+        ports=TurnPorts(context_loader=_SlowLoader(), audits=prep_audits),
+        config=TurnRunnerConfig(auto_compact_history=False),
     )
 
     # 对比验证：用户主动取消时 cancelled=True 但 timed_out=False
@@ -1213,7 +1202,9 @@ async def test_b12_runner_timeout_deadline_and_user_cancel() -> None:
     cancel_app = AgentRuntimeApp(llm=None)
     cancel_app.register_mode(ModeSpec(name="im", system_prompt="sys", model_slots={"main": "chat.main"}))
     cancel_app.run_turn = _cancellable_stream  # type: ignore[method-assign]
-    cancel_runner = TurnRunner(app=cancel_app, history=history, auto_compact_history=False)
+    cancel_runner = TurnRunner(
+        app=cancel_app, ports=TurnPorts(history=history), config=TurnRunnerConfig(auto_compact_history=False)
+    )
 
     try:
         to_outcome = await timeout_runner.run_turn(
@@ -1390,7 +1381,9 @@ async def test_testing_contract_helpers_for_microkernel_ports() -> None:
 
     loader_app = AgentRuntimeApp(llm=None)
     loader_app.register_mode(ModeSpec(name="im", system_prompt="sys", model_slots={"main": "chat.main"}))
-    runner = TurnRunner(app=loader_app, history=fb_store, auto_compact_history=False)
+    runner = TurnRunner(
+        app=loader_app, ports=TurnPorts(history=fb_store), config=TurnRunnerConfig(auto_compact_history=False)
+    )
     assert runner.context_loader is not None
     req = TurnLoadRequest(
         conversation_uid="conv_loader_rc1",
@@ -1484,25 +1477,34 @@ async def test_turn_runner_batch_upsert_tool_results_and_contract() -> None:
 
     app = AgentRuntimeApp(llm=None)
     app.register_mode(ModeSpec(name="im", system_prompt="sys", model_slots={"main": "chat.main"}))
-    runner = TurnRunner(app=app, history=batch_store, pairing_port=batch_store, auto_compact_history=False)
+    runner = TurnRunner(
+        app=app,
+        ports=TurnPorts(history=batch_store, pairing_port=batch_store),
+        config=TurnRunnerConfig(auto_compact_history=False),
+    )
     from tidaltolabs.agent_core import TurnInput
 
+    from tidaltolabs.agent_runtime.runner.config import SessionIdentity, SessionRunOptions
     from tidaltolabs.agent_runtime.runner.session import (
         RunnerExecutionSession as _RunnerExecutionSession,
     )
 
     sess = _RunnerExecutionSession(
-        runner=runner,
-        run_id="r_batch",
-        conversation_uid="conv_batch_runner",
-        user_id="u1",
-        username="u1",
-        mode="im",
-        principal="u1",
-        turn_input=TurnInput(message="hi", mode="im"),
-        is_cancelled=None,
-        before_step=None,
-        on_step_persisted=None,
+        runner,
+        identity=SessionIdentity(
+            run_id="r_batch",
+            conversation_uid="conv_batch_runner",
+            user_id="u1",
+            username="u1",
+            mode="im",
+            principal="u1",
+        ),
+        options=SessionRunOptions(
+            turn_input=TurnInput(message="hi", mode="im"),
+            is_cancelled=None,
+            before_step=None,
+            on_step_persisted=None,
+        ),
     )
     await sess._combined_on_step_persisted(
         [
@@ -1618,12 +1620,13 @@ async def test_turn_runner_parallel_tools_batch_upsert_end_to_end() -> None:
 
     runner = TurnRunner(
         app=app,
-        history=store,
-        pairing_port=store,
-        persist_intermediate_steps=False,
-        persist_final_assistant=False,
-        dedupe_paired_tool_results=True,
-        auto_compact_history=False,
+        ports=TurnPorts(history=store, pairing_port=store),
+        config=TurnRunnerConfig(
+            persist_intermediate_steps=False,
+            persist_final_assistant=False,
+            dedupe_paired_tool_results=True,
+            auto_compact_history=False,
+        ),
     )
     from tidaltolabs.agent_runtime.ports import TurnLoadRequest
 

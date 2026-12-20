@@ -2,11 +2,15 @@
 
 from tidaltolabs.agent_runtime_sqlalchemy.adapters import (
     CompositeAuditStore,
+    EmbeddedAuditOptions,
+    EmbeddedAuditTableSpec,
     EmbeddedJsonAuditStore,
     MappedSqlConversationStore,
     MappedSqlTaskLedgerStore,
     MappedSqlToolAuditStore,
     MessageCodecAdapter,
+    MessageCodecTableSpec,
+    MessageRowCodec,
     ParentJoinSpec,
     TableMappingSpec,
 )
@@ -44,7 +48,7 @@ from tidaltolabs.agent_runtime_sqlalchemy.tables import (
     validate_table_prefix,
 )
 
-__version__ = "1.1.0rc1"
+__version__ = "1.1.0rc2"
 
 __all__ = [
     "__version__",
@@ -55,12 +59,16 @@ __all__ = [
     "BoundSessionProvider",
     "CompositeAuditStore",
     "DbExecutor",
+    "EmbeddedAuditOptions",
+    "EmbeddedAuditTableSpec",
     "EmbeddedJsonAuditStore",
     "EngineSessionProvider",
     "MappedSqlConversationStore",
     "MappedSqlTaskLedgerStore",
     "MappedSqlToolAuditStore",
     "MessageCodecAdapter",
+    "MessageCodecTableSpec",
+    "MessageRowCodec",
     "ParentJoinSpec",
     "SessionFactoryProvider",
     "SessionProvider",

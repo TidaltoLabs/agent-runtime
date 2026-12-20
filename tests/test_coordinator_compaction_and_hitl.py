@@ -19,10 +19,11 @@ from tidaltolabs.agent_core import (
     CoreError,
     ModeSpec,
 )
-from tidaltolabs.agent_llm import LlmKitConfig, LlmRouter, ModelSpec, ProviderConfig, SlotBinding
+from tidaltolabs.agent_llm import LlmKitConfig, LlmRouter, ModelSpec, ProviderConfig, RouterOptions, SlotBinding
 from tidaltolabs.agent_protocol import CanonicalMessage, SseEventFrame
 
 from tidaltolabs.agent_runtime import (
+    AsyncJobConfig,
     AsyncJobManager,
     HitlDraft,
     InMemoryArtifactStore,
@@ -33,6 +34,8 @@ from tidaltolabs.agent_runtime import (
     InMemoryTaskLedgerStore,
     RedisHitlDraftStore,
     TurnLifecycleCoordinator,
+    TurnPorts,
+    TurnRunnerConfig,
     TurnTimeoutError,
     __version__,
     compute_next_cron_run,
@@ -91,7 +94,7 @@ def _build_llm(*, compactor_reply: str = "历史摘要：用户咨询了网关�
             "chat.compactor": SlotBinding(slot="chat.compactor", kind="chat", primary="mock/chat-m"),
         },
     )
-    return LlmRouter(cfg, http_client=httpx.AsyncClient(transport=transport))
+    return LlmRouter(cfg, options=RouterOptions(http_client=httpx.AsyncClient(transport=transport)))
 
 
 class _MinimalHistoryOnly:
@@ -126,7 +129,7 @@ class _MinimalHistoryOnly:
 
 async def test_minimal_turn_lifecycle_coordinator_and_frame_transform() -> None:
     """验证 TurnLifecycleCoordinator 仅凭最小 TurnHistoryPort 即可运行，并支持 FrameTransform 与流直读。"""
-    assert __version__ == "1.1.0rc1"
+    assert __version__ == "1.1.0rc2"
     llm = _build_llm()
     app = AgentRuntimeApp(llm=llm)
     app.register_mode(ModeSpec(name="default", system_prompt="sys"))
@@ -141,9 +144,8 @@ async def test_minimal_turn_lifecycle_coordinator_and_frame_transform() -> None:
     coord = TurnLifecycleCoordinator(
         app=app,
         broker=InMemoryRunBroker(),
-        history=history,
-        frame_transform=_transform,
-        auto_compact_history=False,
+        ports=TurnPorts(history=history),
+        config=TurnRunnerConfig(frame_transform=_transform, auto_compact_history=False),
     )
     cid, rid = await coord.start_turn(
         conversation_uid="conv_min",
@@ -197,8 +199,7 @@ async def test_async_job_manager_credential_provider_and_task_event_listener(tmp
         task_ledger=InMemoryTaskLedgerStore(),
         artifacts=InMemoryArtifactStore(),
         conversations=InMemoryConversationStore(),
-        credential_provider=_CredProvider(),
-        task_event_listener=_listener,
+        config=AsyncJobConfig(credential_provider=_CredProvider(), task_event_listener=_listener),
     )
     ctx = app.create_context(user_id="u_c", username="u_c", conversation_uid="conv_cred")
     rec = await mgr.submit(handler=_JobHandler(), task_type="cred_job", title="t", payload={}, ctx=ctx)
@@ -295,9 +296,8 @@ async def test_session_service_auto_compacts_history_into_rolling_summary() -> N
     coord = TurnLifecycleCoordinator(
         app=app,
         broker=InMemoryRunBroker(),
-        history=convs,
-        auto_compact_history=True,
-        compactor_slot="chat.compactor",
+        ports=TurnPorts(history=convs),
+        config=TurnRunnerConfig(auto_compact_history=True, compactor_slot="chat.compactor"),
     )
 
     for idx in range(2):
@@ -330,8 +330,8 @@ async def test_session_service_passthrough_callbacks_and_cancel() -> None:
     coord = TurnLifecycleCoordinator(
         app=app,
         broker=InMemoryRunBroker(),
-        history=InMemoryConversationStore(),
-        auto_compact_history=False,
+        ports=TurnPorts(history=InMemoryConversationStore()),
+        config=TurnRunnerConfig(auto_compact_history=False),
     )
 
     seen_before: list[int] = []
@@ -394,9 +394,8 @@ async def test_coordinator_start_turn_timeout_and_typed_on_context_created() -> 
     coord = TurnLifecycleCoordinator(
         app=app,
         broker=broker,
-        history=convs,
-        audits=audits,
-        auto_compact_history=False,
+        ports=TurnPorts(history=convs, audits=audits),
+        config=TurnRunnerConfig(auto_compact_history=False),
     )
 
     seen_ctx: list[AgentContext] = []
@@ -432,10 +431,8 @@ async def test_coordinator_start_turn_timeout_and_typed_on_context_created() -> 
     coord_prep = TurnLifecycleCoordinator(
         app=app,
         broker=broker,
-        history=convs,
-        audits=audits,
-        context_loader=_SlowPrepareLoader(),
-        auto_compact_history=False,
+        ports=TurnPorts(history=convs, audits=audits, context_loader=_SlowPrepareLoader()),
+        config=TurnRunnerConfig(auto_compact_history=False),
     )
     with pytest.raises(TurnTimeoutError) as exc_info:
         await coord_prep.start_turn(

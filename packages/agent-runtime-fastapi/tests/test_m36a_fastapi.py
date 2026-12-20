@@ -27,6 +27,8 @@ from tidaltolabs.agent_runtime import (
     RunAccessError,
     RunStreamGapError,
     TurnLifecycleCoordinator,
+    TurnPorts,
+    TurnRunnerConfig,
 )
 
 from tidaltolabs.agent_runtime_fastapi import RequestUser, create_fastapi_router
@@ -53,7 +55,10 @@ async def _build_app(
     artifacts = InMemoryArtifactStore()
     broker = InMemoryRunBroker()
     coord = TurnLifecycleCoordinator(
-        broker=broker, app=app_core, history=convs, audits=audits, auto_compact_history=False
+        broker=broker,
+        app=app_core,
+        ports=TurnPorts(history=convs, audits=audits),
+        config=TurnRunnerConfig(auto_compact_history=False),
     )
 
     def _resolver(req: Request) -> RequestUser:
@@ -280,8 +285,8 @@ async def test_p0g_conversation_cursor_pagination_and_capabilities() -> None:
     coord2 = TurnLifecycleCoordinator(
         broker=broker2,
         app=app_core,
-        history=_PureHistory(),
-        auto_compact_history=False,
+        ports=TurnPorts(history=_PureHistory()),
+        config=TurnRunnerConfig(auto_compact_history=False),
     )
     api_stateless = FastAPI()
     api_stateless.include_router(create_fastapi_router(coord2, allow_anonymous=True))

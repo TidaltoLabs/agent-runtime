@@ -18,23 +18,17 @@ from tidaltolabs.agent_core import (
 from tidaltolabs.agent_core.state import BeforeStepCallback, OnStepPersistedCallback
 from tidaltolabs.agent_protocol import DonePayload, SseEventFrame
 
-from tidaltolabs.agent_runtime.async_runner import AsyncJobManager
 from tidaltolabs.agent_runtime.broker import RunMeta, RunStreamBroker
 from tidaltolabs.agent_runtime.errors import TurnTimeoutError
 from tidaltolabs.agent_runtime.ports import (
-    AuditSink,
-    EmptyReplyFallbackPort,
     FrameTransform,
     PreparedTurn,
-    SummaryPort,
-    ToolResultPairingPort,
-    TurnContextLoader,
-    TurnHistoryPort,
     TurnLoadRequest,
 )
 from tidaltolabs.agent_runtime.runner import (
-    DEFAULT_PERSIST_EMPTY_DELIVERABLE_ASSISTANT,
+    TurnPorts,
     TurnRunner,
+    TurnRunnerConfig,
     canonical_to_history_dicts,
     llm_messages_to_canonical,
     stringify_principal,
@@ -78,26 +72,13 @@ class TurnLifecycleCoordinator:
         broker: RunStreamBroker,
         runner: TurnRunner | None = None,
         app: AgentRuntimeApp | None = None,
-        history: TurnHistoryPort | None = None,
-        summary_port: SummaryPort | None = None,
-        audits: AuditSink | None = None,
-        jobs: AsyncJobManager | None = None,
-        frame_transform: FrameTransform | None = None,
-        history_limit: int = 40,
-        auto_compact_history: bool = True,
-        compactor_slot: str = "chat.compactor",
-        persist_intermediate_steps: bool = True,
-        persist_final_assistant: bool = True,
-        persist_empty_deliverable_assistant: bool = DEFAULT_PERSIST_EMPTY_DELIVERABLE_ASSISTANT,
-        dedupe_paired_tool_results: bool = True,
-        context_loader: TurnContextLoader | None = None,
-        pairing_port: ToolResultPairingPort | None = None,
-        empty_reply_fallback: EmptyReplyFallbackPort | None = None,
-        default_empty_reply: str | None = None,
-        paused_sibling_placeholder: str = "（该工具调用因人工确认暂停暂未执行。）",
+        ports: TurnPorts | None = None,
+        config: TurnRunnerConfig | None = None,
     ) -> None:
         self.broker = broker
         if runner is not None:
+            if app is not None or ports is not None or config is not None:
+                raise ValueError("同时传入 runner 与 app/ports/config 会产生歧义，请二选一。")
             self.runner = runner
             self.app = runner.app
             self.history = runner.history
@@ -105,32 +86,17 @@ class TurnLifecycleCoordinator:
             self.audits = runner.audits
             self.jobs = runner.jobs
         else:
-            if app is None or history is None:
-                raise ValueError("未注入 runner 时，必须同时提供 app 与 history。")
+            if app is None or ports is None or ports.history is None:
+                raise ValueError("未注入 runner 时，必须同时提供 app 与 ports（含 history）。")
             self.app = app
-            self.history = history
-            self.summary_port = summary_port
-            self.audits = audits
-            self.jobs = jobs
+            self.history = ports.history
+            self.summary_port = ports.summary_port
+            self.audits = ports.audits
+            self.jobs = ports.jobs
             self.runner = TurnRunner(
                 app=app,
-                history=history,
-                summary_port=summary_port,
-                context_loader=context_loader,
-                pairing_port=pairing_port,
-                empty_reply_fallback=empty_reply_fallback,
-                audits=audits,
-                jobs=jobs,
-                frame_transform=frame_transform,
-                history_limit=history_limit,
-                auto_compact_history=auto_compact_history,
-                compactor_slot=compactor_slot,
-                persist_intermediate_steps=persist_intermediate_steps,
-                persist_final_assistant=persist_final_assistant,
-                persist_empty_deliverable_assistant=persist_empty_deliverable_assistant,
-                dedupe_paired_tool_results=dedupe_paired_tool_results,
-                default_empty_reply=default_empty_reply,
-                paused_sibling_placeholder=paused_sibling_placeholder,
+                ports=ports,
+                config=config,
             )
 
     @property

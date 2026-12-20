@@ -42,17 +42,21 @@ from tidaltolabs.agent_runtime import (
 from tidaltolabs.agent_runtime.testing import (
     assert_tool_result_pairing_port_batch_contract,
     verify_conversation_store_contract,
+    verify_task_ledger_contract,
     verify_tool_result_pairing_contract,
 )
 
 from tidaltolabs.agent_runtime_sqlalchemy import (
     BoundSessionProvider,
+    EmbeddedAuditTableSpec,
     EmbeddedJsonAuditStore,
     EngineSessionProvider,
     MappedSqlConversationStore,
     MappedSqlTaskLedgerStore,
     MappedSqlToolAuditStore,
     MessageCodecAdapter,
+    MessageCodecTableSpec,
+    MessageRowCodec,
     ParentJoinSpec,
     SessionFactoryProvider,
     SqlAlchemyStoreSuite,
@@ -389,6 +393,25 @@ async def test_mapped_task_ledger_flat_artifact_uid_fail_closed_and_compat(
         Column("created_at", DateTime(timezone=True), nullable=False),
         Column("updated_at", DateTime(timezone=True), nullable=False),
     )
+    task_legacy_conv = Table(
+        "t_legacy_flat_conv",
+        md,
+        Column("id", Integer, primary_key=True, autoincrement=True),
+        Column("task_uid", String(64), unique=True, nullable=False),
+        Column("conversation_uid", String(64), nullable=True),
+        Column("task_type", String(32), nullable=False),
+        Column("title", String(128), nullable=False),
+        Column("status", String(32), nullable=False),
+        Column("owner_id", Integer, nullable=True),
+        Column("stage", String(32), nullable=True),
+        Column("progress_pct", Integer, nullable=False, default=0),
+        Column("storage_key", String(256), nullable=True),
+        Column("file_name", String(128), nullable=True),
+        Column("file_mime", String(64), nullable=True),
+        Column("file_size_bytes", Integer, nullable=True),
+        Column("created_at", DateTime(timezone=True), nullable=False),
+        Column("updated_at", DateTime(timezone=True), nullable=False),
+    )
     task_modern = Table(
         "t_modern_flat",
         md,
@@ -423,9 +446,7 @@ async def test_mapped_task_ledger_flat_artifact_uid_fail_closed_and_compat(
         strict_ledger = MappedSqlTaskLedgerStore(engine, TableMappingSpec(table=task_legacy, owner_codec=int))
         with pytest.raises(ValueError, match="artifact_uid"):
             await strict_ledger.create_task(
-                AsyncTaskRecord(
-                    task_uid="tsk_no_art_col", task_type="pdf", title="t", status="succeeded", artifact=art
-                )
+                AsyncTaskRecord(task_uid="tsk_no_art_col", task_type="pdf", title="t", status="succeeded", artifact=art)
             )
         await strict_ledger.create_task(
             AsyncTaskRecord(
@@ -468,6 +489,16 @@ async def test_mapped_task_ledger_flat_artifact_uid_fail_closed_and_compat(
         assert compat_row is not None and compat_row.artifact is not None
         assert compat_row.artifact.artifact_uid == "tsk_raw_legacy"
         assert any("artifact_uid" in rec.message for rec in caplog.records)
+
+        # 2b. 含 conversation_uid 的存量扁平表：check_artifact_uid=True 断言失败，关闭强校验后 100% 跑通契约套件
+        compat_conv_ledger = MappedSqlTaskLedgerStore(
+            engine,
+            TableMappingSpec(table=task_legacy_conv, owner_codec=int),
+            allow_legacy_task_uid_artifact_fallback=True,
+        )
+        with pytest.raises(AssertionError):
+            await verify_task_ledger_contract(compat_conv_ledger, owner_id="101")
+        await verify_task_ledger_contract(compat_conv_ledger, owner_id="101", check_artifact_uid=False)
 
         # 3. 现代扁平表在 create_task 即写入全部扁平列并真实回读（owner_id=0 不丢）
         modern_ledger = MappedSqlTaskLedgerStore(engine, TableMappingSpec(table=task_modern, owner_codec=int))
@@ -900,12 +931,14 @@ async def test_embedded_json_600_other_tenant_no_starvation_and_warnings(
     try:
         emb = EmbeddedJsonAuditStore(
             engine,
-            table=msg_json,
-            json_column="evidence",
-            nested_key="turn_audit",
-            conversation_uid_column=None,
-            user_id_column=None,
-            mode_column=None,
+            EmbeddedAuditTableSpec(
+                table=msg_json,
+                json_column="evidence",
+                nested_key="turn_audit",
+                conversation_uid_column=None,
+                user_id_column=None,
+                mode_column=None,
+            ),
         )
         found = await emb.list_turn_audits(
             user_id="42", conversation_uid="c_target", mode="data", status="succeeded", limit=10
@@ -915,12 +948,14 @@ async def test_embedded_json_600_other_tenant_no_starvation_and_warnings(
         # 含双引号的 nested_key 在 SQLite 下必须安全转义并命中
         emb_quote = EmbeddedJsonAuditStore(
             engine,
-            table=msg_quote,
-            json_column="evidence",
-            nested_key='a"b',
-            conversation_uid_column=None,
-            user_id_column=None,
-            mode_column=None,
+            EmbeddedAuditTableSpec(
+                table=msg_quote,
+                json_column="evidence",
+                nested_key='a"b',
+                conversation_uid_column=None,
+                user_id_column=None,
+                mode_column=None,
+            ),
         )
         q_found = await emb_quote.list_turn_audits(
             user_id="42", conversation_uid="c_q", mode="data", status="succeeded", limit=10
@@ -935,7 +970,7 @@ async def test_embedded_json_600_other_tenant_no_starvation_and_warnings(
             user_id_column="user_id",
             owner_codec=int,
         )
-        emb_pj = EmbeddedJsonAuditStore(engine, table=msg_pj, parent_join=pj)
+        emb_pj = EmbeddedJsonAuditStore(engine, EmbeddedAuditTableSpec(table=msg_pj, parent_join=pj))
         with caplog.at_level(logging.WARNING):
             await emb.record_turn_audit(
                 TurnAuditRecord(run_id="no_such_run", conversation_uid="c", user_id="42", status="succeeded")
@@ -1064,12 +1099,14 @@ async def test_embedded_json_bool_blank_wrapped_type_and_non_json_fail_closed() 
     try:
         emb_flat = EmbeddedJsonAuditStore(
             engine,
-            table=msg_edge,
-            json_column="evidence",
-            nested_key=None,
-            conversation_uid_column=None,
-            user_id_column=None,
-            mode_column=None,
+            EmbeddedAuditTableSpec(
+                table=msg_edge,
+                json_column="evidence",
+                nested_key=None,
+                conversation_uid_column=None,
+                user_id_column=None,
+                mode_column=None,
+            ),
         )
         matched_zero = await emb_flat.list_turn_audits(user_id="0", mode="data", status="succeeded")
         assert {r.run_id for r in matched_zero} == {"r_int0", "r_str0"}
@@ -1081,12 +1118,14 @@ async def test_embedded_json_bool_blank_wrapped_type_and_non_json_fail_closed() 
 
         emb_text = EmbeddedJsonAuditStore(
             engine,
-            table=msg_text,
-            json_column="evidence",
-            conversation_uid_column=None,
-            user_id_column=None,
-            mode_column=None,
-            created_at_column=None,
+            EmbeddedAuditTableSpec(
+                table=msg_text,
+                json_column="evidence",
+                conversation_uid_column=None,
+                user_id_column=None,
+                mode_column=None,
+                created_at_column=None,
+            ),
         )
         assert await emb_text.list_turn_audits(user_id="42") == []
         assert await emb_text.list_turn_audits(conversation_uid="c1") == []
@@ -1132,9 +1171,8 @@ async def test_message_codec_adapter_owner_isolation_and_fail_closed() -> None:
     # 1. 未配置任何属主校验能力时带 user_id 一律 Fail-Closed 抛 ConversationAccessError
     unprotected = MessageCodecAdapter(
         engine,
-        table=msg_tbl,
-        row_to_message=_row_to_msg,
-        message_to_row_values=_msg_to_vals,
+        MessageCodecTableSpec(table=msg_tbl),
+        MessageRowCodec(row_to_message=_row_to_msg, message_to_row_values=_msg_to_vals),
     )
     with pytest.raises(ConversationAccessError):
         await unprotected.get_recent_messages("c_own", user_id=101)
@@ -1146,11 +1184,8 @@ async def test_message_codec_adapter_owner_isolation_and_fail_closed() -> None:
     # 2. user_id_column + owner_codec=int
     by_col = MessageCodecAdapter(
         engine,
-        table=msg_tbl,
-        row_to_message=_row_to_msg,
-        message_to_row_values=_msg_to_vals,
-        user_id_column="user_id",
-        owner_codec=int,
+        MessageCodecTableSpec(table=msg_tbl, user_id_column="user_id", owner_codec=int),
+        MessageRowCodec(row_to_message=_row_to_msg, message_to_row_values=_msg_to_vals),
     )
     await by_col.append_messages("c_own", [sample_msg], user_id=101)
     assert len(await by_col.get_recent_messages("c_own", user_id=101)) == 1
@@ -1174,10 +1209,8 @@ async def test_message_codec_adapter_owner_isolation_and_fail_closed() -> None:
     )
     by_pj = MessageCodecAdapter(
         engine,
-        table=msg_tbl,
-        row_to_message=_row_to_msg,
-        message_to_row_values=_msg_to_vals,
-        parent_join=pj,
+        MessageCodecTableSpec(table=msg_tbl, parent_join=pj),
+        MessageRowCodec(row_to_message=_row_to_msg, message_to_row_values=_msg_to_vals),
     )
     assert len(await by_pj.get_recent_messages("c_own", user_id=101)) == 1
     with pytest.raises(ConversationAccessError):
@@ -1189,10 +1222,8 @@ async def test_message_codec_adapter_owner_isolation_and_fail_closed() -> None:
 
     by_checker = MessageCodecAdapter(
         engine,
-        table=msg_tbl,
-        row_to_message=_row_to_msg,
-        message_to_row_values=_msg_to_vals,
-        owner_checker=_checker,
+        MessageCodecTableSpec(table=msg_tbl, owner_checker=_checker),
+        MessageRowCodec(row_to_message=_row_to_msg, message_to_row_values=_msg_to_vals),
     )
     assert len(await by_checker.get_recent_messages("c_own", user_id="101")) == 1
     with pytest.raises(ConversationAccessError):
@@ -1222,11 +1253,8 @@ async def test_message_codec_adapter_owner_isolation_and_fail_closed() -> None:
         )
     null_adapter = MessageCodecAdapter(
         engine,
-        table=msg_null_owner,
-        row_to_message=_row_to_msg,
-        message_to_row_values=_msg_to_vals,
-        user_id_column="user_id",
-        owner_codec=int,
+        MessageCodecTableSpec(table=msg_null_owner, user_id_column="user_id", owner_codec=int),
+        MessageRowCodec(row_to_message=_row_to_msg, message_to_row_values=_msg_to_vals),
     )
     with pytest.raises(ConversationAccessError):
         await null_adapter.get_recent_messages("c_null", user_id=101)
@@ -1260,9 +1288,7 @@ async def test_message_codec_parent_join_strict_encoded_owner_check() -> None:
         await conn.run_sync(md.create_all)
         # 外部 user_id="1" 经偏移编码 (+100) 后在 DB 中存为 101
         await conn.execute(conv_tbl.insert().values(conversation_uid="c_shift", user_id=101))
-        await conn.execute(
-            msg_tbl.insert().values(conversation_uid="c_shift", seq=1, role="user", content="secret")
-        )
+        await conn.execute(msg_tbl.insert().values(conversation_uid="c_shift", seq=1, role="user", content="secret"))
     pj = ParentJoinSpec(
         parent_table=conv_tbl,
         fk_column="conversation_uid",
@@ -1273,17 +1299,18 @@ async def test_message_codec_parent_join_strict_encoded_owner_check() -> None:
     )
     adapter = MessageCodecAdapter(
         engine,
-        table=msg_tbl,
-        row_to_message=lambda r: CanonicalMessage(
-            id=str(r["id"]), role=r["role"], blocks=[TextBlock(text=str(r["content"]))]
+        MessageCodecTableSpec(table=msg_tbl, parent_join=pj),
+        MessageRowCodec(
+            row_to_message=lambda r: CanonicalMessage(
+                id=str(r["id"]), role=r["role"], blocks=[TextBlock(text=str(r["content"]))]
+            ),
+            message_to_row_values=lambda cid, m, seq: {
+                "conversation_uid": cid,
+                "seq": seq,
+                "role": m.role,
+                "content": m.plain_text(),
+            },
         ),
-        message_to_row_values=lambda cid, m, seq: {
-            "conversation_uid": cid,
-            "seq": seq,
-            "role": m.role,
-            "content": m.plain_text(),
-        },
-        parent_join=pj,
     )
     try:
         # 合法用户 "1" -> encoded=101 允许读取

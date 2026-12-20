@@ -23,19 +23,20 @@ from tidaltolabs.agent_protocol import (
     TurnSnapshot,
 )
 
-from tidaltolabs.agent_runtime.async_runner import AsyncJobManager
 from tidaltolabs.agent_runtime.ports import (
-    AuditSink,
-    EmptyReplyFallbackPort,
     FrameConsumer,
-    FrameTransform,
     PreparedTurn,
     SummaryPort,
-    ToolResultPairingPort,
     TurnContextLoader,
-    TurnHistoryPort,
     TurnLoadRequest,
     TurnRunOutcome,
+)
+from tidaltolabs.agent_runtime.runner.config import (
+    DEFAULT_PERSIST_EMPTY_DELIVERABLE_ASSISTANT,
+    SessionIdentity,
+    SessionRunOptions,
+    TurnPorts,
+    TurnRunnerConfig,
 )
 from tidaltolabs.agent_runtime.runner.converters import (
     aclosing_iter,
@@ -48,9 +49,6 @@ from tidaltolabs.agent_runtime.runner.session import RunnerExecutionSession
 from tidaltolabs.agent_runtime.stores import ConversationAdminPort
 
 logger = logging.getLogger(__name__)
-
-# TurnRunner 与 TurnLifecycleCoordinator 唯一共享默认值（默认不落库无正文交付空助手行，保护 C7 配对）
-DEFAULT_PERSIST_EMPTY_DELIVERABLE_ASSISTANT: bool = False
 
 
 def _make_weak_audit_listener(
@@ -83,52 +81,39 @@ class TurnRunner:
         self,
         *,
         app: AgentRuntimeApp,
-        history: TurnHistoryPort | None = None,
-        summary_port: SummaryPort | None = None,
-        context_loader: TurnContextLoader | None = None,
-        pairing_port: ToolResultPairingPort | None = None,
-        empty_reply_fallback: EmptyReplyFallbackPort | None = None,
-        audits: AuditSink | None = None,
-        jobs: AsyncJobManager | None = None,
-        frame_transform: FrameTransform | None = None,
-        history_limit: int = 40,
-        auto_compact_history: bool = True,
-        compactor_slot: str = "chat.compactor",
-        persist_intermediate_steps: bool = True,
-        persist_final_assistant: bool = True,
-        persist_empty_deliverable_assistant: bool = DEFAULT_PERSIST_EMPTY_DELIVERABLE_ASSISTANT,
-        dedupe_paired_tool_results: bool = True,
-        default_empty_reply: str | None = None,
-        paused_sibling_placeholder: str = "（该工具调用因人工确认暂停暂未执行。）",
+        ports: TurnPorts | None = None,
+        config: TurnRunnerConfig | None = None,
     ) -> None:
-        eff_history_limit = validate_history_limit(history_limit)
+        p = ports or TurnPorts()
+        c = config or TurnRunnerConfig()
+        eff_history_limit = validate_history_limit(c.history_limit)
         self.app = app
-        self.history = history
-        self.summary_port = summary_port
+        self.history = p.history
+        self.summary_port = p.summary_port
         self._default_loader: CanonicalHistoryLoader | None = None
-        if context_loader is not None:
-            self.context_loader: TurnContextLoader | None = context_loader
-        elif history is not None:
+        if p.context_loader is not None:
+            self.context_loader: TurnContextLoader | None = p.context_loader
+        elif p.history is not None:
             self._default_loader = CanonicalHistoryLoader(
-                history, summary_port=summary_port, history_limit=eff_history_limit
+                p.history, summary_port=p.summary_port, history_limit=eff_history_limit
             )
             self.context_loader = self._default_loader
         else:
             self.context_loader = None
-        self.pairing_port = pairing_port
-        self.empty_reply_fallback = empty_reply_fallback
-        self.audits = audits
-        self.jobs = jobs
-        self.frame_transform = frame_transform
+        self.pairing_port = p.pairing_port
+        self.empty_reply_fallback = p.empty_reply_fallback
+        self.audits = p.audits
+        self.jobs = p.jobs
+        self.frame_transform = c.frame_transform
         self._history_limit = eff_history_limit
-        self.auto_compact_history = auto_compact_history
-        self.compactor_slot = compactor_slot
-        self.persist_intermediate_steps = persist_intermediate_steps
-        self.persist_final_assistant = persist_final_assistant
-        self.persist_empty_deliverable_assistant = persist_empty_deliverable_assistant
-        self.dedupe_paired_tool_results = dedupe_paired_tool_results
-        self.default_empty_reply = default_empty_reply
-        self.paused_sibling_placeholder = paused_sibling_placeholder
+        self.auto_compact_history = c.auto_compact_history
+        self.compactor_slot = c.compactor_slot
+        self.persist_intermediate_steps = c.persist_intermediate_steps
+        self.persist_final_assistant = c.persist_final_assistant
+        self.persist_empty_deliverable_assistant = c.persist_empty_deliverable_assistant
+        self.dedupe_paired_tool_results = c.dedupe_paired_tool_results
+        self.default_empty_reply = c.default_empty_reply
+        self.paused_sibling_placeholder = c.paused_sibling_placeholder
         self._bg_tasks: set[asyncio.Task[Any]] = set()
         self._compact_locks: weakref.WeakValueDictionary[str, asyncio.Lock] = weakref.WeakValueDictionary()
 
@@ -334,25 +319,29 @@ class TurnRunner:
                 )
         # P0-A：仅经 on_context_created 写入受信任字段 ctx.system_prefix_override，绝不污染 metadata
         session = RunnerExecutionSession(
-            runner=self,
-            run_id=eff_run_id,
-            conversation_uid=conversation_uid,
-            user_id=user_id,
-            username=username,
-            mode=effective_turn_input.mode,
-            principal=principal,
-            turn_input=effective_turn_input,
-            is_cancelled=is_cancelled,
-            before_step=before_step,
-            on_step_persisted=on_step_persisted,
-            llm=llm,
-            system_prompt_override=None,
-            system_prefix_override=prepared.system_prefix_override,
-            context_window=prepared.context_window,
-            micro_compact_trigger_tokens=prepared.micro_compact_trigger_tokens,
-            overflow_hard_limit_tokens=prepared.overflow_hard_limit_tokens,
-            fallback_since=prepared.fallback_since,
-            on_context_created=on_context_created,
+            self,
+            identity=SessionIdentity(
+                run_id=eff_run_id,
+                conversation_uid=conversation_uid,
+                user_id=user_id,
+                username=username,
+                mode=effective_turn_input.mode,
+                principal=principal,
+            ),
+            options=SessionRunOptions(
+                turn_input=effective_turn_input,
+                is_cancelled=is_cancelled,
+                before_step=before_step,
+                on_step_persisted=on_step_persisted,
+                llm=llm,
+                system_prompt_override=None,
+                system_prefix_override=prepared.system_prefix_override,
+                context_window=prepared.context_window,
+                micro_compact_trigger_tokens=prepared.micro_compact_trigger_tokens,
+                overflow_hard_limit_tokens=prepared.overflow_hard_limit_tokens,
+                fallback_since=prepared.fallback_since,
+                on_context_created=on_context_created,
+            ),
         )
         if _session_box is not None:
             _session_box.append(session)
@@ -609,5 +598,7 @@ class TurnRunner:
 __all__ = [
     "CanonicalHistoryLoader",
     "DEFAULT_PERSIST_EMPTY_DELIVERABLE_ASSISTANT",
+    "TurnPorts",
     "TurnRunner",
+    "TurnRunnerConfig",
 ]

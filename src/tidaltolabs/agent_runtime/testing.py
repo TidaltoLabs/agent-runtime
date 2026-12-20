@@ -115,8 +115,9 @@ async def verify_task_ledger_contract(
     *,
     owner_id: str | int = "contract_user",
     conversation_uid: str | None = None,
+    check_artifact_uid: bool = True,
 ) -> None:
-    """校验 TaskLedgerPort 账本契约（含终态 CAS 防覆写单调性）。"""
+    """校验 TaskLedgerPort 账本契约（含终态 CAS 防覆写单调性；支持禁用 artifact_uid 强校验适配存量扁平表）。"""
     uid = f"tsk_contract_{uuid.uuid4().hex[:8]}"
     cid = conversation_uid or f"conv_tsk_{uuid.uuid4().hex[:8]}"
     rec = AsyncTaskRecord(
@@ -145,7 +146,10 @@ async def verify_task_ledger_contract(
     )
     done = await ledger.complete_task(uid, artifact=art, summary_payload={"ok": True})
     assert done.status == "succeeded"
-    assert done.artifact is not None and done.artifact.artifact_uid == art.artifact_uid
+    if check_artifact_uid:
+        assert done.artifact is not None and done.artifact.artifact_uid == art.artifact_uid
+    else:
+        assert done.artifact is not None and bool(done.artifact.artifact_uid)
 
     # 终态单调：已 succeeded 不可再被 progress 或 fail_task 回退
     late_prog = await ledger.update_task_progress(uid, status="running", stage="late", progress_pct=50)

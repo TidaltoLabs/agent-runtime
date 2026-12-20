@@ -6,6 +6,7 @@ import asyncio
 import random
 import weakref
 from collections.abc import Awaitable, Callable, Sequence
+from dataclasses import dataclass
 from datetime import datetime
 from typing import Any
 
@@ -24,39 +25,52 @@ from tidaltolabs.agent_runtime_sqlalchemy.session import (
 )
 
 
+@dataclass(frozen=True, kw_only=True)
+class MessageCodecTableSpec:
+    """模式 C 异构消息表的表结构、列映射与属主校验配置。"""
+
+    table: Any
+    conversation_id_column: str = "conversation_uid"
+    seq_column: str = "seq"
+    active_where: Sequence[ColumnElement[bool]] = ()
+    conversation_key_codec: Callable[[str], Any] | None = None
+    naive_utc: bool | None = None
+    user_id_column: str | None = None
+    owner_codec: Callable[[Any], Any] | None = None
+    parent_join: ParentJoinSpec | None = None
+    owner_checker: Callable[[DbExecutor, str, str | int], Awaitable[bool]] | None = None
+
+
+@dataclass(frozen=True, kw_only=True)
+class MessageRowCodec:
+    """模式 C 异构消息表行与 CanonicalMessage 之间的双向编解码器。"""
+
+    row_to_message: Callable[[RowMapping], CanonicalMessage | None]
+    message_to_row_values: Callable[[str, CanonicalMessage, int], dict[str, Any]]
+
+
 class MessageCodecAdapter:
     """模式 C：面向异构消息表（软翻转/独立 tool 行/多模态延迟）的 TurnHistoryPort 投影编解码适配器。"""
 
     def __init__(
         self,
         session_provider: SessionProvider | Any,
-        *,
-        table: Any,
-        row_to_message: Callable[[RowMapping], CanonicalMessage | None],
-        message_to_row_values: Callable[[str, CanonicalMessage, int], dict[str, Any]],
-        conversation_id_column: str = "conversation_uid",
-        seq_column: str = "seq",
-        active_where: Sequence[ColumnElement[bool]] = (),
-        conversation_key_codec: Callable[[str], Any] | None = None,
-        naive_utc: bool | None = None,
-        user_id_column: str | None = None,
-        owner_codec: Callable[[Any], Any] | None = None,
-        parent_join: ParentJoinSpec | None = None,
-        owner_checker: Callable[[DbExecutor, str, str | int], Awaitable[bool]] | None = None,
+        spec: MessageCodecTableSpec,
+        codec: MessageRowCodec,
     ) -> None:
         self._sp = coerce_session_provider(session_provider)
-        self._tbl = _resolve_sa_table(table)
-        self._row_to_message = row_to_message
-        self._message_to_row_values = message_to_row_values
-        self._conv_col = conversation_id_column
-        self._seq_col = seq_column
-        self._active_where = tuple(active_where)
-        self._conv_key_codec = conversation_key_codec
-        self._naive_utc = naive_utc
-        self._user_id_col = user_id_column
-        self._owner_codec = owner_codec
-        self._parent_join = parent_join
-        self._owner_checker = owner_checker
+        self._tbl = _resolve_sa_table(spec.table)
+        self._row_to_message = codec.row_to_message
+        self._message_to_row_values = codec.message_to_row_values
+        self._conv_col = spec.conversation_id_column
+        self._seq_col = spec.seq_column
+        self._active_where = tuple(spec.active_where)
+        self._conv_key_codec = spec.conversation_key_codec
+        self._naive_utc = spec.naive_utc
+        self._user_id_col = spec.user_id_column
+        self._owner_codec = spec.owner_codec
+        self._parent_join = spec.parent_join
+        self._owner_checker = spec.owner_checker
         self._locks: weakref.WeakValueDictionary[str, asyncio.Lock] = weakref.WeakValueDictionary()
 
     def adapt_datetime(self, col_name: str, dt: datetime | None) -> datetime | None:
@@ -249,4 +263,8 @@ class MessageCodecAdapter:
         return 0
 
 
-__all__ = ["MessageCodecAdapter"]
+__all__ = [
+    "MessageCodecAdapter",
+    "MessageCodecTableSpec",
+    "MessageRowCodec",
+]

@@ -2,6 +2,23 @@
 
 所有重要变更都将记录在本文件中。格式遵循 Keep a Changelog。
 
+## [1.1.0-rc.2] - 2026-12-20
+
+### 破坏性变更
+- **全仓 7 个 `>= 10` 参公开构造器彻底规整为不可变 `Config` / `Ports` / `Spec` 对象（零旧扁平兼容参数，全部采用 `@dataclass(frozen=True, kw_only=True)`）**：
+  - `TurnRunner.__init__(self, *, app, ports: TurnPorts | None = None, config: TurnRunnerConfig | None = None)`（新增 `runner/config.py`，导出 `TurnPorts`、`TurnRunnerConfig`、`SessionIdentity`、`SessionRunOptions`）；
+  - `TurnLifecycleCoordinator.__init__(self, *, broker, runner=None, app=None, ports=None, config=None)`（同时传 `runner` 与 `app`/`ports`/`config` 时显式抛 `ValueError`，彻底消除 18 参双份透传）；
+  - `RunnerExecutionSession.__init__(self, runner, *, identity: SessionIdentity, options: SessionRunOptions)`；
+  - `RedisStreamBroker.__init__(self, connection: RedisBrokerConnection | None = None, *, config: RedisBrokerConfig | None = None)`，并新增快捷类方法 `from_url(redis_url, *, config=...)`、`from_client(redis_client, *, sub_redis_client=None, config=...)`（新增 `broker/redis_config.py`）；
+  - `AsyncJobManager.__init__(self, task_ledger, artifacts, *, conversations=None, broker=None, config: AsyncJobConfig | None = None)`（导出 `AsyncJobConfig`）；
+  - `EmbeddedJsonAuditStore.__init__(self, session_provider, spec: EmbeddedAuditTableSpec, *, options: EmbeddedAuditOptions | None = None)`（导出 `EmbeddedAuditTableSpec`、`EmbeddedAuditOptions`）；
+  - `MessageCodecAdapter.__init__(self, session_provider, spec: MessageCodecTableSpec, codec: MessageRowCodec)`（导出 `MessageCodecTableSpec`、`MessageRowCodec`）。
+- 全 3 包（主包、`sqlalchemy`、`fastapi`）锁步升版至 `1.1.0rc2`，跨仓及内部 `tidaltolabs-*` 依赖下界统一为 `>=1.1.0rc2,<2.0`。
+
+### 新增
+- `verify_task_ledger_contract` 新增可选参数 `check_artifact_uid: bool = True`，设 `False` 时仅断言存在非空 `artifact.artifact_uid`，以兼容无独立 `artifact_uid` 列的存量扁平任务表（配合 `allow_legacy_task_uid_artifact_fallback=True`）。
+- 同步适配上游 `tidaltolabs-agent-llm>=1.1.0rc2` 的 `LlmRouter(cfg, options=RouterOptions(...))` 测试调用。
+
 ## [1.1.0-rc.1] - 2026-12-19
 
 ### 破坏性变更

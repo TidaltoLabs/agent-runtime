@@ -23,6 +23,7 @@ from tidaltolabs.agent_llm import (
     LlmRouter,
     ModelSpec,
     ProviderConfig,
+    RouterOptions,
     SlotBinding,
 )
 from tidaltolabs.agent_protocol import (
@@ -36,6 +37,8 @@ from tidaltolabs.agent_runtime import (
     InMemoryConversationStore,
     InMemoryRunBroker,
     TurnLifecycleCoordinator,
+    TurnPorts,
+    TurnRunnerConfig,
     sanitize_turn_audit,
 )
 
@@ -99,16 +102,14 @@ async def test_session_service_audit_dedup_meta_exclusion_and_async_compaction()
                 "p/main": ModelSpec(
                     id="p/main", provider="p", model_name="main", kind="chat", api="openai-completions"
                 ),
-                "p/cmp": ModelSpec(
-                    id="p/cmp", provider="p", model_name="cmp", kind="chat", api="openai-completions"
-                ),
+                "p/cmp": ModelSpec(id="p/cmp", provider="p", model_name="cmp", kind="chat", api="openai-completions"),
             },
             slots={
                 "chat.main": SlotBinding(slot="chat.main", kind="chat", primary="p/main"),
                 "chat.compactor": SlotBinding(slot="chat.compactor", kind="chat", primary="p/cmp"),
             },
         ),
-        http_client=httpx.AsyncClient(transport=httpx.MockTransport(handler)),
+        options=RouterOptions(http_client=httpx.AsyncClient(transport=httpx.MockTransport(handler))),
     )
     app = AgentRuntimeApp(
         llm=router,
@@ -132,18 +133,14 @@ async def test_session_service_audit_dedup_meta_exclusion_and_async_compaction()
     coord = TurnLifecycleCoordinator(
         app=app,
         broker=InMemoryRunBroker(),
-        history=convs,
-        audits=audits,
-        auto_compact_history=True,
-        compactor_slot="chat.compactor",
-        persist_intermediate_steps=False,
+        ports=TurnPorts(history=convs, audits=audits),
+        config=TurnRunnerConfig(
+            auto_compact_history=True, compactor_slot="chat.compactor", persist_intermediate_steps=False
+        ),
     )
     # 实例唯一监听器键 + weakref.finalize：共享 (app, audits) 的多实例互不卸载，GC 自动清理
     coord2 = TurnLifecycleCoordinator(
-        app=app,
-        broker=InMemoryRunBroker(),
-        history=convs,
-        audits=audits,
+        app=app, broker=InMemoryRunBroker(), ports=TurnPorts(history=convs, audits=audits)
     )
     await coord2.shutdown()
     await app.registry.emit_audit_event(
@@ -154,10 +151,7 @@ async def test_session_service_audit_dedup_meta_exclusion_and_async_compaction()
 
     # 验证 GC 回收未显式 shutdown 的实例后监听器自动卸载
     coord3: TurnLifecycleCoordinator | None = TurnLifecycleCoordinator(
-        app=app,
-        broker=InMemoryRunBroker(),
-        history=convs,
-        audits=audits,
+        app=app, broker=InMemoryRunBroker(), ports=TurnPorts(history=convs, audits=audits)
     )
     del coord3
     gc.collect()

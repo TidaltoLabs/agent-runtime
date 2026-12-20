@@ -26,7 +26,7 @@ from tidaltolabs.agent_core import (
     TurnInput,
 )
 from tidaltolabs.agent_core.hooks import RouteVerdict
-from tidaltolabs.agent_llm import LlmKitConfig, LlmRouter, ModelSpec, ProviderConfig, SlotBinding
+from tidaltolabs.agent_llm import LlmKitConfig, LlmRouter, ModelSpec, ProviderConfig, RouterOptions, SlotBinding
 from tidaltolabs.agent_protocol import (
     ArtifactRef,
     AsyncTaskRecord,
@@ -53,6 +53,7 @@ from tidaltolabs.agent_runtime import (
     RunNotFoundError,
     TaskConflictError,
     TurnLifecycleCoordinator,
+    TurnPorts,
     TurnTimeoutError,
 )
 
@@ -90,7 +91,7 @@ def _build_llm() -> LlmRouter:
         },
         slots={"chat.main": SlotBinding(slot="chat.main", kind="chat", primary="mock/chat-m")},
     )
-    return LlmRouter(cfg, http_client=httpx.AsyncClient(transport=httpx.MockTransport(handler)))
+    return LlmRouter(cfg, options=RouterOptions(http_client=httpx.AsyncClient(transport=httpx.MockTransport(handler))))
 
 
 class _RolePrincipal:
@@ -126,7 +127,7 @@ async def test_capabilities_role_filtering_and_zero_dirty_conversations() -> Non
     )
 
     conversations = InMemoryConversationStore()
-    coord = TurnLifecycleCoordinator(app=app, broker=InMemoryRunBroker(), history=conversations)
+    coord = TurnLifecycleCoordinator(app=app, broker=InMemoryRunBroker(), ports=TurnPorts(history=conversations))
     api = FastAPI()
     api.include_router(
         create_fastapi_router(
@@ -141,14 +142,10 @@ async def test_capabilities_role_filtering_and_zero_dirty_conversations() -> Non
         guest_caps = (await client.get("/capabilities", headers={"x-user-id": "g1"})).json()
         assert [m["name"] for m in guest_caps["modes"]] == ["public"]
 
-        analyst_caps = (
-            await client.get("/capabilities", headers={"x-user-id": "a1", "x-roles": "ANALYST"})
-        ).json()
+        analyst_caps = (await client.get("/capabilities", headers={"x-user-id": "a1", "x-roles": "ANALYST"})).json()
         assert {m["name"] for m in analyst_caps["modes"]} == {"public", "analyst"}
 
-        admin_caps = (
-            await client.get("/capabilities", headers={"x-user-id": "adm", "x-roles": "ADMIN"})
-        ).json()
+        admin_caps = (await client.get("/capabilities", headers={"x-user-id": "adm", "x-roles": "ADMIN"})).json()
         assert {m["name"] for m in admin_caps["modes"]} == {"public", "analyst", "owner_only"}
 
         # 2. POST /conversations：无权 403、未知模式 404，均零脏会话
@@ -312,14 +309,18 @@ async def test_stateless_history_port_startup_gate_and_cross_user_guard() -> Non
 
     # 1. 启动期门禁拒绝无 user_id 参数的旧实现与 positional-only 实现
     for bad_history in (_LegacyHistory(), _PositionalOnlyUserIdHistory()):
-        bad_coord = TurnLifecycleCoordinator(app=app, broker=InMemoryRunBroker(), history=cast(Any, bad_history))
+        bad_coord = TurnLifecycleCoordinator(
+            app=app, broker=InMemoryRunBroker(), ports=TurnPorts(history=cast(Any, bad_history))
+        )
         with pytest.raises(ValueError, match="user_id"):
             create_fastapi_router(bad_coord, allow_anonymous=True)
         await bad_coord.shutdown()
 
     # 2. 支持 user_id 的纯 TurnHistoryPort：不挂载 /conversations，跨用户返回 403
     for good_history in (_OwnedStatelessHistory(), _KwargsStatelessHistory()):
-        good_coord = TurnLifecycleCoordinator(app=app, broker=InMemoryRunBroker(), history=good_history)
+        good_coord = TurnLifecycleCoordinator(
+            app=app, broker=InMemoryRunBroker(), ports=TurnPorts(history=good_history)
+        )
         api = FastAPI()
         api.include_router(create_fastapi_router(good_coord, user_resolver=_role_user_resolver))
         assert "/conversations" not in api.openapi()["paths"]
@@ -409,10 +410,7 @@ async def _build_route_boundary_env() -> tuple[
     ledger = InMemoryTaskLedgerStore()
     artifacts = LocalFsArtifactStore(Path("/tmp/nonexistent_unused_m31_root"))
     coord = TurnLifecycleCoordinator(
-        app=app,
-        broker=InMemoryRunBroker(),
-        history=conversations,
-        audits=audits,
+        app=app, broker=InMemoryRunBroker(), ports=TurnPorts(history=conversations, audits=audits)
     )
     api = FastAPI()
     api.include_router(
@@ -728,7 +726,9 @@ async def test_artifact_disconnect_closes_chunk_iterator_and_sets_nosniff() -> N
     llm = _build_llm()
     app = AgentRuntimeApp(llm=llm)
     app.register_mode(ModeSpec(name="default", system_prompt="sys"))
-    coord = TurnLifecycleCoordinator(app=app, broker=InMemoryRunBroker(), history=InMemoryConversationStore())
+    coord = TurnLifecycleCoordinator(
+        app=app, broker=InMemoryRunBroker(), ports=TurnPorts(history=InMemoryConversationStore())
+    )
     router = create_fastapi_router(
         coord,
         allow_anonymous=True,
@@ -838,7 +838,9 @@ async def test_hitl_contradictory_payloads_return_422() -> None:
     llm = _build_llm()
     app = AgentRuntimeApp(llm=llm)
     app.register_mode(ModeSpec(name="default", system_prompt="sys"))
-    coord = TurnLifecycleCoordinator(app=app, broker=InMemoryRunBroker(), history=InMemoryConversationStore())
+    coord = TurnLifecycleCoordinator(
+        app=app, broker=InMemoryRunBroker(), ports=TurnPorts(history=InMemoryConversationStore())
+    )
     api = FastAPI()
     api.include_router(create_fastapi_router(coord, allow_anonymous=True))
 
@@ -916,7 +918,7 @@ async def test_e2e_coordinator_with_local_fs_artifact_store(tmp_path: Path) -> N
         conversations=conversations,
         broker=broker,
     )
-    coord = TurnLifecycleCoordinator(app=app, broker=broker, history=conversations, jobs=jobs)
+    coord = TurnLifecycleCoordinator(app=app, broker=broker, ports=TurnPorts(history=conversations, jobs=jobs))
 
     api = FastAPI()
     api.include_router(

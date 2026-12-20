@@ -48,13 +48,19 @@ from tidaltolabs.agent_runtime import (
     InMemoryScheduleStore,
     InMemoryTaskLedgerStore,
     LocalFsArtifactStore,
+    RedisBrokerConfig,
+    RedisBrokerConnection,
     RedisHitlDraftStore,
     RedisStreamBroker,
     RunConflictError,
     ScheduledJobRecord,
     ScheduleRunner,
+    SessionIdentity,
+    SessionRunOptions,
     TurnLifecycleCoordinator,
+    TurnPorts,
     TurnRunner,
+    TurnRunnerConfig,
     build_scoped_object_key,
     compute_next_cron_run,
     frames_to_sse_with_heartbeat,
@@ -95,9 +101,7 @@ async def test_artifact_two_phase_save_file_cancel_does_not_rollback_target(
         orig_unlink(self_p, missing_ok=missing_ok)
 
     monkeypatch.setattr(Path, "unlink", _slow_src_unlink)
-    save_task = asyncio.create_task(
-        store.save_file("art_p2", "data.bin", "application/octet-stream", src, move=True)
-    )
+    save_task = asyncio.create_task(store.save_file("art_p2", "data.bin", "application/octet-stream", src, move=True))
     assert await asyncio.to_thread(entered_unlink.wait, 2.0)
     save_task.cancel()
     release_unlink.set()
@@ -348,9 +352,7 @@ async def test_async_job_manager_stage1_failure_keeps_source_file(tmp_path: Path
 async def test_sse_backpressure_queue_cancel_and_cleanup_no_deadlock() -> None:
     """验证有界队列满时取消消费者绝不死锁，且早退确定性关闭上游并清空 _local_wake。"""
     with pytest.raises(ValueError):
-        async for _ in frames_to_sse_with_heartbeat(
-            _empty_aiter(), heartbeat_interval_seconds=1.0, max_queue_size=0
-        ):
+        async for _ in frames_to_sse_with_heartbeat(_empty_aiter(), heartbeat_interval_seconds=1.0, max_queue_size=0):
             pass
 
     closed_fast = False
@@ -410,7 +412,9 @@ async def test_sse_backpressure_queue_cancel_and_cleanup_no_deadlock() -> None:
         "user_id": "u1",
         "status": "running",
     }
-    broker = RedisStreamBroker(redis_client=idle, heartbeat_interval_seconds=0.05)
+    broker = RedisStreamBroker(
+        RedisBrokerConnection(redis_client=idle), config=RedisBrokerConfig(heartbeat_interval_seconds=0.05)
+    )
     sse = cast(AsyncGenerator[str, None], broker.subscribe_sse("r_wake"))
     assert await sse.__anext__() == ": ping\n\n"
     await asyncio.wait_for(sse.aclose(), timeout=0.5)
@@ -600,7 +604,9 @@ async def test_redis_broker_backoff_pubsub_evalsha_xrange_lru_finalize_and_url_c
         "user_id": "u1",
         "status": "running",
     }
-    broker_xr = RedisStreamBroker(redis_client=rds_xr, poll_interval_seconds=0.05)
+    broker_xr = RedisStreamBroker(
+        RedisBrokerConnection(redis_client=rds_xr), config=RedisBrokerConfig(poll_interval_seconds=0.05)
+    )
 
     async def _consume_xr() -> None:
         async for _ in broker_xr.subscribe("r_xr"):
@@ -623,7 +629,9 @@ async def test_redis_broker_backoff_pubsub_evalsha_xrange_lru_finalize_and_url_c
         "user_id": "u1",
         "status": "running",
     }
-    broker_bo = RedisStreamBroker(redis_client=rds_bo, poll_interval_seconds=0.05)
+    broker_bo = RedisStreamBroker(
+        RedisBrokerConnection(redis_client=rds_bo), config=RedisBrokerConfig(poll_interval_seconds=0.05)
+    )
 
     async def _consume_bo() -> None:
         async for _ in broker_bo.subscribe("r_bo"):
@@ -639,8 +647,14 @@ async def test_redis_broker_backoff_pubsub_evalsha_xrange_lru_finalize_and_url_c
 
     # 2. 双 Worker Pub/Sub + EVALSHA/NOSCRIPT 参数校验 + 分段 xrange 尾排空
     shared_rds = _FullFakeRedisCluster()
-    worker_a = RedisStreamBroker(redis_client=shared_rds, cancel_grace_seconds=0.02, xrange_batch_size=2)
-    worker_b = RedisStreamBroker(redis_client=shared_rds, cancel_grace_seconds=0.02, xrange_batch_size=2)
+    worker_a = RedisStreamBroker(
+        RedisBrokerConnection(redis_client=shared_rds),
+        config=RedisBrokerConfig(cancel_grace_seconds=0.02, xrange_batch_size=2),
+    )
+    worker_b = RedisStreamBroker(
+        RedisBrokerConnection(redis_client=shared_rds),
+        config=RedisBrokerConfig(cancel_grace_seconds=0.02, xrange_batch_size=2),
+    )
     started = asyncio.Event()
 
     async def _long_runner(rid: str) -> AsyncIterator[SseEventFrame]:
@@ -706,14 +720,16 @@ async def test_redis_broker_backoff_pubsub_evalsha_xrange_lru_finalize_and_url_c
     fake_redis_pkg.asyncio = fake_aioredis  # type: ignore[attr-defined]
     monkeypatch.setitem(sys.modules, "redis", fake_redis_pkg)
     monkeypatch.setitem(sys.modules, "redis.asyncio", fake_aioredis)
-    url_broker = RedisStreamBroker(redis_url="redis://mock-only/0", auto_fallback=False)
+    url_broker = RedisStreamBroker(
+        RedisBrokerConnection(redis_url="redis://mock-only/0"), config=RedisBrokerConfig(auto_fallback=False)
+    )
     await url_broker.shutdown()
     assert fake_url_client.closed is True and url_broker._url_client is None
 
     # 5. _finalize_redis_run 终态发布 3 次全失败仍更新 meta 状态并释放锁
     fail_rds = _FullFakeRedisCluster()
     fail_rds.publish_fail_remaining = 10
-    fail_broker = RedisStreamBroker(redis_client=fail_rds)
+    fail_broker = RedisStreamBroker(RedisBrokerConnection(redis_client=fail_rds))
 
     async def _boom_runner(_rid: str) -> AsyncIterator[SseEventFrame]:
         raise RuntimeError("驱动崩了")
@@ -738,7 +754,7 @@ async def test_broker_p0_watcher_cancel_terminal_protection_provider_pin_and_pub
         await asyncio.sleep(5)
         return None
 
-    b_hang = RedisStreamBroker(redis_client=rds_hang, sub_redis_provider=_hang_sub_provider)
+    b_hang = RedisStreamBroker(RedisBrokerConnection(redis_client=rds_hang, sub_redis_provider=_hang_sub_provider))
 
     async def _noop_runner(_rid: str) -> AsyncIterator[SseEventFrame]:
         yield SseEventFrame(event="done", seq=1, payload=DonePayload(seq=1, finish_reason="stop"))
@@ -769,7 +785,9 @@ async def test_broker_p0_watcher_cancel_terminal_protection_provider_pin_and_pub
         # P1-4: start_run 获取客户端后，即便 provider 后续瞬时返回 None，终态发布仍透传原 client 不误进 fallback
         return rds_term if provider_calls == 1 else None
 
-    b_term = RedisStreamBroker(redis_provider=_flaky_provider, auto_fallback=True)
+    b_term = RedisStreamBroker(
+        RedisBrokerConnection(redis_provider=_flaky_provider), config=RedisBrokerConfig(auto_fallback=True)
+    )
     rid_t = await b_term.start_run(conversation_uid="c_term_pin", user_id="u1", runner_factory=_done_then_cancel)
     await asyncio.wait_for(fin_done.wait(), timeout=2.0)
     await asyncio.sleep(0.05)
@@ -791,7 +809,7 @@ async def test_broker_p0_watcher_cancel_terminal_protection_provider_pin_and_pub
     hit_backoff = asyncio.Event()
     rds_fin_cancel.publish_fail_remaining = 1
     rds_fin_cancel.on_publish_fail = hit_backoff
-    b_fin_cancel = RedisStreamBroker(redis_client=rds_fin_cancel)
+    b_fin_cancel = RedisStreamBroker(RedisBrokerConnection(redis_client=rds_fin_cancel))
 
     async def _done_for_shield(_rid: str) -> AsyncIterator[SseEventFrame]:
         yield SseEventFrame(event="done", seq=1, payload=DonePayload(seq=1, finish_reason="stop"))
@@ -925,10 +943,16 @@ async def test_orthogonal_runner_owner_isolation_audit_gc_and_timeout_audit() ->
     )
 
     # 多实例 TurnRunner 共享 (app, audits) 不互卸 + GC 回收自动卸载
-    r_keep = TurnRunner(app=app, history=convs, audits=audits, history_limit=12)
-    r_drop = TurnRunner(app=app, history=convs, audits=audits, history_limit=12)
+    r_keep = TurnRunner(
+        app=app, ports=TurnPorts(history=convs, audits=audits), config=TurnRunnerConfig(history_limit=12)
+    )
+    r_drop = TurnRunner(
+        app=app, ports=TurnPorts(history=convs, audits=audits), config=TurnRunnerConfig(history_limit=12)
+    )
     await r_drop.shutdown()
-    r_gc: TurnRunner | None = TurnRunner(app=app, history=convs, audits=audits, history_limit=12)
+    r_gc: TurnRunner | None = TurnRunner(
+        app=app, ports=TurnPorts(history=convs, audits=audits), config=TurnRunnerConfig(history_limit=12)
+    )
     del r_gc
     gc.collect()
     llm_audit = make_mock_llm(lambda _r: make_sse_response([]))
@@ -973,10 +997,10 @@ async def test_orthogonal_runner_owner_isolation_audit_gc_and_timeout_audit() ->
     app_to.register_mode(ModeSpec(name="default", system_prompt="sys"))
     app_to.run_turn = _slow_enter  # type: ignore[method-assign]
     aud_to = InMemoryAuditStore()
-    c_to = TurnLifecycleCoordinator(app=app_to, broker=InMemoryRunBroker(), history=convs, audits=aud_to)
-    _, rid_to = await c_to.start_turn(
-        conversation_uid="c_to_audit", message="hi", user_id="u1", timeout_seconds=0.05
+    c_to = TurnLifecycleCoordinator(
+        app=app_to, broker=InMemoryRunBroker(), ports=TurnPorts(history=convs, audits=aud_to)
     )
+    _, rid_to = await c_to.start_turn(conversation_uid="c_to_audit", message="hi", user_id="u1", timeout_seconds=0.05)
     to_frames = [f async for f in c_to.stream_frames(rid_to)]
     assert to_frames[-1].event == "done" and to_frames[-1].payload.reason_detail == "TURN_TIMEOUT"  # type: ignore[union-attr]
     assert any(a.error_code == "TURN_TIMEOUT" for a in await aud_to.list_turn_audits(conversation_uid="c_to_audit"))
@@ -995,17 +1019,21 @@ async def test_orthogonal_runner_owner_isolation_audit_gc_and_timeout_audit() ->
 
     r_keep.jobs = _DummyJobs()  # type: ignore[assignment]
     sess = RunnerExecutionSession(
-        runner=r_keep,
-        run_id="r_pop",
-        conversation_uid="c_pop",
-        user_id="owner_1",
-        username="owner_1",
-        mode="default",
-        principal="owner_1",
-        turn_input=TurnInput(message="hi", mode="default"),
-        is_cancelled=None,
-        before_step=None,
-        on_step_persisted=None,
+        r_keep,
+        identity=SessionIdentity(
+            run_id="r_pop",
+            conversation_uid="c_pop",
+            user_id="owner_1",
+            username="owner_1",
+            mode="default",
+            principal="owner_1",
+        ),
+        options=SessionRunOptions(
+            turn_input=TurnInput(message="hi", mode="default"),
+            is_cancelled=None,
+            before_step=None,
+            on_step_persisted=None,
+        ),
     )
     await sess._dispatch_async_task(
         AsyncTaskCreatedPayload(seq=1, task_uid="tsk_keep", task_type="missing_exec", title="无执行器", status="queued")

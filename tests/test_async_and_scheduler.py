@@ -20,7 +20,7 @@ from tidaltolabs.agent_core import (
     TurnInput,
 )
 from tidaltolabs.agent_core.hooks import ExitVerdict, RouteVerdict
-from tidaltolabs.agent_llm import LlmKitConfig, LlmRouter, ModelSpec, ProviderConfig, SlotBinding
+from tidaltolabs.agent_llm import LlmKitConfig, LlmRouter, ModelSpec, ProviderConfig, RouterOptions, SlotBinding
 from tidaltolabs.agent_protocol import AsyncTaskCreatedPayload, ContentDeltaPayload
 
 from tidaltolabs.agent_runtime import (
@@ -33,6 +33,7 @@ from tidaltolabs.agent_runtime import (
     ScheduledJobRecord,
     ScheduleRunner,
     TurnLifecycleCoordinator,
+    TurnPorts,
 )
 
 
@@ -249,7 +250,7 @@ async def test_agent_session_service_end_to_end_turn_and_async_dispatch() -> Non
             models={"p/c": ModelSpec(id="p/c", provider="p", model_name="c", kind="chat", api="openai-completions")},
             slots={"chat.main": SlotBinding(slot="chat.main", kind="chat", primary="p/c")},
         ),
-        http_client=httpx.AsyncClient(transport=httpx.MockTransport(handler)),
+        options=RouterOptions(http_client=httpx.AsyncClient(transport=httpx.MockTransport(handler))),
     )
     app = AgentRuntimeApp(llm=router)
     app.register_mode(ModeSpec(name="default", system_prompt="sys"))
@@ -262,12 +263,7 @@ async def test_agent_session_service_end_to_end_turn_and_async_dispatch() -> Non
     broker = InMemoryRunBroker()
 
     jobs = AsyncJobManager(task_ledger=ledger, artifacts=artifacts, conversations=convs, broker=broker)
-    coord = TurnLifecycleCoordinator(
-        app=app,
-        broker=broker,
-        history=convs,
-        jobs=jobs,
-    )
+    coord = TurnLifecycleCoordinator(app=app, broker=broker, ports=TurnPorts(history=convs, jobs=jobs))
 
     cid, rid1 = await coord.start_turn(conversation_uid="c_e2e", message="你好", user_id="u1", username="alice")
     frames1 = [f async for f in coord.stream_frames(rid1, after_seq=0)]
@@ -364,18 +360,14 @@ async def test_v03_cron_scheduler_and_service_content_reset() -> None:
             models={"p/c": ModelSpec(id="p/c", provider="p", model_name="c", kind="chat", api="openai-completions")},
             slots={"chat.main": SlotBinding(slot="chat.main", kind="chat", primary="p/c")},
         ),
-        http_client=httpx.AsyncClient(transport=httpx.MockTransport(rewrite_handler)),
+        options=RouterOptions(http_client=httpx.AsyncClient(transport=httpx.MockTransport(rewrite_handler))),
     )
     app = AgentRuntimeApp(llm=router)
     app.register_mode(ModeSpec(name="default", system_prompt="sys"))
     app.register_hook(_RequireCleanGate())
 
     convs = InMemoryConversationStore()
-    coord = TurnLifecycleCoordinator(
-        app=app,
-        broker=InMemoryRunBroker(),
-        history=convs,
-    )
+    coord = TurnLifecycleCoordinator(app=app, broker=InMemoryRunBroker(), ports=TurnPorts(history=convs))
     cid, rid = await coord.start_turn(conversation_uid="c_reset", message="生成回答", user_id="u1", username="alice")
     sse_lines = [line async for line in coord.stream_sse(rid, after_seq=0)]
     assert any("content_reset" in line for line in sse_lines)

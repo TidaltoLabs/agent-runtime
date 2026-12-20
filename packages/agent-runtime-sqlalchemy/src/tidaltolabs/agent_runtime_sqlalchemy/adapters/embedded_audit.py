@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import logging
 from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
 from datetime import datetime
 from typing import Any, Protocol, cast
 
@@ -41,53 +42,68 @@ from tidaltolabs.agent_runtime_sqlalchemy.session import (
 logger = logging.getLogger(__name__)
 
 
+@dataclass(frozen=True, kw_only=True)
+class EmbeddedAuditTableSpec:
+    """模式 B 内嵌 JSON 审计表的表结构与列映射配置。"""
+
+    table: Any
+    json_column: str = "evidence"
+    nested_key: str | None = "turn_audit"
+    run_id_column: str = "run_id"
+    conversation_uid_column: str | None = "conversation_uid"
+    user_id_column: str | None = None
+    mode_column: str | None = "mode"
+    created_at_column: str | None = "created_at"
+    primary_key_column: str = "id"
+    base_where: Sequence[ColumnElement[bool]] = ()
+    parent_join: ParentJoinSpec | None = None
+
+
+@dataclass(frozen=True, kw_only=True)
+class EmbeddedAuditOptions:
+    """模式 B 内嵌 JSON 审计表的编解码与脱敏净化选项。"""
+
+    by_alias: bool = True
+    before_write_json: Callable[[dict[str, Any]], dict[str, Any]] | None = None
+    naive_utc: bool | None = None
+    owner_codec: Callable[[Any], Any] | None = None
+    id_codec: Callable[[Any], Any] | None = None
+    legacy_guard_source_aliases: Mapping[str, str] | None = None
+    sanitizer: TextSanitizer | None = None
+    post_sanitizer: Callable[[TurnAuditRecord], TurnAuditRecord] | None = None
+
+
 class EmbeddedJsonAuditStore:
     """模式 B：将 TurnAuditRecord 内嵌写入/读出宿主既有表的 JSON/JSONB 列（支持主键、base_where 与外键关联）。"""
 
     def __init__(
         self,
         session_provider: SessionProvider | Any,
+        spec: EmbeddedAuditTableSpec,
         *,
-        table: Any,
-        json_column: str = "evidence",
-        nested_key: str | None = "turn_audit",
-        run_id_column: str = "run_id",
-        conversation_uid_column: str | None = "conversation_uid",
-        user_id_column: str | None = None,
-        mode_column: str | None = "mode",
-        created_at_column: str | None = "created_at",
-        primary_key_column: str = "id",
-        base_where: Sequence[ColumnElement[bool]] = (),
-        by_alias: bool = True,
-        before_write_json: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
-        parent_join: ParentJoinSpec | None = None,
-        naive_utc: bool | None = None,
-        owner_codec: Callable[[Any], Any] | None = None,
-        id_codec: Callable[[Any], Any] | None = None,
-        legacy_guard_source_aliases: Mapping[str, str] | None = None,
-        sanitizer: TextSanitizer | None = None,
-        post_sanitizer: Callable[[TurnAuditRecord], TurnAuditRecord] | None = None,
+        options: EmbeddedAuditOptions | None = None,
     ) -> None:
+        opts = options or EmbeddedAuditOptions()
         self._sp = coerce_session_provider(session_provider)
-        self._tbl = _resolve_sa_table(table)
-        self._json_col = json_column
-        self._nested_key = nested_key
-        self._run_id_col = run_id_column
-        self._conv_col = conversation_uid_column
-        self._user_col = user_id_column
-        self._mode_col = mode_column
-        self._created_col = created_at_column
-        self._pk_col = primary_key_column
-        self._base_where = tuple(base_where)
-        self._by_alias = bool(by_alias)
-        self._before_write_json = before_write_json
-        self._parent_join = parent_join
-        self._naive_utc = naive_utc
-        self._owner_codec = owner_codec
-        self._id_codec = id_codec
-        self._legacy_aliases = dict(legacy_guard_source_aliases or {})
-        self._sanitizer = sanitizer or TextSanitizer()
-        self._post_sanitizer = post_sanitizer
+        self._tbl = _resolve_sa_table(spec.table)
+        self._json_col = spec.json_column
+        self._nested_key = spec.nested_key
+        self._run_id_col = spec.run_id_column
+        self._conv_col = spec.conversation_uid_column
+        self._user_col = spec.user_id_column
+        self._mode_col = spec.mode_column
+        self._created_col = spec.created_at_column
+        self._pk_col = spec.primary_key_column
+        self._base_where = tuple(spec.base_where)
+        self._by_alias = bool(opts.by_alias)
+        self._before_write_json = opts.before_write_json
+        self._parent_join = spec.parent_join
+        self._naive_utc = opts.naive_utc
+        self._owner_codec = opts.owner_codec
+        self._id_codec = opts.id_codec
+        self._legacy_aliases = dict(opts.legacy_guard_source_aliases or {})
+        self._sanitizer = opts.sanitizer or TextSanitizer()
+        self._post_sanitizer = opts.post_sanitizer
 
     def _encode_col_id(self, col_name: str, value: Any) -> tuple[bool, Any]:
         """仅当目标列非字符串且配置了 `id_codec` 时编码 ID（失败返回 `(False, None)` 以 Fail-Closed）。"""
@@ -625,4 +641,9 @@ class CompositeAuditStore:
         )
 
 
-__all__ = ["CompositeAuditStore", "EmbeddedJsonAuditStore"]
+__all__ = [
+    "CompositeAuditStore",
+    "EmbeddedAuditOptions",
+    "EmbeddedAuditTableSpec",
+    "EmbeddedJsonAuditStore",
+]

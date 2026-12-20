@@ -7,7 +7,7 @@ import contextlib
 import logging
 import uuid
 from collections.abc import Callable, Coroutine
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
@@ -123,39 +123,47 @@ class BackgroundTaskPool:
             self._shutting_down = False
 
 
+@dataclass(frozen=True, kw_only=True)
+class AsyncJobConfig:
+    """AsyncJobManager 的并发、产物 TTL、节点标识与交付消息定制配置。"""
+
+    artifact_ttl_seconds: int | None = None
+    max_concurrency: int | None = None
+    worker_id: str | None = None
+    credential_provider: CredentialProvider | None = None
+    task_event_listener: TaskEventListener | None = None
+    delivery_message_builder: Callable[[str, str, str, ArtifactRef], CanonicalMessage] | None = None
+    failure_message_builder: Callable[[str, str, str, str, str], CanonicalMessage | None] | None = None
+    error_formatter: Callable[[BaseException], str] | None = None
+
+
 class AsyncJobManager:
     """异步后台任务执行协调器，支持并发限流、凭据续签、进度推送、产物归档、卡片幂等回写及优雅停机自愈。"""
 
     def __init__(
         self,
-        *,
         task_ledger: TaskLedgerPort,
         artifacts: ArtifactStore,
+        *,
         conversations: DeliveryMessagePort | None = None,
         broker: RunStreamBroker | None = None,
-        artifact_ttl_seconds: int | None = None,
-        max_concurrency: int | None = None,
-        worker_id: str | None = None,
-        credential_provider: CredentialProvider | None = None,
-        task_event_listener: TaskEventListener | None = None,
-        delivery_message_builder: Callable[[str, str, str, ArtifactRef], CanonicalMessage] | None = None,
-        failure_message_builder: Callable[[str, str, str, str, str], CanonicalMessage | None] | None = None,
-        error_formatter: Callable[[BaseException], str] | None = None,
+        config: AsyncJobConfig | None = None,
     ) -> None:
+        cfg = config or AsyncJobConfig()
         self._ledger = task_ledger
         self._artifacts = artifacts
         self._conversations = conversations
         self._broker = broker
-        self._artifact_ttl = artifact_ttl_seconds
-        self._worker_id = worker_id or f"worker_{uuid.uuid4().hex[:8]}"
-        self._max_concurrency = max(1, int(max_concurrency)) if max_concurrency is not None else None
+        self._artifact_ttl = cfg.artifact_ttl_seconds
+        self._worker_id = cfg.worker_id or f"worker_{uuid.uuid4().hex[:8]}"
+        self._max_concurrency = max(1, int(cfg.max_concurrency)) if cfg.max_concurrency is not None else None
         self._pool = BackgroundTaskPool(max_concurrency=self._max_concurrency, name_prefix="async-job")
         self._cancelled_uids: set[str] = set()
-        self._credential_provider = credential_provider
-        self._task_event_listener = task_event_listener
-        self._delivery_message_builder = delivery_message_builder
-        self._failure_message_builder = failure_message_builder
-        self._error_formatter = error_formatter
+        self._credential_provider = cfg.credential_provider
+        self._task_event_listener = cfg.task_event_listener
+        self._delivery_message_builder = cfg.delivery_message_builder
+        self._failure_message_builder = cfg.failure_message_builder
+        self._error_formatter = cfg.error_formatter
 
     @property
     def _tasks(self) -> dict[str, asyncio.Task[Any]]:

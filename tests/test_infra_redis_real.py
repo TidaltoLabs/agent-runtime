@@ -12,6 +12,8 @@ from tidaltolabs.agent_protocol import ContentDeltaPayload, DonePayload, SseEven
 
 from tidaltolabs.agent_runtime import (
     HitlDraft,
+    RedisBrokerConfig,
+    RedisBrokerConnection,
     RedisDispatchPayloadStore,
     RedisHitlDraftStore,
     RedisStreamBroker,
@@ -34,8 +36,14 @@ async def test_real_redis_streams_pubsub_cancel_and_evalsha() -> None:
 
     client = aioredis.from_url(TEST_REDIS_URL, decode_responses=True)
     prefix = f"agent:it:{uuid.uuid4().hex[:8]}:"
-    worker_a = RedisStreamBroker(redis_client=client, key_prefix=prefix, cancel_grace_seconds=0.05)
-    worker_b = RedisStreamBroker(redis_client=client, key_prefix=prefix, cancel_grace_seconds=0.05)
+    worker_a = RedisStreamBroker(
+        RedisBrokerConnection(redis_client=client),
+        config=RedisBrokerConfig(key_prefix=prefix, cancel_grace_seconds=0.05),
+    )
+    worker_b = RedisStreamBroker(
+        RedisBrokerConnection(redis_client=client),
+        config=RedisBrokerConfig(key_prefix=prefix, cancel_grace_seconds=0.05),
+    )
     started = asyncio.Event()
 
     async def _runner(rid: str) -> AsyncIterator[SseEventFrame]:
@@ -96,7 +104,7 @@ async def test_real_redis_empty_stream_eviction_raises_gap_410() -> None:
 
     client = aioredis.from_url(TEST_REDIS_URL, decode_responses=True)
     prefix = f"agent:itgap:{uuid.uuid4().hex[:8]}:"
-    broker = RedisStreamBroker(redis_client=client, key_prefix=prefix)
+    broker = RedisStreamBroker(RedisBrokerConnection(redis_client=client), config=RedisBrokerConfig(key_prefix=prefix))
 
     async def _runner(_rid: str) -> AsyncIterator[SseEventFrame]:
         yield SseEventFrame(event="content_delta", seq=1, payload=ContentDeltaPayload(seq=1, delta="a"))

@@ -35,12 +35,16 @@ from tidaltolabs.agent_runtime import (
 
 from tidaltolabs.agent_runtime_sqlalchemy import (
     BoundSessionProvider,
+    EmbeddedAuditOptions,
+    EmbeddedAuditTableSpec,
     EmbeddedJsonAuditStore,
     EngineSessionProvider,
     MappedSqlConversationStore,
     MappedSqlTaskLedgerStore,
     MappedSqlToolAuditStore,
     MessageCodecAdapter,
+    MessageCodecTableSpec,
+    MessageRowCodec,
     SessionFactoryProvider,
     SqlAlchemyStoreSuite,
     TableMappingSpec,
@@ -282,25 +286,27 @@ async def test_mapped_tool_audit_message_codec_and_flat_embedded_audit() -> None
 
         msg_adapter = MessageCodecAdapter(
             sp,
-            table=msg_tbl,
-            row_to_message=lambda r: CanonicalMessage(
-                id=str(r["message_uid"]),
-                role=r["role"],
-                blocks=[TextBlock(text=str(r["content"]))],
-                metadata={"seq": r["seq"]},
+            MessageCodecTableSpec(table=msg_tbl),
+            MessageRowCodec(
+                row_to_message=lambda r: CanonicalMessage(
+                    id=str(r["message_uid"]),
+                    role=r["role"],
+                    blocks=[TextBlock(text=str(r["content"]))],
+                    metadata={"seq": r["seq"]},
+                ),
+                message_to_row_values=lambda cid, m, seq: {
+                    "message_uid": m.id or "m",
+                    "conversation_uid": cid,
+                    "run_id": str(m.metadata.get("runId") or "r_emb"),
+                    "user_id": 7,
+                    "mode": "data",
+                    "seq": seq,
+                    "role": m.role,
+                    "content": m.plain_text(),
+                    "evidence": {"bad": "data"},
+                    "created_at": now,
+                },
             ),
-            message_to_row_values=lambda cid, m, seq: {
-                "message_uid": m.id or "m",
-                "conversation_uid": cid,
-                "run_id": str(m.metadata.get("runId") or "r_emb"),
-                "user_id": 7,
-                "mode": "data",
-                "seq": seq,
-                "role": m.role,
-                "content": m.plain_text(),
-                "evidence": {"bad": "data"},
-                "created_at": now,
-            },
         )
         assert await msg_adapter.get_recent_messages("c1", limit=0) == []
         assert await msg_adapter.append_messages("c1", []) == 0
@@ -318,12 +324,8 @@ async def test_mapped_tool_audit_message_codec_and_flat_embedded_audit() -> None
 
         emb = EmbeddedJsonAuditStore(
             sp,
-            table=msg_tbl,
-            json_column="evidence",
-            nested_key=None,
-            user_id_column="user_id",
-            owner_codec=int,
-            legacy_guard_source_aliases={"legacy_d3": "decision_model"},
+            EmbeddedAuditTableSpec(table=msg_tbl, json_column="evidence", nested_key=None, user_id_column="user_id"),
+            options=EmbeddedAuditOptions(owner_codec=int, legacy_guard_source_aliases={"legacy_d3": "decision_model"}),
         )
         await emb.record_turn_audit(
             TurnAuditRecord(

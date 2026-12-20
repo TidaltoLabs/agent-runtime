@@ -26,7 +26,7 @@ from tidaltolabs.agent_core import (
     local_tool,
 )
 from tidaltolabs.agent_core.hooks import RouteVerdict
-from tidaltolabs.agent_llm import LlmKitConfig, LlmRouter, ModelSpec, ProviderConfig, SlotBinding
+from tidaltolabs.agent_llm import LlmKitConfig, LlmRouter, ModelSpec, ProviderConfig, RouterOptions, SlotBinding
 from tidaltolabs.agent_protocol import AsyncTaskRecord
 from tidaltolabs.agent_runtime import (
     ArtifactSecurityError,
@@ -38,6 +38,8 @@ from tidaltolabs.agent_runtime import (
     InMemoryTaskLedgerStore,
     LocalFsArtifactStore,
     TurnLifecycleCoordinator,
+    TurnPorts,
+    TurnRunnerConfig,
 )
 
 from tidaltolabs.agent_runtime_fastapi import (
@@ -92,7 +94,7 @@ def _build_llm(*, delay_chat: float = 0.0) -> LlmRouter:
         },
         slots={"chat.main": SlotBinding(slot="chat.main", kind="chat", primary="mock/chat-m")},
     )
-    return LlmRouter(cfg, http_client=httpx.AsyncClient(transport=transport))
+    return LlmRouter(cfg, options=RouterOptions(http_client=httpx.AsyncClient(transport=transport)))
 
 
 class _DemoJobExecutor:
@@ -143,7 +145,7 @@ def _header_user_resolver(request: Request) -> RequestUser:
 
 
 async def test_fastapi_router_end_to_end_and_ownership_guards() -> None:
-    assert __version__ == "1.1.0rc1"
+    assert __version__ == "1.1.0rc2"
     llm = _build_llm()
     app = AgentRuntimeApp(llm=llm)
     app.register_mode(ModeSpec(name="default", system_prompt="你是测试助手"))
@@ -160,12 +162,7 @@ async def test_fastapi_router_end_to_end_and_ownership_guards() -> None:
         conversations=conversations,
         broker=broker,
     )
-    coord = TurnLifecycleCoordinator(
-        app=app,
-        broker=broker,
-        history=conversations,
-        jobs=jobs,
-    )
+    coord = TurnLifecycleCoordinator(app=app, broker=broker, ports=TurnPorts(history=conversations, jobs=jobs))
 
     web = FastAPI()
     web.include_router(
@@ -266,12 +263,7 @@ async def test_fastapi_busy_conflict_and_cancel_active_run_and_task() -> None:
         conversations=conversations,
         broker=broker,
     )
-    coord = TurnLifecycleCoordinator(
-        app=app,
-        broker=broker,
-        history=conversations,
-        jobs=jobs,
-    )
+    coord = TurnLifecycleCoordinator(app=app, broker=broker, ports=TurnPorts(history=conversations, jobs=jobs))
 
     web = FastAPI()
     web.include_router(
@@ -348,10 +340,8 @@ async def test_fastapi_new_endpoints_conversations_snapshots_and_audits() -> Non
     coord = TurnLifecycleCoordinator(
         app=app,
         broker=broker,
-        history=conversations,
-        audits=audits,
-        jobs=jobs,
-        auto_compact_history=False,
+        ports=TurnPorts(history=conversations, audits=audits, jobs=jobs),
+        config=TurnRunnerConfig(auto_compact_history=False),
     )
     web = FastAPI()
     web.include_router(
@@ -447,12 +437,7 @@ async def test_fastapi_multitenant_security_and_modular_port_mounting(
         conversations=conversations,
         broker=broker,
     )
-    coord = TurnLifecycleCoordinator(
-        app=app,
-        broker=broker,
-        history=conversations,
-        jobs=jobs,
-    )
+    coord = TurnLifecycleCoordinator(app=app, broker=broker, ports=TurnPorts(history=conversations, jobs=jobs))
 
     # 默认 allow_anonymous=False 时未传 user_resolver 必抛 ValueError
     with pytest.raises(ValueError, match="user_resolver"):
@@ -505,9 +490,7 @@ async def test_fastapi_multitenant_security_and_modular_port_mounting(
     assert body_null.selected_option_id is None
 
     # 无会话任务取消权限校验
-    await ledger.create_task(
-        AsyncTaskRecord(task_uid="t_orphan", task_type="job", title="无主", status="running")
-    )
+    await ledger.create_task(AsyncTaskRecord(task_uid="t_orphan", task_type="job", title="无主", status="running"))
     assert tc.post("/tasks/t_orphan/cancel", headers={"X-User": "bob"}).status_code == 403
 
     owned_art = await fs_artifacts.save(
@@ -595,11 +578,7 @@ async def test_fastapi_hitl_resolution_passthrough_and_dispatch_summary_isolatio
         broker=broker,
     )
     coord = TurnLifecycleCoordinator(
-        app=app,
-        broker=broker,
-        history=conversations,
-        audits=audits,
-        jobs=jobs,
+        app=app, broker=broker, ports=TurnPorts(history=conversations, audits=audits, jobs=jobs)
     )
 
     api = FastAPI()
