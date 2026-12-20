@@ -11,6 +11,7 @@ from datetime import datetime
 from typing import Any
 
 from sqlalchemy import ColumnElement, RowMapping, and_, func, or_, select, text
+from sqlalchemy import String as SaString
 from sqlalchemy.exc import IntegrityError, OperationalError
 from tidaltolabs.agent_protocol import CanonicalMessage
 from tidaltolabs.agent_runtime import ConversationAccessError
@@ -95,6 +96,104 @@ class MessageCodecAdapter:
         except (ValueError, TypeError) as exc:
             raise ConversationAccessError("会话属主标识无法编码，拒绝跨用户访问。") from exc
 
+    def _uses_parent_fk(self) -> bool:
+        """判定是否启用拓扑 A（外键子表：仅存外键列，无冗余字符串 conversation_uid 列）。"""
+        pj = self._parent_join
+        if pj is None:
+            return False
+        return (
+            pj.fk_column in self._tbl.c
+            and pj.fk_column != pj.conversation_uid_column
+            and (self._conv_col == pj.fk_column or self._conv_col not in self._tbl.c)
+        )
+
+    def _filter_column(self) -> Any:
+        """返回当前表拓扑对应的会话过滤列（拓扑 A 为外键列，拓扑 B 为会话键列）。"""
+        if self._uses_parent_fk() and self._parent_join is not None:
+            return self._tbl.c[self._parent_join.fk_column]
+        return self._tbl.c[self._conv_col]
+
+    async def _resolve_parent_context(
+        self,
+        db: DbExecutor,
+        conversation_uid: str,
+        user_id: str | int | None,
+        *,
+        for_write: bool,
+    ) -> tuple[bool, Any]:
+        """解析父会话上下文与子表过滤键；对父会话缺失与跨用户访问一律 Fail-Closed。"""
+        if not self._uses_parent_fk():
+            await self._assert_owner(db, conversation_uid, user_id)
+            return True, self._encode_conv_key(conversation_uid)
+
+        pj = self._parent_join
+        assert pj is not None
+        ptbl = pj.sa_table
+        conv_col = ptbl.c[pj.conversation_uid_column]
+        pk_col = ptbl.c[pj.parent_pk_column]
+        lookup_conv: Any = conversation_uid
+        if pj.id_codec is not None and not isinstance(conv_col.type, SaString):
+            ok_id, encoded_id = pj.try_encode_id(conversation_uid)
+            if not ok_id:
+                if for_write:
+                    raise ConversationAccessError("会话标识无法编码，拒绝写入。")
+                return False, None
+            lookup_conv = encoded_id
+
+        has_parent_owner_col = pj.user_id_column is not None and pj.user_id_column in ptbl.c
+        check_parent_owner = user_id is not None and self._owner_checker is None and has_parent_owner_col
+        encoded_owner: Any = None
+        if check_parent_owner:
+            ok_owner, encoded_owner = pj.try_encode_owner(user_id)
+            if not ok_owner:
+                raise ConversationAccessError("会话属主标识无法编码，拒绝跨用户访问。")
+
+        select_cols: list[Any] = [pk_col]
+        if check_parent_owner and pj.user_id_column is not None:
+            select_cols.append(ptbl.c[pj.user_id_column])
+        row = (
+            await db.execute(select(*select_cols).where(conv_col == lookup_conv).limit(1))
+        ).first()
+        if row is None:
+            if for_write:
+                raise ConversationAccessError("未找到目标父会话，拒绝写入。")
+            return False, None
+
+        parent_pk = row[0]
+        if user_id is not None:
+            if self._owner_checker is not None:
+                if not await self._owner_checker(db, conversation_uid, user_id):
+                    raise ConversationAccessError("会话属主校验未通过，禁止跨用户访问或写入。")
+            elif check_parent_owner:
+                parent_owner = row[1]
+                if parent_owner is None or str(parent_owner) != str(encoded_owner):
+                    raise ConversationAccessError("会话已被其他用户占用，禁止跨用户访问或写入。")
+            elif self._user_id_col and self._user_id_col in self._tbl.c:
+                encoded = self._encode_owner_or_deny(user_id)
+                conflict = (
+                    await db.execute(
+                        select(self._tbl.c[self._user_id_col])
+                        .where(
+                            and_(
+                                self._tbl.c[pj.fk_column] == parent_pk,
+                                or_(
+                                    self._tbl.c[self._user_id_col] != encoded,
+                                    self._tbl.c[self._user_id_col].is_(None),
+                                ),
+                            )
+                        )
+                        .limit(1)
+                    )
+                ).first()
+                if conflict is not None:
+                    raise ConversationAccessError("会话已被其他用户占用，禁止跨用户访问或写入。")
+            else:
+                raise ConversationAccessError(
+                    "MessageCodecAdapter 未配置可用的属主校验机制（user_id_column / parent_join / owner_checker），"
+                    "已按 Fail-Closed 拒绝带 user_id 的访问。"
+                )
+        return True, parent_pk
+
     async def _assert_owner(
         self,
         db: DbExecutor,
@@ -114,14 +213,21 @@ class MessageCodecAdapter:
             ok, encoded = pj.try_encode_owner(user_id)
             if not ok:
                 raise ConversationAccessError("会话属主标识无法编码，拒绝跨用户访问。")
+            conv_col = ptbl.c[pj.conversation_uid_column]
+            lookup_conv: Any = conversation_uid
+            if pj.id_codec is not None and not isinstance(conv_col.type, SaString):
+                ok_id, encoded_id = pj.try_encode_id(conversation_uid)
+                if not ok_id:
+                    raise ConversationAccessError("会话标识无法编码，拒绝跨用户访问。")
+                lookup_conv = encoded_id
             row = (
                 await db.execute(
-                    select(ptbl.c[pj.user_id_column])
-                    .where(ptbl.c[pj.conversation_uid_column] == conversation_uid)
-                    .limit(1)
+                    select(ptbl.c[pj.user_id_column]).where(conv_col == lookup_conv).limit(1)
                 )
             ).first()
-            if row is not None and str(row[0]) != str(encoded):
+            if row is None:
+                raise ConversationAccessError("未找到目标父会话，拒绝跨用户访问或写入。")
+            if row[0] is None or str(row[0]) != str(encoded):
                 raise ConversationAccessError("会话已被其他用户占用，禁止跨用户访问或写入。")
             return
         if self._user_id_col and self._user_id_col in self._tbl.c:
@@ -160,12 +266,18 @@ class MessageCodecAdapter:
     ) -> list[CanonicalMessage]:
         eff_limit = max(0, int(limit))
         tbl = self._tbl
+        filter_col = self._filter_column()
         async with self._sp.read_session() as db:
-            await self._assert_owner(db, conversation_uid, user_id)
-            if eff_limit == 0:
+            found, filter_val = await self._resolve_parent_context(
+                db,
+                conversation_uid,
+                user_id,
+                for_write=False,
+            )
+            if not found or eff_limit == 0:
                 return []
             conds: list[ColumnElement[bool]] = [
-                tbl.c[self._conv_col] == self._encode_conv_key(conversation_uid),
+                filter_col == filter_val,
                 *self._active_where,
             ]
             if before_seq is not None:
@@ -188,10 +300,18 @@ class MessageCodecAdapter:
         user_id: str | int | None = None,
     ) -> list[CanonicalMessage]:
         tbl = self._tbl
+        filter_col = self._filter_column()
         async with self._sp.read_session() as db:
-            await self._assert_owner(db, conversation_uid, user_id)
+            found, filter_val = await self._resolve_parent_context(
+                db,
+                conversation_uid,
+                user_id,
+                for_write=False,
+            )
+            if not found:
+                return []
             conds: list[ColumnElement[bool]] = [
-                tbl.c[self._conv_col] == self._encode_conv_key(conversation_uid),
+                filter_col == filter_val,
                 tbl.c[self._seq_col] > max(0, after_seq),
                 *self._active_where,
             ]
@@ -214,10 +334,17 @@ class MessageCodecAdapter:
         if not messages:
             if user_id is not None:
                 async with self._sp.read_session() as db:
-                    await self._assert_owner(db, conversation_uid, user_id)
+                    await self._resolve_parent_context(
+                        db,
+                        conversation_uid,
+                        user_id,
+                        for_write=True,
+                    )
             return 0
         tbl = self._tbl
-        conv_key = self._encode_conv_key(conversation_uid)
+        use_parent_fk = self._uses_parent_fk()
+        pj = self._parent_join
+        filter_col = self._filter_column()
         max_attempts = 5
         async with self._conv_lock(conversation_uid):
             for attempt in range(max_attempts):
@@ -232,24 +359,42 @@ class MessageCodecAdapter:
                             ),
                             {"conversation_uid": conversation_uid},
                         )
-                    await self._assert_owner(db, conversation_uid, user_id)
+                    _, filter_val = await self._resolve_parent_context(
+                        db,
+                        conversation_uid,
+                        user_id,
+                        for_write=True,
+                    )
                     async with db.begin_nested():
                         max_seq = (
                             await db.execute(
                                 select(func.coalesce(func.max(tbl.c[self._seq_col]), 0)).where(
-                                    tbl.c[self._conv_col] == conv_key
+                                    filter_col == filter_val
                                 )
                             )
                         ).scalar_one()
                         seq = int(max_seq or 0)
                         rows_to_insert: list[dict[str, Any]] = []
+                        encoded_child_owner: Any = None
+                        fill_child_owner = (
+                            self._user_id_col is not None
+                            and self._user_id_col in tbl.c
+                            and user_id is not None
+                        )
+                        if fill_child_owner and user_id is not None:
+                            encoded_child_owner = self._encode_owner_or_deny(user_id)
                         for msg in messages:
                             seq += 1
-                            rows_to_insert.append(self._message_to_row_values(conversation_uid, msg, seq))
+                            row_vals = self._message_to_row_values(conversation_uid, msg, seq)
+                            if use_parent_fk and pj is not None:
+                                row_vals.setdefault(pj.fk_column, filter_val)
+                            if fill_child_owner and self._user_id_col is not None:
+                                row_vals.setdefault(self._user_id_col, encoded_child_owner)
+                            rows_to_insert.append(row_vals)
                         await db.execute(tbl.insert(), rows_to_insert)
                         total = (
                             await db.execute(
-                                select(func.count()).select_from(tbl).where(tbl.c[self._conv_col] == conv_key)
+                                select(func.count()).select_from(tbl).where(filter_col == filter_val)
                             )
                         ).scalar_one()
                         return int(total or 0)

@@ -129,7 +129,7 @@ class _MinimalHistoryOnly:
 
 async def test_minimal_turn_lifecycle_coordinator_and_frame_transform() -> None:
     """验证 TurnLifecycleCoordinator 仅凭最小 TurnHistoryPort 即可运行，并支持 FrameTransform 与流直读。"""
-    assert __version__ == "1.1.0rc2"
+    assert __version__ == "1.1.0rc3"
     llm = _build_llm()
     app = AgentRuntimeApp(llm=llm)
     app.register_mode(ModeSpec(name="default", system_prompt="sys"))

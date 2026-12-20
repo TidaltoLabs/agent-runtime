@@ -1648,3 +1648,224 @@ async def test_turn_runner_parallel_tools_batch_upsert_end_to_end() -> None:
     _ = LlmMessage(role="tool", blocks=(LlmContentBlock(type="tool_result", call_id="x", name="y", content="z"),))
     await runner.shutdown()
     await app.aclose()
+
+
+async def test_turn_runner_hitl_pause_c1_c2_pairing_and_resume_writeback() -> None:
+    """回归：[c1(pause_hitl), c2(unrun)] 搭配 TurnRunner + ToolResultPairingPort。
+
+    断言：
+    1) c1 绝未被写入 hitl_paused_skip_reason；
+    2) TurnRunner 按 TurnRunnerConfig.paused_sibling_placeholder 向 pairing_port 传入占位（未预写时补齐 c2）；
+    3) 模拟审批恢复后 c1 真实结果正确写回。
+    """
+    from tidaltolabs.agent_core.prompts import DEFAULT_PROMPT_CATALOG
+
+    skip_reason = DEFAULT_PROMPT_CATALOG.hitl_paused_skip_reason
+    custom_placeholder = "自定义暂停占位文本"
+
+    class _RecordingPlaceholderStore(_InMemoryPairingStore):
+        def __init__(self) -> None:
+            super().__init__()
+            self.repaired_placeholders: list[tuple[str, str | None, str]] = []
+
+        async def repair_paused_siblings(
+            self,
+            conversation_uid: str,
+            *,
+            paused_call_id: str | None = None,
+            placeholder_content: str = "（该工具调用因人工确认暂停暂未执行。）",
+        ) -> int:
+            self.repaired_placeholders.append((conversation_uid, paused_call_id, placeholder_content))
+            return await super().repair_paused_siblings(
+                conversation_uid,
+                paused_call_id=paused_call_id,
+                placeholder_content=placeholder_content,
+            )
+
+    # 场景 A：真实 AgentRuntimeApp + RiskApprovalBeforeToolHook 触发 [c1(pause_hitl), c2(unrun)]
+    llm_a = _build_llm(
+        [
+            [
+                {
+                    "choices": [
+                        {
+                            "index": 0,
+                            "delta": {
+                                "tool_calls": [
+                                    {
+                                        "index": 0,
+                                        "id": "c1",
+                                        "type": "function",
+                                        "function": {"name": "danger_op", "arguments": "{}"},
+                                    },
+                                    {
+                                        "index": 1,
+                                        "id": "c2",
+                                        "type": "function",
+                                        "function": {"name": "safe_op", "arguments": "{}"},
+                                    },
+                                ]
+                            },
+                            "finish_reason": None,
+                        }
+                    ]
+                },
+                {"choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}]},
+            ]
+        ]
+    )
+    app_a = AgentRuntimeApp(llm=llm_a)
+    app_a.register_mode(ModeSpec(name="im", system_prompt="sys", model_slots={"main": "chat.main"}))
+
+    async def _noop_handler(_args: dict[str, Any], _ctx: Any) -> ToolResult:
+        return ToolResult(ok=True, text="real-c1-result")
+
+    app_a.register_tool(
+        ToolSpec(
+            name="danger_op",
+            description="danger",
+            parameters_schema={"type": "object", "properties": {}},
+            handler=_noop_handler,
+            risk_level=ToolRiskLevel.APPROVAL_REQUIRED,
+        )
+    )
+    app_a.register_tool(
+        ToolSpec(
+            name="safe_op",
+            description="safe",
+            parameters_schema={"type": "object", "properties": {}},
+            handler=_noop_handler,
+            risk_level=ToolRiskLevel.READ,
+        )
+    )
+    app_a.register_hook(RiskApprovalBeforeToolHook())
+
+    store_a = _RecordingPlaceholderStore()
+    runner_a = TurnRunner(
+        app=app_a,
+        ports=TurnPorts(history=store_a, pairing_port=store_a),
+        config=TurnRunnerConfig(
+            auto_compact_history=False,
+            paused_sibling_placeholder=custom_placeholder,
+        ),
+    )
+    outcome_a = await runner_a.run_turn(
+        TurnLoadRequest(conversation_uid="conv_c1_c2_real", message="run", user_id="u1", mode="im")
+    )
+    assert outcome_a.finish_reason == "hitl_paused"
+    assert ("conv_c1_c2_real", "c1", custom_placeholder) in store_a.repaired_placeholders
+    results_a = [
+        blk
+        for msg in store_a.messages["conv_c1_c2_real"]
+        for blk in msg.blocks
+        if isinstance(blk, ToolResultBlock)
+    ]
+    c1_results_a = [b for b in results_a if b.call_id == "c1"]
+    c2_results_a = [b for b in results_a if b.call_id == "c2"]
+    assert c1_results_a == [], "paused call c1 绝不能被写入 hitl_paused_skip_reason 或提前占位"
+    assert len(c2_results_a) == 1 and c2_results_a[0].content == skip_reason
+
+    # 模拟审批恢复后写回 c1 真实结果
+    assert (
+        await store_a.upsert_tool_result(
+            "conv_c1_c2_real",
+            call_id="c1",
+            name="danger_op",
+            content="approved-c1-ok",
+            is_error=False,
+        )
+        is True
+    )
+    after_resume_a = [
+        blk
+        for msg in store_a.messages["conv_c1_c2_real"]
+        for blk in msg.blocks
+        if isinstance(blk, ToolResultBlock)
+    ]
+    assert {b.call_id: b.content for b in after_resume_a} == {
+        "c1": "approved-c1-ok",
+        "c2": skip_reason,
+    }
+
+    # 场景 B：未预先写入 c2 工具结果时，TurnRunner.repair_paused_siblings 必须按 paused_sibling_placeholder 补齐 c2
+    llm_b = _build_llm([[{"choices": [{"index": 0, "delta": {"content": "ok"}, "finish_reason": "stop"}]}]])
+    app_b = AgentRuntimeApp(llm=llm_b)
+    app_b.register_mode(ModeSpec(name="im", system_prompt="sys", model_slots={"main": "chat.main"}))
+
+    async def _paused_without_sibling_result(*_args: Any, **kwargs: Any) -> AsyncIterator[SseEventFrame]:
+        on_step_persisted = kwargs.get("on_step_persisted")
+        if on_step_persisted is not None:
+            await on_step_persisted(
+                [
+                    LlmMessage(
+                        role="assistant",
+                        blocks=(
+                            LlmContentBlock(type="tool_call", call_id="c1", name="danger_op", arguments={}),
+                            LlmContentBlock(type="tool_call", call_id="c2", name="safe_op", arguments={}),
+                        ),
+                    )
+                ],
+                "assistant_tool_calls",
+            )
+        from tidaltolabs.agent_protocol import DonePayload
+
+        yield SseEventFrame(
+            event="hitl_request",
+            seq=1,
+            payload=HitlRequestEventPayload(seq=1, request_id="approval_c1", kind="approval", prompt="确认"),
+        )
+        yield SseEventFrame(
+            event="done",
+            seq=2,
+            payload=DonePayload(seq=2, finish_reason="hitl_paused"),
+        )
+
+    app_b.run_turn = _paused_without_sibling_result  # type: ignore[method-assign]
+    store_b = _RecordingPlaceholderStore()
+    runner_b = TurnRunner(
+        app=app_b,
+        ports=TurnPorts(history=store_b, pairing_port=store_b),
+        config=TurnRunnerConfig(
+            auto_compact_history=False,
+            paused_sibling_placeholder=custom_placeholder,
+        ),
+    )
+    outcome_b = await runner_b.run_turn(
+        TurnLoadRequest(conversation_uid="conv_c1_c2_ph", message="run", user_id="u1", mode="im")
+    )
+    assert outcome_b.finish_reason == "hitl_paused"
+    results_b = [
+        blk
+        for msg in store_b.messages["conv_c1_c2_ph"]
+        for blk in msg.blocks
+        if isinstance(blk, ToolResultBlock)
+    ]
+    assert [b for b in results_b if b.call_id == "c1"] == []
+    c2_results_b = [b for b in results_b if b.call_id == "c2"]
+    assert len(c2_results_b) == 1 and c2_results_b[0].content == custom_placeholder
+
+    assert (
+        await store_b.upsert_tool_result(
+            "conv_c1_c2_ph",
+            call_id="c1",
+            name="danger_op",
+            content="approved-c1-ok",
+            is_error=False,
+        )
+        is True
+    )
+    after_resume_b = [
+        blk
+        for msg in store_b.messages["conv_c1_c2_ph"]
+        for blk in msg.blocks
+        if isinstance(blk, ToolResultBlock)
+    ]
+    assert {b.call_id: b.content for b in after_resume_b} == {
+        "c1": "approved-c1-ok",
+        "c2": custom_placeholder,
+    }
+
+    await runner_a.shutdown()
+    await runner_b.shutdown()
+    await app_a.aclose()
+    await app_b.aclose()

@@ -2,6 +2,20 @@
 
 所有重要变更都将记录在本文件中。格式遵循 Keep a Changelog。
 
+## [1.1.0-rc.3] - 2026-12-20
+
+### 修复
+- **`MessageCodecAdapter` 完整落地 `ParentJoinSpec` 双拓扑与 Fail-Closed（P1）**：
+  - 新增 `_uses_parent_fk()` 与统一父会话解析 `_resolve_parent_context()`：当子表仅含整型/外部主键 FK 列且无冗余字符串 `conversation_uid` 列时（拓扑 A），自动通过父表解析 `parent_pk`（支持 `id_codec` 与 `owner_codec` 预校验编码），统一将读写/`max_seq`/`count` 的 `WHERE` 切换至 `tbl.c[pj.fk_column] == parent_pk`，并在 `append_messages` 时自动 `setdefault` 回填外键与可选 `user_id`；父会话不存在时读返回 `[]`，写（含空列表带 `user_id`）抛 `ConversationAccessError`；父表 `user_id` 为 `NULL` 或不匹配时严格拒绝。
+  - 拓扑 B（子表自带字符串 `conversation_uid` 列、仅借 `parent_join` 查父表属主）修复父表查无此会话（`row is None`）或属主列为 `NULL` 时静默放行的漏洞，统一按 Fail-Closed 抛 `ConversationAccessError`。
+
+### 测试
+- 在 `packages/agent-runtime-sqlalchemy/tests/test_m31_pg_safety_and_adapters.py` 新增拓扑 A 外键子表与拓扑 B 缺失父会话 Fail-Closed 回归单测（覆盖 `verify_history_port_contract`、跨用户隔离、空列表带 `user_id` 写入拒绝与自动外键/属主回填）。
+- 在 `tests/test_orthogonal_runner_and_mapper.py` 新增 `[c1(pause_hitl), c2(unrun)]` 搭配 `TurnRunner` + `ToolResultPairingPort` 回归单测，覆盖 `c1` 未被误写 `hitl_paused_skip_reason`、`c2` 按 `paused_sibling_placeholder` 补齐与审批恢复后 `c1` 真实结果写回。
+
+### 版本
+- 全 3 包（主包、`sqlalchemy`、`fastapi`）锁步升版至 `1.1.0rc3`，跨仓及内部 `tidaltolabs-*` 依赖下界统一为 `>=1.1.0rc3,<2.0`。
+
 ## [1.1.0-rc.2] - 2026-12-20
 
 ### 破坏性变更

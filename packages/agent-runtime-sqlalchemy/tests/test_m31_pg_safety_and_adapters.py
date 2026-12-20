@@ -13,6 +13,7 @@ from sqlalchemy import (
     JSON,
     Column,
     DateTime,
+    ForeignKey,
     Integer,
     MetaData,
     String,
@@ -42,6 +43,7 @@ from tidaltolabs.agent_runtime import (
 from tidaltolabs.agent_runtime.testing import (
     assert_tool_result_pairing_port_batch_contract,
     verify_conversation_store_contract,
+    verify_history_port_contract,
     verify_task_ledger_contract,
     verify_tool_result_pairing_contract,
 )
@@ -1318,6 +1320,151 @@ async def test_message_codec_parent_join_strict_encoded_owner_check() -> None:
         # 攻击者传入未编码值 "101" -> encoded=201 != 101，必须拒绝
         with pytest.raises(ConversationAccessError):
             await adapter.get_recent_messages("c_shift", user_id="101")
+    finally:
+        await engine.dispose()
+
+
+async def test_message_codec_adapter_parent_fk_child_table_and_fail_closed() -> None:
+    """回归：拓扑 A（仅含整型 FK 列、无字符串 conversation_uid 列）完整读写隔离与 Fail-Closed。"""
+    engine = create_async_engine("sqlite+aiosqlite:///:memory:")
+    md = MetaData()
+    conv_tbl = Table(
+        "mc_fk_conv",
+        md,
+        Column("id", Integer, primary_key=True, autoincrement=True),
+        Column("conversation_uid", String(64), unique=True, nullable=False),
+        Column("user_id", Integer, nullable=True),
+    )
+    msg_tbl = Table(
+        "mc_fk_msg",
+        md,
+        Column("id", Integer, primary_key=True, autoincrement=True),
+        Column("conversation_id", Integer, ForeignKey("mc_fk_conv.id"), nullable=False),
+        Column("seq", Integer, nullable=False),
+        Column("role", String(16), nullable=False),
+        Column("content", Text, nullable=False),
+    )
+    msg_owner_tbl = Table(
+        "mc_fk_msg_owner",
+        md,
+        Column("id", Integer, primary_key=True, autoincrement=True),
+        Column("conversation_id", Integer, ForeignKey("mc_fk_conv.id"), nullable=False),
+        Column("user_id", Integer, nullable=False),
+        Column("seq", Integer, nullable=False),
+        Column("role", String(16), nullable=False),
+        Column("content", Text, nullable=False),
+    )
+    async with engine.begin() as conn:
+        await conn.run_sync(md.create_all)
+        await conn.execute(conv_tbl.insert().values(id=10, conversation_uid="c_fk_1", user_id=101))
+        await conn.execute(conv_tbl.insert().values(id=11, conversation_uid="c_fk_null_owner", user_id=None))
+
+    def _row_to_msg(r: Any) -> CanonicalMessage:
+        return CanonicalMessage(id=str(r["id"]), role=r["role"], blocks=[TextBlock(text=str(r["content"]))])
+
+    def _msg_to_vals(_cid: str, m: CanonicalMessage, seq: int) -> dict[str, Any]:
+        # 故意不返回 conversation_id 与 user_id，验证适配器自动回填
+        return {"seq": seq, "role": m.role, "content": m.plain_text()}
+
+    pj = ParentJoinSpec(
+        parent_table=conv_tbl,
+        fk_column="conversation_id",
+        parent_pk_column="id",
+        conversation_uid_column="conversation_uid",
+        user_id_column="user_id",
+        owner_codec=int,
+    )
+    msg_adapter = MessageCodecAdapter(
+        engine,
+        MessageCodecTableSpec(table=msg_tbl, conversation_id_column="conversation_id", parent_join=pj),
+        MessageRowCodec(row_to_message=_row_to_msg, message_to_row_values=_msg_to_vals),
+    )
+    sample_msg = CanonicalMessage(id="m_fk", role="user", blocks=[TextBlock(text="hello")])
+
+    try:
+        await verify_history_port_contract(
+            msg_adapter,
+            conversation_uid="c_fk_1",
+            user_id=101,
+            other_user_id=202,
+            check_owner_isolation=True,
+        )
+        # get_messages 正常按 seq 正序返回
+        all_msgs = await msg_adapter.get_messages("c_fk_1", after_seq=1, limit=10, user_id=101)
+        assert len(all_msgs) == 2
+
+        # 跨用户读取/写入与不可编码属主必须拒绝
+        with pytest.raises(ConversationAccessError):
+            await msg_adapter.get_messages("c_fk_1", user_id=202)
+        with pytest.raises(ConversationAccessError):
+            await msg_adapter.get_recent_messages("c_fk_1", user_id="bad-owner")
+
+        # 父表 user_id=NULL 时带 user_id 访问必须 Fail-Closed
+        with pytest.raises(ConversationAccessError):
+            await msg_adapter.get_recent_messages("c_fk_null_owner", user_id=101)
+        with pytest.raises(ConversationAccessError):
+            await msg_adapter.append_messages("c_fk_null_owner", [sample_msg], user_id=101)
+
+        # 父会话不存在：读 Fail-Closed 返回 []，写（含空列表带 user_id）抛 ConversationAccessError
+        assert await msg_adapter.get_recent_messages("c_missing", user_id=101) == []
+        assert await msg_adapter.get_messages("c_missing", user_id=101) == []
+        assert await msg_adapter.get_recent_messages("c_missing") == []
+        with pytest.raises(ConversationAccessError):
+            await msg_adapter.append_messages("c_missing", [sample_msg], user_id=101)
+        with pytest.raises(ConversationAccessError):
+            await msg_adapter.append_messages("c_missing", [], user_id=101)
+        with pytest.raises(ConversationAccessError):
+            await msg_adapter.append_messages("c_missing", [sample_msg])
+
+        # 拓扑 A 子表带 user_id 列时自动回填外键与编码后属主
+        owner_adapter = MessageCodecAdapter(
+            engine,
+            MessageCodecTableSpec(
+                table=msg_owner_tbl,
+                conversation_id_column="conversation_id",
+                user_id_column="user_id",
+                owner_codec=int,
+                parent_join=pj,
+            ),
+            MessageRowCodec(row_to_message=_row_to_msg, message_to_row_values=_msg_to_vals),
+        )
+        assert await owner_adapter.append_messages("c_fk_1", [sample_msg], user_id="101") == 1
+        async with engine.connect() as conn:
+            row = (await conn.execute(select(msg_owner_tbl))).mappings().one()
+            assert row["conversation_id"] == 10
+            assert row["user_id"] == 101
+
+        # 拓扑 B（子表自带字符串 conversation_uid 列）父会话不存在时带 user_id 亦必须 Fail-Closed
+        msg_b_tbl = Table(
+            "mc_b_missing_msg",
+            md,
+            Column("id", Integer, primary_key=True, autoincrement=True),
+            Column("conversation_uid", String(64), nullable=False),
+            Column("seq", Integer, nullable=False),
+            Column("role", String(16), nullable=False),
+            Column("content", Text, nullable=False),
+        )
+        async with engine.begin() as conn:
+            await conn.run_sync(md.create_all)
+        adapter_b = MessageCodecAdapter(
+            engine,
+            MessageCodecTableSpec(table=msg_b_tbl, parent_join=pj),
+            MessageRowCodec(
+                row_to_message=_row_to_msg,
+                message_to_row_values=lambda cid, m, seq: {
+                    "conversation_uid": cid,
+                    "seq": seq,
+                    "role": m.role,
+                    "content": m.plain_text(),
+                },
+            ),
+        )
+        with pytest.raises(ConversationAccessError):
+            await adapter_b.get_recent_messages("c_missing", user_id=101)
+        with pytest.raises(ConversationAccessError):
+            await adapter_b.append_messages("c_missing", [sample_msg], user_id=101)
+        with pytest.raises(ConversationAccessError):
+            await adapter_b.append_messages("c_missing", [], user_id=101)
     finally:
         await engine.dispose()
 
