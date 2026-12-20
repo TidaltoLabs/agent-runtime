@@ -7,6 +7,7 @@ import hashlib
 from collections.abc import AsyncIterator
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from types import MappingProxyType
 from typing import Any
 
 import pytest
@@ -667,4 +668,300 @@ async def test_in_memory_object_storage_and_turn_ports_helpers(tmp_path: Path) -
     ports = InMemoryTurnPorts()
     assert isinstance(ports.empty_reply_fallback, InMemoryEmptyReplyFallbackPort)
     ports.reset()
+    await ports.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_r06_p1_1_partial_batch_upsert_does_not_duplicate_succeeded_item() -> None:
+    """R06 P1-1：单批 [item0, item1] 中 item0 成功、item1 抛异常时，仅 item1 补追加 append_messages。"""
+    from tidaltolabs.agent_runtime.runner.session import RunnerExecutionSession
+
+    item0 = ToolResultUpsertItem(call_id="c0", name="ok_tool", content="r0", is_error=False)
+    item1 = ToolResultUpsertItem(call_id="c1", name="bad_tool", content="r1", is_error=False)
+    upserted: list[str] = []
+
+    class _PartialFailPairing:
+        async def repair_paused_siblings(
+            self,
+            conversation_uid: str,
+            *,
+            paused_call_id: str | None = None,
+            placeholder_content: str = "",
+        ) -> int:
+            _ = (conversation_uid, paused_call_id, placeholder_content)
+            return 0
+
+        async def upsert_tool_result(
+            self,
+            conversation_uid: str,
+            *,
+            call_id: str,
+            name: str,
+            content: str,
+            is_error: bool = False,
+        ) -> bool:
+            _ = (conversation_uid, name, content, is_error)
+            if call_id == "c1":
+                raise RuntimeError("transient db error on c1")
+            upserted.append(call_id)
+            return True
+
+    outcomes = await default_upsert_tool_results(_PartialFailPairing(), "conv_p11", [item0, item1])
+    assert outcomes == [True, False]
+    assert upserted == ["c0"]
+
+    appended: list[CanonicalMessage] = []
+
+    class _RecordHistory:
+        async def get_recent_messages(
+            self, conversation_uid: str, *, limit: int = 40, before_seq: int | None = None
+        ) -> list[CanonicalMessage]:
+            _ = (conversation_uid, limit, before_seq)
+            return []
+
+        async def append_messages(
+            self,
+            conversation_uid: str,
+            messages: list[CanonicalMessage],
+            *,
+            user_id: str | int | None = None,
+        ) -> list[CanonicalMessage]:
+            _ = (conversation_uid, user_id)
+            appended.extend(messages)
+            return messages
+
+    app = AgentRuntimeApp(llm=None)
+    app.register_mode(ModeSpec(name="default", system_prompt="sys", model_slots={"main": "chat.main"}))
+    upserted.clear()
+    runner = TurnRunner(
+        app=app,
+        ports=TurnPorts(history=_RecordHistory(), pairing_port=_PartialFailPairing()),
+        config=TurnRunnerConfig(auto_compact_history=False, persist_intermediate_steps=True),
+    )
+    from tidaltolabs.agent_core import TurnInput
+
+    from tidaltolabs.agent_runtime.runner.config import SessionIdentity, SessionRunOptions
+
+    sess = RunnerExecutionSession(
+        runner=runner,
+        identity=SessionIdentity(
+            run_id="r_p11",
+            conversation_uid="conv_p11",
+            user_id="u1",
+            username="u1",
+            mode="default",
+            principal=None,
+        ),
+        options=SessionRunOptions(turn_input=TurnInput(message="hi", mode="default")),
+    )
+    msg = LlmMessage(
+        role="tool",
+        blocks=(
+            LlmContentBlock(type="tool_result", call_id="c0", name="ok_tool", content="r0", is_error=False),
+            LlmContentBlock(type="tool_result", call_id="c1", name="bad_tool", content="r1", is_error=False),
+        ),
+    )
+    await sess._combined_on_step_persisted([msg], "tool_results")
+    assert upserted == ["c0"]
+    assert len(appended) == 1
+    appended_ids = [b.call_id for b in appended[0].blocks if isinstance(b, ToolResultBlock)]
+    assert appended_ids == ["c1"]
+
+
+@pytest.mark.asyncio
+async def test_r06_p1_2_publish_frame_eval_only_proxy_uses_lua() -> None:
+    """R06 P1-2：无 register_script 但实现 eval 的代理在 publish_frame_to_redis 中走真 Lua。"""
+    from tidaltolabs.agent_runtime.broker.redis_codec import publish_frame_to_redis
+    from tidaltolabs.agent_runtime.broker.redis_lua import WeakClientCache
+
+    calls: list[tuple[str, int, tuple[Any, ...]]] = []
+
+    class _EvalOnlyProxy:
+        async def eval(self, script: str, numkeys: int, *args: Any) -> int:
+            calls.append((script, numkeys, args))
+            return 7 if "HINCRBY" in script else 1
+
+    frame = SseEventFrame(event="content_delta", seq=1, payload=ContentDeltaPayload(seq=1, delta="hi"))
+    seq = await publish_frame_to_redis(
+        _EvalOnlyProxy(),
+        meta_key="p:{r1}:meta",
+        stream_key="p:{r1}:events",
+        active_key="p:active:c1",
+        run_id="r1",
+        frame=frame,
+        now_iso="2026-12-20T00:00:00+00:00",
+        stream_ttl=60,
+        active_ttl=30,
+        stream_maxlen=100,
+        xadd_kwargs_cache=WeakClientCache(),
+    )
+    assert seq == 7
+    assert [c[0] for c in calls] == [LUA_PUBLISH_EVENT, LUA_RENEW_ACTIVE_RUN]
+    assert calls[0][1] == 2
+    assert calls[1][1] == 1
+
+
+@pytest.mark.asyncio
+async def test_r06_p1_3_grace_period_external_cancel_tracks_stray_without_dup_callback() -> None:
+    """R06 P1-3 & P2-5：超时阶段 2 宽限等待叠加外部取消时任务进入 _stray_tasks 且不重复挂 callback。"""
+    from tidaltolabs.agent_runtime import InMemoryRunBroker, TurnLifecycleCoordinator
+
+    ports = InMemoryTurnPorts()
+    app = AgentRuntimeApp(llm=None)
+    app.register_mode(ModeSpec(name="default", system_prompt="sys", model_slots={"main": "chat.main"}))
+    release = asyncio.Event()
+    entered_cancel = asyncio.Event()
+
+    async def _stubborn_stream(*args: Any, **kwargs: Any) -> AsyncIterator[SseEventFrame]:
+        _ = (args, kwargs)
+        yield SseEventFrame(event="content_delta", seq=1, payload=ContentDeltaPayload(seq=1, delta="x"))
+        while not release.is_set():
+            try:
+                await release.wait()
+            except asyncio.CancelledError:
+                entered_cancel.set()
+
+    app.run_turn = _stubborn_stream  # type: ignore[method-assign]
+    runner = TurnRunner(
+        app=app,
+        ports=TurnPorts(history=ports.conversations, audits=ports.audits),
+        config=TurnRunnerConfig(auto_compact_history=False, timeout_grace_seconds=5.0),
+    )
+
+    outer = asyncio.create_task(
+        runner.run_turn(
+            TurnLoadRequest(conversation_uid="c_p13_run", message="hi", user_id="u1"),
+            timeout_seconds=0.03,
+        )
+    )
+    await asyncio.wait_for(entered_cancel.wait(), timeout=1.0)
+    outer.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await outer
+    assert len(runner._stray_tasks) >= 1
+    stray_task = next(iter(runner._stray_tasks))
+    runner._track_stray_task(stray_task, label="dup_check")
+    runner._track_stray_task(stray_task, label="dup_check_2")
+    assert len(runner._stray_tasks) == 1
+    release.set()
+    await asyncio.wait_for(runner.shutdown(grace_seconds=0.2), timeout=1.0)
+
+    # 同步验证 coordinator.py 阶段 2 宽限等待叠加外部取消登记 stray
+    release_c = asyncio.Event()
+    entered_cancel_c = asyncio.Event()
+
+    async def _stubborn_coord_stream(*args: Any, **kwargs: Any) -> AsyncIterator[SseEventFrame]:
+        _ = (args, kwargs)
+        yield SseEventFrame(event="content_delta", seq=1, payload=ContentDeltaPayload(seq=1, delta="y"))
+        while not release_c.is_set():
+            try:
+                await release_c.wait()
+            except asyncio.CancelledError:
+                entered_cancel_c.set()
+
+    app2 = AgentRuntimeApp(llm=None)
+    app2.register_mode(ModeSpec(name="default", system_prompt="sys", model_slots={"main": "chat.main"}))
+    app2.run_turn = _stubborn_coord_stream  # type: ignore[method-assign]
+    runner2 = TurnRunner(
+        app=app2,
+        ports=TurnPorts(history=ports.conversations, audits=ports.audits),
+        config=TurnRunnerConfig(auto_compact_history=False, timeout_grace_seconds=5.0),
+    )
+    mem_broker = InMemoryRunBroker()
+    coord = TurnLifecycleCoordinator(broker=mem_broker, runner=runner2)
+    _cid, rid = await coord.start_turn(
+        conversation_uid="c_p13_coord", message="hi", user_id="u1", timeout_seconds=0.03
+    )
+    await asyncio.wait_for(entered_cancel_c.wait(), timeout=1.0)
+    broker_task = mem_broker._runs[rid].task
+    assert broker_task is not None
+    broker_task.cancel()
+    await asyncio.gather(broker_task, return_exceptions=True)
+    assert len(runner2._stray_tasks) >= 1
+    release_c.set()
+    await asyncio.wait_for(coord.shutdown(grace_seconds=0.2), timeout=1.0)
+
+
+def test_r06_p2_1_extract_tool_result_meta_mapping_and_scoped_ids() -> None:
+    """R06 P2-1：支持 MappingProxyType 且 placeholderCallIds 不广播给真实兄弟块。"""
+    from tidaltolabs.agent_runtime.runner.session import RunnerExecutionSession
+
+    lm = LlmMessage(
+        role="tool",
+        blocks=(
+            LlmContentBlock(type="tool_result", call_id="real_1", name="r", content="ok", is_error=False),
+            LlmContentBlock(type="tool_result", call_id="ph_1", name="p", content="paused", is_error=False),
+        ),
+        metadata=MappingProxyType(
+            {
+                "placeholder": True,
+                "placeholderReason": "hitl_paused_sibling",
+                "placeholderCallIds": ["ph_1"],
+                "result_kind": "hitl_sibling_skipped",
+            }
+        ),
+    )
+    rk_real, only_real, reason_real, meta_real = RunnerExecutionSession._extract_tool_result_meta(
+        lm, lm.blocks[0], is_hitl_resume=False
+    )
+    assert rk_real == "executed"
+    assert only_real is False
+    assert reason_real is None
+    assert meta_real == {}
+
+    rk_ph, only_ph, reason_ph, meta_ph = RunnerExecutionSession._extract_tool_result_meta(
+        lm, lm.blocks[1], is_hitl_resume=True
+    )
+    assert rk_ph == "hitl_sibling_skipped"
+    assert only_ph is True
+    assert reason_ph == "hitl_paused_sibling"
+    assert meta_ph == {"placeholder": True, "placeholderReason": "hitl_paused_sibling"}
+
+
+@pytest.mark.asyncio
+async def test_r06_p2_2_soft_timeout_without_audits_preserves_outcome() -> None:
+    """R06 P2-2：audits=None 且软超时协作退出时保留已产出的 final_text 与 timed_out 标记。"""
+    from tidaltolabs.agent_protocol import PhaseChangedPayload, StepEndPayload
+
+    ports = InMemoryTurnPorts()
+    app = AgentRuntimeApp(llm=None)
+    app.register_mode(ModeSpec(name="default", system_prompt="sys", model_slots={"main": "chat.main"}))
+
+    async def _coop_stream(*args: Any, **kwargs: Any) -> AsyncIterator[SseEventFrame]:
+        _ = (args, kwargs)
+        yield SseEventFrame(
+            event="phase_changed",
+            seq=1,
+            payload=PhaseChangedPayload(seq=1, from_phase="ingress", to_phase="route"),
+        )
+        yield SseEventFrame(event="content_delta", seq=2, payload=ContentDeltaPayload(seq=2, delta="partial-answer"))
+        yield SseEventFrame(
+            event="step_end",
+            seq=3,
+            payload=StepEndPayload(seq=3, step_id="s0", step_index=0, kind="llm_call", status="ok", latency_ms=1),
+        )
+        try:
+            await asyncio.sleep(5)
+        except asyncio.CancelledError:
+            yield SseEventFrame(
+                event="done",
+                seq=4,
+                payload=DonePayload(seq=4, finish_reason="cancelled", usage={"inputTokens": 12}),
+            )
+
+    app.run_turn = _coop_stream  # type: ignore[method-assign]
+    runner = TurnRunner(
+        app=app,
+        ports=TurnPorts(history=ports.conversations, audits=None),
+        config=TurnRunnerConfig(auto_compact_history=False, timeout_grace_seconds=0.5),
+    )
+    outcome = await runner.run_turn(
+        TurnLoadRequest(conversation_uid="c_p22", message="hi", user_id="u1"),
+        timeout_seconds=0.05,
+    )
+    assert outcome.timed_out is True
+    assert outcome.final_text == "partial-answer"
+    assert len(outcome.snapshot.steps) == 1
+    assert outcome.snapshot.usage.get("inputTokens") == 12
+    assert len(outcome.snapshot.transitions) >= 1
     await ports.shutdown()

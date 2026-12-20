@@ -266,6 +266,7 @@ class TurnLifecycleCoordinator:
 
                         next_task: asyncio.Task[SseEventFrame] = asyncio.create_task(_pull_next())
                         active_next_task = next_task
+                        next_strayed = False
                         try:
                             done, _ = await asyncio.wait({next_task}, timeout=remaining)
                             if not done:
@@ -276,7 +277,12 @@ class TurnLifecycleCoordinator:
                                 timed_out_in_stream = True
                                 next_task.cancel()
                                 # 阶段 2：宽限期内等待协作退出
-                                done_grace, _ = await asyncio.wait({next_task}, timeout=grace)
+                                try:
+                                    done_grace, _ = await asyncio.wait({next_task}, timeout=grace)
+                                except BaseException:
+                                    next_strayed = True
+                                    self.runner._track_stray_task(next_task, label="coord_stream_next")
+                                    raise
                                 if not done_grace:
                                     # 阶段 3：硬超时再次 cancel 并移交 stray，严禁对运行中异步生成器调 aclose()
                                     next_task.cancel()
@@ -286,9 +292,17 @@ class TurnLifecycleCoordinator:
                                         and not session._flush_task.done()
                                     ):
                                         session._flush_task.cancel()
-                                        done_fl, _ = await asyncio.wait(
-                                            {session._flush_task}, timeout=min(grace, 0.05)
-                                        )
+                                        try:
+                                            done_fl, _ = await asyncio.wait(
+                                                {session._flush_task}, timeout=min(grace, 0.05)
+                                            )
+                                        except BaseException:
+                                            next_strayed = True
+                                            self.runner._track_stray_task(
+                                                session._flush_task, label="coord_flush_assistant"
+                                            )
+                                            self.runner._track_stray_task(next_task, label="coord_stream_next")
+                                            raise
                                         if not done_fl:
                                             self.runner._track_stray_task(
                                                 session._flush_task, label="coord_flush_assistant"
@@ -306,7 +320,7 @@ class TurnLifecycleCoordinator:
                             except StopAsyncIteration:
                                 break
                         except BaseException:
-                            if not next_task.done():
+                            if not next_strayed and not next_task.done():
                                 next_task.cancel()
                                 try:
                                     done_cancel, _ = await asyncio.wait({next_task}, timeout=grace)
@@ -402,11 +416,17 @@ class TurnLifecycleCoordinator:
             else:
                 prep_remaining = max(0.0, deadline - time.monotonic())
                 prep_task = asyncio.create_task(self.runner.prepare_turn(load_req))
+                prep_strayed = False
                 try:
                     done_prep, _ = await asyncio.wait({prep_task}, timeout=prep_remaining)
                     if not done_prep:
                         prep_task.cancel()
-                        done_pg, _ = await asyncio.wait({prep_task}, timeout=grace)
+                        try:
+                            done_pg, _ = await asyncio.wait({prep_task}, timeout=grace)
+                        except BaseException:
+                            prep_strayed = True
+                            self.runner._track_stray_task(prep_task, label="coord_prepare_turn")
+                            raise
                         if not done_pg:
                             prep_task.cancel()
                             self.runner._track_stray_task(prep_task, label="coord_prepare_turn")
@@ -416,7 +436,7 @@ class TurnLifecycleCoordinator:
                         raise TimeoutError("轮次准备阶段超过墙钟超时上限")
                     prepared = await prep_task
                 except asyncio.CancelledError:
-                    if not prep_task.done():
+                    if not prep_strayed and not prep_task.done():
                         prep_task.cancel()
                         try:
                             done_pc, _ = await asyncio.wait({prep_task}, timeout=grace)

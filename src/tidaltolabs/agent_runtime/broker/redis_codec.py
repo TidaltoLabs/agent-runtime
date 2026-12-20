@@ -30,7 +30,6 @@ from tidaltolabs.agent_runtime.broker._redis_helpers import (
 from tidaltolabs.agent_runtime.broker.redis_lua import (
     LUA_PUBLISH_EVENT,
     RedisPipelineClient,
-    RedisRegisterScriptClient,
     RedisXAddClient,
     WeakClientCache,
     close_redis_resource,
@@ -196,16 +195,17 @@ async def publish_frame_to_redis(
     stream_maxlen: int,
     xadd_kwargs_cache: WeakClientCache,
 ) -> int:
-    """向 Redis Stream 发布单帧（真实 redis-py 走 EVALSHA/NOSCRIPT 原子 Lua，替身走 Pipeline/直调）。"""
-    if isinstance(client, RedisRegisterScriptClient):
-        raw_dumped = frame.payload.model_dump(by_alias=True, exclude_none=True)
-        rest = {k: v for k, v in raw_dumped.items() if k != "seq"}
-        rest_json = json.dumps(rest, ensure_ascii=False, default=str)
-        payload_suffix = "}" if rest_json == "{}" else ("," + rest_json[1:])
-        xadd_kwargs = compute_xadd_kwargs(client, stream_maxlen, xadd_kwargs_cache)
-        maxlen_val = int(xadd_kwargs.get("maxlen") or 0)
-        # 仅操作同槽的 meta_key 与 stream_key，消除 Cluster CROSSSLOT
-        seq = int(
+    """向 Redis Stream 发布单帧（优先走 EVALSHA/EVAL 原子 Lua，仅在不支持时回退 Pipeline/直调）。"""
+    raw_dumped = frame.payload.model_dump(by_alias=True, exclude_none=True)
+    rest = {k: v for k, v in raw_dumped.items() if k != "seq"}
+    rest_json = json.dumps(rest, ensure_ascii=False, default=str)
+    payload_suffix = "}" if rest_json == "{}" else ("," + rest_json[1:])
+    xadd_kwargs = compute_xadd_kwargs(client, stream_maxlen, xadd_kwargs_cache)
+    maxlen_val = int(xadd_kwargs.get("maxlen") or 0)
+    lua_seq: int | None = None
+    try:
+        # 仅操作同槽的 meta_key 与 stream_key，消除 Cluster CROSSSLOT；无 register_script 的代理亦走真 Lua
+        lua_seq = int(
             await eval_lua_cached(
                 client,
                 LUA_PUBLISH_EVENT,
@@ -221,10 +221,14 @@ async def publish_frame_to_redis(
                 str(maxlen_val),
             )
         )
-        # active_key 独立续期且严格校验 GET active_key == run_id
+    except (NotImplementedError, AttributeError):
+        lua_seq = None
+
+    if lua_seq is not None:
+        # active_key 独立续期且严格校验 GET active_key == run_id（置于 Lua try 外防异常导致双写）
         if active_key and active_ttl > 0:
             await renew_active_run_lock(client, active_key, run_id, active_ttl)
-        return seq
+        return lua_seq
 
     seq = int(await client.hincrby(meta_key, "last_seq", 1))
     dumped = frame.payload.model_copy(update={"seq": seq}).model_dump(by_alias=True, exclude_none=True)
@@ -233,7 +237,6 @@ async def publish_frame_to_redis(
         "seq": str(seq),
         "payload": json.dumps(dumped, ensure_ascii=False, default=str),
     }
-    xadd_kwargs = compute_xadd_kwargs(client, stream_maxlen, xadd_kwargs_cache)
     if isinstance(client, RedisPipelineClient):
         pipe = client.pipeline(transaction=False)
         pipe.xadd(stream_key, xadd_fields, **xadd_kwargs)

@@ -106,6 +106,10 @@ def create_fastapi_router(
         user_dep = Depends(_current_user)
 
     if handlers is not None:
+        if any(p is not None for p in (conversations, task_ledger, artifacts, audits, jobs)):
+            raise ValueError(
+                "传入预构建 handlers 时，禁止同时传入端口入参（conversations/task_ledger/artifacts/audits/jobs）。"
+            )
         # P1-8：预构建 handlers 与 router include_* 开关必须一致，并以 handlers.include_* 为唯一事实源
         mismatches = [
             name

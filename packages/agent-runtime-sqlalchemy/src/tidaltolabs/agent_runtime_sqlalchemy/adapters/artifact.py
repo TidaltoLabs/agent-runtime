@@ -146,7 +146,6 @@ class ObjectStorageSqlArtifactStore:
         self._tbl = _resolve_sa_table(self._spec.table)
         self._backend = backend
         self._max_size_bytes = _validate_max_size_bytes(max_size_bytes)
-        self._dialect = self._spec.dialect if dialect is None else dialect
         # 追踪后台补偿删除任务，避免脱管被 GC 销毁及产生未检索异常告警
         self._bg_tasks: set[asyncio.Task[None]] = set()
 
@@ -216,7 +215,13 @@ class ObjectStorageSqlArtifactStore:
                 async with db.begin_nested():
                     await db.execute(tbl.insert().values(**values))
             except IntegrityError:
-                await db.execute(update(tbl).where(key_col == ref.storage_key).values(**upd_values))
+                # 仅在命中同 storage_key 冲突（update rowcount > 0）时吞并；其他唯一约束冲突必须重抛触发补偿
+                res = cast(
+                    CursorResult[Any],
+                    await db.execute(update(tbl).where(key_col == ref.storage_key).values(**upd_values)),
+                )
+                if int(res.rowcount or 0) == 0:
+                    raise
 
         await self._sp.run_write(_op)
 
@@ -522,8 +527,21 @@ class ObjectStorageSqlArtifactStore:
                 keys = [str(r[0]) for r in rows]
                 if not keys:
                     return []
-                await db.execute(delete(tbl).where(key_col.in_(keys)))
-                return keys
+                res = cast(
+                    CursorResult[Any],
+                    await db.execute(
+                        delete(tbl).where(key_col.in_(keys), exp_col.is_not(None), exp_col <= cutoff)
+                    ),
+                )
+                deleted_count = int(res.rowcount or 0)
+                if deleted_count == len(keys):
+                    return keys
+                # READ COMMITTED 下若部分记录被并发续期，过滤掉仍存活的键避免误删底层对象
+                still_alive = {
+                    str(r[0])
+                    for r in (await db.execute(select(key_col).where(key_col.in_(keys)))).all()
+                }
+                return [k for k in keys if k not in still_alive]
 
             removed_keys = await self._sp.run_write(_delete_batch)
             if not removed_keys:

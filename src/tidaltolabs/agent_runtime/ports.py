@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import inspect
+import logging
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -21,6 +22,8 @@ from tidaltolabs.agent_protocol import (
     TurnAuditStatus,
     TurnSnapshot,
 )
+
+logger = logging.getLogger(__name__)
 
 
 @runtime_checkable
@@ -236,7 +239,17 @@ async def default_upsert_tool_results(
     fn = pairing.upsert_tool_result
     for item in items:
         kwargs = _extract_supported_upsert_kwargs(fn, item)
-        results.append(await fn(conversation_uid, **kwargs) is not False)
+        try:
+            results.append(await fn(conversation_uid, **kwargs) is not False)
+        except Exception:
+            # 单项失败仅将当前项记为未处理，保留前面已独立提交成功的布尔结果以防重复追加
+            logger.warning(
+                "default_upsert_tool_results 单项覆写失败 conversation_uid=%s call_id=%s",
+                conversation_uid,
+                item.call_id,
+                exc_info=True,
+            )
+            results.append(False)
     return results
 
 

@@ -213,3 +213,28 @@ async def test_p2_3_user_resolver_error_boundary_and_p2_4_unknown_artifact_size(
 
     _ = artifacts
     await broker.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_r06_p2_6_prebuilt_handlers_rejects_port_kwargs() -> None:
+    """R06 P2-6：传入预构建 handlers 时同时传入任何端口入参必须 Fail-Fast 抛 ValueError。"""
+    coord, convs, audits, ledger, artifacts, broker = await _make_coord()
+    try:
+        prebuilt = AgentRuntimeHandlers(
+            coord,
+            conversations=convs,
+            audits=audits,
+            task_ledger=ledger,
+            artifacts=artifacts,
+        )
+        for bad_kw in (
+            {"conversations": convs},
+            {"task_ledger": ledger},
+            {"artifacts": artifacts},
+            {"audits": audits},
+            {"jobs": object()},
+        ):
+            with pytest.raises(ValueError, match="handlers"):
+                create_fastapi_router(coord, allow_anonymous=True, handlers=prebuilt, **bad_kw)  # type: ignore[arg-type]
+    finally:
+        await broker.shutdown()

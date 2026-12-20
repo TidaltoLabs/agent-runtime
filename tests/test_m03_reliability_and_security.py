@@ -477,6 +477,8 @@ async def test_redis_brokers_fault_injection_hash_expiry_throttle_and_bytes() ->
             return 1 if self.kv.pop(key, None) is not None else 0
 
         async def eval(self, script: str, numkeys: int, *args: Any) -> int:
+            if "HINCRBY" in script:
+                raise NotImplementedError("模拟不支持发布 Lua 的极简 FakeRedis")
             if "EXISTS" in script and "HSET" in script:
                 meta_key = str(args[0])
                 if meta_key in self.hashes:
@@ -708,8 +710,8 @@ async def test_m03_review_fixes_ownership_concurrency_and_incomplete_audit(tmp_p
             return self.kv.get(key)
 
         async def eval(self, script: str, _n: int, *args: Any) -> int:
-            if "EXISTS" in script and "HSET" in script:
-                raise NotImplementedError("模拟不支持抢占脚本以验证 _save_meta 取消释锁")
+            if "HINCRBY" in script or ("EXISTS" in script and "HSET" in script):
+                raise NotImplementedError("模拟不支持抢占/发布脚本以验证回退与取消释锁路径")
             key, expected = str(args[0]), str(args[1])
             if self.kv.get(key) == expected:
                 self.kv.pop(key, None)
@@ -789,6 +791,8 @@ async def test_b6_runtime_rc_fixes(tmp_path: Path) -> None:
             return self.kv.get(key)
 
         async def eval(self, script: str, numkeys: int, *args: Any) -> int:
+            if "HINCRBY" in script:
+                raise NotImplementedError("模拟不支持发布 Lua 的极简 FakeRedis")
             if "EXISTS" in script and "HSET" in script:
                 meta_key = str(args[0])
                 if meta_key in self.hashes:

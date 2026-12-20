@@ -491,3 +491,97 @@ async def test_message_codec_topology_ab_missing_parent_symmetry_and_none_backfi
         assert len(loaded) == 1 and isinstance(loaded[0].blocks[0], TextBlock) and loaded[0].blocks[0].text == "hello"
     finally:
         await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_r06_p1_4_integrity_error_zero_rowcount_raises_and_compensates() -> None:
+    """R06 P1-4：非 storage_key 唯一约束冲突导致 IntegrityError 后 update rowcount==0 时重抛并补偿删对象。"""
+    engine = create_async_engine("sqlite+aiosqlite:///:memory:")
+    md = MetaData()
+    art_tbl = Table(
+        "r06_art_unique_uid",
+        md,
+        Column("id", Integer, primary_key=True, autoincrement=True),
+        Column("artifact_uid", String(64), nullable=False, unique=True),
+        Column("filename", String(255), nullable=False),
+        Column("mime_type", String(128), nullable=False),
+        Column("size_bytes", Integer, nullable=False),
+        Column("storage_key", String(512), nullable=False, unique=True),
+        Column("owner_id", String(64), nullable=True),
+        Column("expires_at", DateTime(timezone=True), nullable=True),
+        Column("created_at", DateTime(timezone=True), nullable=True),
+    )
+    async with engine.begin() as conn:
+        await conn.run_sync(md.create_all)
+    try:
+        from sqlalchemy.exc import IntegrityError
+
+        backend = InMemoryObjectStorageBackend()
+        store = ObjectStorageSqlArtifactStore(engine, art_tbl, backend)
+        first = await store.save("same_uid", "a.txt", "text/plain", b"first", owner_id="u1")
+        # 新 storage_key 但复用已存在的 artifact_uid：触发非 storage_key 唯一约束冲突，update rowcount == 0
+        with pytest.raises(IntegrityError):
+            await store.save("same_uid", "b.txt", "text/plain", b"second", scope="other", owner_id="u1")
+        assert backend.has_object(first.storage_key) is True
+        assert backend.has_object("other/same_uid/b.txt") is False
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_r06_p2_3b_purge_expired_skips_concurrently_renewed_object() -> None:
+    """R06 P2-3b：SELECT 与 DELETE 之间被并发续期的记录不得被误删 DB 行或底层对象。"""
+    engine = create_async_engine("sqlite+aiosqlite:///:memory:")
+    md = MetaData()
+    art_tbl = _build_artifact_table(md)
+    async with engine.begin() as conn:
+        await conn.run_sync(md.create_all)
+    try:
+        backend = InMemoryObjectStorageBackend()
+        base_store = ObjectStorageSqlArtifactStore(engine, art_tbl, backend)
+        ref = await base_store.save("art_renew", "r.txt", "text/plain", b"keep-me", owner_id="u1", ttl_seconds=1)
+        future_exp = datetime.now(timezone.utc) + timedelta(hours=1)
+
+        from sqlalchemy import update as sa_update
+
+        class _RenewRaceSp:
+            def __init__(self, real_engine: Any) -> None:
+                self._real = real_engine
+                self._did_renew = False
+
+            @property
+            def dialect_name(self) -> str:
+                return "sqlite"
+
+            def read_session(self) -> Any:
+                return self._real.connect()
+
+            def write_session(self) -> Any:
+                return self._real.begin()
+
+            async def run_write(self, fn: Any) -> Any:
+                async with self._real.begin() as conn:
+                    class _WrapDb:
+                        def __init__(self, outer: Any) -> None:
+                            self._outer = outer
+
+                        async def execute(self, stmt: Any, *a: Any, **kw: Any) -> Any:
+                            stmt_text = str(stmt)
+                            if (not self._outer._did_renew) and stmt_text.lstrip().upper().startswith("DELETE"):
+                                self._outer._did_renew = True
+                                await conn.execute(
+                                    sa_update(art_tbl)
+                                    .where(art_tbl.c.storage_key == ref.storage_key)
+                                    .values(expires_at=future_exp)
+                                )
+                            return await conn.execute(stmt, *a, **kw)
+
+                    return await fn(_WrapDb(self))
+
+        race_store = ObjectStorageSqlArtifactStore(_RenewRaceSp(engine), art_tbl, backend)
+        removed = await race_store.purge_expired(now=datetime.now(timezone.utc) + timedelta(seconds=30))
+        assert removed == 0
+        assert backend.has_object(ref.storage_key) is True
+        assert await base_store.get_ref("art_renew") is not None
+    finally:
+        await engine.dispose()

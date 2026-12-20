@@ -7,7 +7,7 @@ import inspect
 import logging
 import time
 import uuid
-from collections.abc import AsyncIterator, Sequence
+from collections.abc import AsyncIterator, Mapping, Sequence
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Any, Literal
 
@@ -29,6 +29,7 @@ from tidaltolabs.agent_protocol import (
 
 from tidaltolabs.agent_runtime.ports import (
     TOOL_RESULT_KINDS,
+    TOOL_RESULT_PLACEHOLDER_CALL_IDS_KEY,
     TOOL_RESULT_PLACEHOLDER_META_KEY,
     TOOL_RESULT_PLACEHOLDER_REASON_KEY,
     BatchToolResultPairingPort,
@@ -149,10 +150,25 @@ class RunnerExecutionSession:
         is_hitl_resume: bool,
     ) -> tuple[ToolResultKind, bool, str | None, dict[str, Any]]:
         """从 LlmMessage.metadata 与工具结果块安全提取语义分类与占位保护参数（零 getattr）。"""
-        src_meta = dict(lm.metadata) if isinstance(lm.metadata, dict) else {}
-        raw_kind: Any = src_meta.get("result_kind")
-        if raw_kind is None:
-            raw_kind = src_meta.get("resultKind")
+        src_meta: Mapping[str, Any] = lm.metadata if isinstance(lm.metadata, Mapping) else {}
+        raw_ph_ids = src_meta.get(TOOL_RESULT_PLACEHOLDER_CALL_IDS_KEY)
+        if raw_ph_ids is None:
+            raw_ph_ids = src_meta.get("placeholder_call_ids")
+        ph_id_set: set[str] | None = None
+        if (
+            isinstance(raw_ph_ids, (Sequence, set, frozenset))
+            and not isinstance(raw_ph_ids, (str, bytes))
+            and len(raw_ph_ids) > 0
+        ):
+            ph_id_set = {str(x) for x in raw_ph_ids}
+        # 若存在 placeholderCallIds 且当前 call_id 不在其中，严禁把行级占位属性广播给真实结果块
+        row_meta_applies = ph_id_set is None or str(blk.call_id) in ph_id_set
+
+        raw_kind: Any = None
+        if row_meta_applies:
+            raw_kind = src_meta.get("result_kind")
+            if raw_kind is None:
+                raw_kind = src_meta.get("resultKind")
         if raw_kind is None:
             try:
                 raw_kind = blk.result_kind
@@ -161,12 +177,15 @@ class RunnerExecutionSession:
         result_kind: ToolResultKind = (
             raw_kind if isinstance(raw_kind, str) and raw_kind in TOOL_RESULT_KINDS else "executed"
         )
-        raw_reason = src_meta.get(TOOL_RESULT_PLACEHOLDER_REASON_KEY)
-        if raw_reason is None:
-            raw_reason = src_meta.get("placeholder_reason")
-        placeholder_reason = str(raw_reason) if isinstance(raw_reason, str) and raw_reason else None
+        placeholder_reason: str | None = None
+        is_ph_flag = False
+        if row_meta_applies:
+            raw_reason = src_meta.get(TOOL_RESULT_PLACEHOLDER_REASON_KEY)
+            if raw_reason is None:
+                raw_reason = src_meta.get("placeholder_reason")
+            placeholder_reason = str(raw_reason) if isinstance(raw_reason, str) and raw_reason else None
+            is_ph_flag = bool(src_meta.get(TOOL_RESULT_PLACEHOLDER_META_KEY) or src_meta.get("is_placeholder"))
 
-        is_ph_flag = bool(src_meta.get(TOOL_RESULT_PLACEHOLDER_META_KEY) or src_meta.get("is_placeholder"))
         item_meta: dict[str, Any] = {}
         if is_ph_flag:
             item_meta[TOOL_RESULT_PLACEHOLDER_META_KEY] = True

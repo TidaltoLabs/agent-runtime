@@ -534,6 +534,8 @@ class TurnRunner:
             with contextlib.suppress(BaseException):
                 task.exception()
             return
+        if task in self._stray_tasks:
+            return
         self._stray_tasks.add(task)
 
         def _on_done(done_task: asyncio.Task[Any]) -> None:
@@ -572,11 +574,17 @@ class TurnRunner:
         else:
             prep_timeout = max(0.0, deadline - time.monotonic())
             prep_task = asyncio.create_task(self.prepare_turn(request))
+            prep_strayed = False
             try:
                 done_prep, _ = await asyncio.wait({prep_task}, timeout=prep_timeout)
                 if not done_prep:
                     prep_task.cancel()
-                    done_grace, _ = await asyncio.wait({prep_task}, timeout=grace)
+                    try:
+                        done_grace, _ = await asyncio.wait({prep_task}, timeout=grace)
+                    except BaseException:
+                        prep_strayed = True
+                        self._track_stray_task(prep_task, label="prepare_turn")
+                        raise
                     if not done_grace:
                         prep_task.cancel()
                         self._track_stray_task(prep_task, label="prepare_turn")
@@ -590,7 +598,7 @@ class TurnRunner:
                     )
                 prepared = await prep_task
             except asyncio.CancelledError:
-                if not prep_task.done():
+                if not prep_strayed and not prep_task.done():
                     prep_task.cancel()
                     try:
                         done_pc, _ = await asyncio.wait({prep_task}, timeout=grace)
@@ -644,6 +652,7 @@ class TurnRunner:
             )
 
         driver_task = asyncio.create_task(_consume_stream())
+        driver_strayed = False
         try:
             done, _ = await asyncio.wait({driver_task}, timeout=remaining)
             if not done:
@@ -653,13 +662,24 @@ class TurnRunner:
                     session._timed_out = True
                 driver_task.cancel()
                 # 阶段 2：宽限期内等待协作退出与审计/终态落库（兼容 Python 3.10）
-                done_driver_grace, _ = await asyncio.wait({driver_task}, timeout=grace)
+                try:
+                    done_driver_grace, _ = await asyncio.wait({driver_task}, timeout=grace)
+                except BaseException:
+                    driver_strayed = True
+                    self._track_stray_task(driver_task, label="run_turn_driver")
+                    raise
                 if not done_driver_grace:
                     # 阶段 3：宽限期满强制二次 cancel 并移交 stray，绝不无限卡死
                     driver_task.cancel()
                     if session is not None and session._flush_task is not None and not session._flush_task.done():
                         session._flush_task.cancel()
-                        done_flush, _ = await asyncio.wait({session._flush_task}, timeout=min(grace, 0.05))
+                        try:
+                            done_flush, _ = await asyncio.wait({session._flush_task}, timeout=min(grace, 0.05))
+                        except BaseException:
+                            driver_strayed = True
+                            self._track_stray_task(session._flush_task, label="flush_assistant")
+                            self._track_stray_task(driver_task, label="run_turn_driver")
+                            raise
                         if not done_flush:
                             self._track_stray_task(session._flush_task, label="flush_assistant")
                         else:
@@ -669,6 +689,9 @@ class TurnRunner:
                 else:
                     with contextlib.suppress(asyncio.CancelledError):
                         await driver_task
+                # 无审计存储且软超时协作退出时，保留已产出的 final_text/steps/usage/transitions
+                if done_driver_grace and self.audits is None and session is not None:
+                    return outcome_box[-1] if outcome_box else session.build_outcome()
                 need_fallback_audit = (
                     session is None
                     or (
@@ -688,7 +711,8 @@ class TurnRunner:
             else:
                 await driver_task
         except asyncio.CancelledError:
-            if not driver_task.done():
+            # 阶段 2 宽限等待中若已被外部取消并移交 stray，直接重抛避免重复等待第二个 grace
+            if not driver_strayed and not driver_task.done():
                 driver_task.cancel()
                 try:
                     done_ext, _ = await asyncio.wait({driver_task}, timeout=grace)

@@ -90,7 +90,8 @@ def main() -> int:
         "# uv 项目\n"
         "uv lock --refresh --extra-index-url https://pypi.org/simple --index-strategy unsafe-best-match\n"
         "# pip 项目\n"
-        f'pip install --upgrade --extra-index-url https://pypi.org/simple "tidaltolabs-agent-runtime=={expected_pep440}" '
+        "pip install --upgrade --extra-index-url https://pypi.org/simple "
+        f'"tidaltolabs-agent-runtime=={expected_pep440}" '
         f'"tidaltolabs-agent-runtime-sqlalchemy=={expected_pep440}" '
         f'"tidaltolabs-agent-runtime-fastapi=={expected_pep440}"\n'
         "```\n"

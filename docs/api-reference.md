@@ -37,7 +37,7 @@
 
 ---
 
-## 2. 产物存储与后台任务 (`artifacts.py`, `async_runner.py`)
+## 2. 产物存储与后台任务 (`artifacts/`, `async_runner.py`)
 
 - **路径校验工具**：`validate_object_key(key) -> str`、`build_scoped_object_key(*, owner_id, artifact_uid, ext='bin', prefix='artifacts', now=None) -> str`。
 - **`ArtifactStore` 实现（`InMemoryArtifactStore` / `LocalFsArtifactStore(root_dir)`）**：

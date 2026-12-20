@@ -84,6 +84,8 @@ class _FakeAsyncRedis:
         return True
 
     async def eval(self, script: str, numkeys: int, *args: Any) -> int:
+        if "HINCRBY" in script:
+            raise NotImplementedError("模拟不支持发布 Lua 的极简 FakeRedis")
         if "EXISTS" in script and "HSET" in script:
             meta_key = str(args[0])
             if meta_key in self.hashes:
