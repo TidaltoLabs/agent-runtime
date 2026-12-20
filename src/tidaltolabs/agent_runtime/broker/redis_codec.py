@@ -142,13 +142,14 @@ def compute_xadd_kwargs(client: Any, stream_maxlen: int, cache: WeakClientCache)
     except (TypeError, ValueError):
         cache.set(client, {})
         return {}
+    has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
     kwargs: dict[str, Any] = {}
-    if "maxlen" in sig.parameters:
+    if "maxlen" in sig.parameters or has_var_kw:
         kwargs["maxlen"] = stream_maxlen
-    if "approximate" in sig.parameters:
+    if "approximate" in sig.parameters or has_var_kw:
         kwargs["approximate"] = True
     cache.set(client, kwargs)
-    return kwargs
+    return dict(kwargs)
 
 
 def supports_xrange_count(client: Any, cache: WeakClientCache) -> bool:
@@ -201,7 +202,8 @@ async def publish_frame_to_redis(
     rest_json = json.dumps(rest, ensure_ascii=False, default=str)
     payload_suffix = "}" if rest_json == "{}" else ("," + rest_json[1:])
     xadd_kwargs = compute_xadd_kwargs(client, stream_maxlen, xadd_kwargs_cache)
-    maxlen_val = int(xadd_kwargs.get("maxlen") or 0)
+    # Lua 路径直接传入 stream_maxlen（不依赖 Python xadd 签名探测）
+    maxlen_val = max(0, int(stream_maxlen))
     lua_seq: int | None = None
     try:
         # 仅操作同槽的 meta_key 与 stream_key，消除 Cluster CROSSSLOT；无 register_script 的代理亦走真 Lua

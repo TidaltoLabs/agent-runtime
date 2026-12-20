@@ -238,6 +238,13 @@ def stream_sse_response(
                     except StopAsyncIteration:
                         saw_terminal = True
                         return
+                    finally:
+                        # 必须在离开 closing_async_iter 调用 raw_stream.aclose() 前先收敛首帧任务，
+                        # 杜绝 RuntimeError: aclose(): asynchronous generator is already running
+                        if not pending_first_task.done():
+                            pending_first_task.cancel()
+                            with contextlib.suppress(BaseException):
+                                await pending_first_task
                     parsed_seq = extract_sse_seq(waited_chunk)
                     if parsed_seq is not None and parsed_seq > last_seq:
                         last_seq = parsed_seq

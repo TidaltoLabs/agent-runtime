@@ -34,6 +34,7 @@ from tidaltolabs.agent_runtime.ports import (
     TurnLoadRequest,
     TurnRunOutcome,
 )
+from tidaltolabs.agent_runtime.runner._audit_helper import _is_non_timeout_terminal_written
 from tidaltolabs.agent_runtime.runner.config import (
     DEFAULT_PERSIST_EMPTY_DELIVERABLE_ASSISTANT,
     SessionIdentity,
@@ -528,6 +529,13 @@ class TurnRunner:
             metadata=dict(request.metadata or {}),
         )
 
+    def _cancel_and_track_flush_task(self, session: Any, *, label: str) -> None:
+        """取消未收敛的 `_flush_task` 并移交 `_stray_tasks` 追踪（防重复登记）。"""
+        flush_task: asyncio.Task[Any] | None = session._flush_task if session is not None else None
+        if flush_task is not None and not flush_task.done():
+            flush_task.cancel()
+            self._track_stray_task(flush_task, label=label)
+
     def _track_stray_task(self, task: asyncio.Task[Any], *, label: str) -> None:
         """接管硬超时后仍未收敛的孤儿任务，挂完成回调吞并异常并记录告警以防事件环报警。"""
         if task.done():
@@ -656,20 +664,21 @@ class TurnRunner:
         try:
             done, _ = await asyncio.wait({driver_task}, timeout=remaining)
             if not done:
-                # 阶段 1：软超时标记并首次 cancel
+                # 阶段 1：仅在尚未见到终态帧时标记软超时并首次 cancel，避免打断正在落库的终态审计
                 session = session_box[-1] if session_box else None
-                if session is not None:
+                if session is not None and not session._saw_terminal_frame:
                     session._timed_out = True
-                driver_task.cancel()
-                # 阶段 2：宽限期内等待协作退出与审计/终态落库（兼容 Python 3.10）
+                    driver_task.cancel()
+                # 阶段 2：宽限期内等待协作退出或终态自然落库（兼容 Python 3.10）
                 try:
                     done_driver_grace, _ = await asyncio.wait({driver_task}, timeout=grace)
                 except BaseException:
                     driver_strayed = True
+                    self._cancel_and_track_flush_task(session, label="flush_assistant")
                     self._track_stray_task(driver_task, label="run_turn_driver")
                     raise
                 if not done_driver_grace:
-                    # 阶段 3：宽限期满强制二次 cancel 并移交 stray，绝不无限卡死
+                    # 阶段 3：宽限期满强制 cancel 并移交 stray，绝不无限卡死
                     driver_task.cancel()
                     if session is not None and session._flush_task is not None and not session._flush_task.done():
                         session._flush_task.cancel()
@@ -677,11 +686,11 @@ class TurnRunner:
                             done_flush, _ = await asyncio.wait({session._flush_task}, timeout=min(grace, 0.05))
                         except BaseException:
                             driver_strayed = True
-                            self._track_stray_task(session._flush_task, label="flush_assistant")
+                            self._cancel_and_track_flush_task(session, label="flush_assistant")
                             self._track_stray_task(driver_task, label="run_turn_driver")
                             raise
                         if not done_flush:
-                            self._track_stray_task(session._flush_task, label="flush_assistant")
+                            self._cancel_and_track_flush_task(session, label="flush_assistant")
                         else:
                             with contextlib.suppress(BaseException):
                                 session._flush_task.result()
@@ -689,38 +698,38 @@ class TurnRunner:
                 else:
                     with contextlib.suppress(asyncio.CancelledError):
                         await driver_task
-                # 无审计存储且软超时协作退出时，保留已产出的 final_text/steps/usage/transitions
+                if session is not None and _is_non_timeout_terminal_written(session):
+                    session._timed_out = False
+                    return outcome_box[-1] if outcome_box else session.build_outcome()
                 if done_driver_grace and self.audits is None and session is not None:
                     return outcome_box[-1] if outcome_box else session.build_outcome()
-                need_fallback_audit = (
-                    session is None
-                    or (
-                        session._force_claim_fallback_timeout_audit()
-                        if not done_driver_grace
-                        else session._try_claim_timeout_audit()
-                    )
+                need_fallback_audit = session is None or (
+                    session._force_claim_fallback_timeout_audit()
+                    if not done_driver_grace
+                    else session._try_claim_timeout_audit()
                 )
                 if need_fallback_audit or session is None:
                     return await self._build_timeout_outcome(
-                        request,
-                        started_perf=started_perf,
-                        err_msg="轮次执行超过墙钟超时上限",
+                        request, started_perf=started_perf, err_msg="轮次执行超过墙钟超时上限"
                     )
                 if not outcome_box:
                     return session.build_outcome()
             else:
                 await driver_task
         except asyncio.CancelledError:
-            # 阶段 2 宽限等待中若已被外部取消并移交 stray，直接重抛避免重复等待第二个 grace
+            session = session_box[-1] if session_box else None
             if not driver_strayed and not driver_task.done():
                 driver_task.cancel()
                 try:
                     done_ext, _ = await asyncio.wait({driver_task}, timeout=grace)
                 except BaseException:
+                    self._cancel_and_track_flush_task(session, label="flush_assistant_cancel")
                     self._track_stray_task(driver_task, label="run_turn_external_cancel")
                     raise
                 if not done_ext:
                     driver_task.cancel()
+                self._cancel_and_track_flush_task(session, label="flush_assistant_cancel")
+                if not done_ext:
                     self._track_stray_task(driver_task, label="run_turn_external_cancel")
                 else:
                     with contextlib.suppress(BaseException):

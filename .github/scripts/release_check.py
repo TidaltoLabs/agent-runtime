@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ast
 import pathlib
 import re
 import sys
@@ -15,6 +16,11 @@ _WORKSPACE_PYPROJECTS = (
     pathlib.Path("packages/agent-runtime-sqlalchemy/pyproject.toml"),
     pathlib.Path("packages/agent-runtime-fastapi/pyproject.toml"),
 )
+_WORKSPACE_INIT_FILES = (
+    pathlib.Path("src/tidaltolabs/agent_runtime/__init__.py"),
+    pathlib.Path("packages/agent-runtime-sqlalchemy/src/tidaltolabs/agent_runtime_sqlalchemy/__init__.py"),
+    pathlib.Path("packages/agent-runtime-fastapi/src/tidaltolabs/agent_runtime_fastapi/__init__.py"),
+)
 
 
 def _semver_to_pep440(tag: str) -> str | None:
@@ -27,8 +33,24 @@ def _semver_to_pep440(tag: str) -> str | None:
     return f"{base}{_PRE_MAP[pre_kind]}{pre_num}"
 
 
+def _extract_init_version(init_path: pathlib.Path) -> str | None:
+    """静态解析 __init__.py 顶层 __version__ 字符串常量（不触发模块导入）。"""
+    tree = ast.parse(init_path.read_text(encoding="utf-8"), filename=str(init_path))
+    for node in tree.body:
+        if isinstance(node, ast.Assign):
+            for target in node.targets:
+                if isinstance(target, ast.Name) and target.id == "__version__":
+                    if isinstance(node.value, ast.Constant) and isinstance(node.value.value, str):
+                        return node.value.value.strip()
+        elif isinstance(node, ast.AnnAssign):
+            if isinstance(node.target, ast.Name) and node.target.id == "__version__":
+                if isinstance(node.value, ast.Constant) and isinstance(node.value.value, str):
+                    return node.value.value.strip()
+    return None
+
+
 def _verify_versions(expected_pep440: str) -> list[str]:
-    """校验所有 workspace pyproject.toml 版本号锁步一致。"""
+    """校验所有 workspace pyproject.toml 与 __init__.py 的版本号锁步一致。"""
     errors: list[str] = []
     for rel_path in _WORKSPACE_PYPROJECTS:
         if not rel_path.exists():
@@ -41,6 +63,16 @@ def _verify_versions(expected_pep440: str) -> list[str]:
             errors.append(
                 f"Version mismatch in {rel_path} ({pkg_name}): "
                 f"expected {expected_pep440!r}, got {pkg_version!r}"
+            )
+    for init_path in _WORKSPACE_INIT_FILES:
+        if not init_path.exists():
+            errors.append(f"Missing __init__.py: {init_path}")
+            continue
+        init_version = _extract_init_version(init_path)
+        if init_version != expected_pep440:
+            errors.append(
+                f"__version__ mismatch in {init_path}: "
+                f"expected {expected_pep440!r}, got {init_version!r}"
             )
     return errors
 
@@ -73,8 +105,9 @@ def main() -> int:
         return 1
 
     changelog = changelog_path.read_text(encoding="utf-8")
+    ver_alt = f"(?:{re.escape(expected_semver)}|{re.escape(expected_pep440)})"
     pattern = re.compile(
-        rf"^##\s+\[?(?:{re.escape(expected_semver)}|{re.escape(expected_pep440)})\]?.*?\n(.*?)(?=^##\s+|\Z)",
+        rf"^##\s+(?:\[{ver_alt}\]|{ver_alt})(?=\s|$)[^\n]*\n(.*?)(?=^##\s+|\Z)",
         re.MULTILINE | re.DOTALL,
     )
     match = pattern.search(changelog)

@@ -178,6 +178,62 @@ class ObjectStorageSqlArtifactStore:
         owner = str(owner_raw) if owner_raw is not None else None
         return ref, owner
 
+    def _where_with_base(self, *conds: Any) -> tuple[Any, ...]:
+        """统一叠加 TableMappingSpec.base_where（多租户与软删过滤条件）。"""
+        return (*self._spec.base_where, *conds)
+
+    def _normalize_expected_owner(self, expected_owner_id: str | int | None) -> str | None:
+        """对称应用属主编码器归一化预期属主；编码失败或返回 None 时 Fail-Closed 抛 ArtifactSecurityError。"""
+        if expected_owner_id is None:
+            return None
+        try:
+            try_enc = self._spec.try_encode_owner
+        except AttributeError:
+            try:
+                encoded = self._spec.encode_owner(expected_owner_id)
+            except Exception as exc:
+                raise ArtifactSecurityError("属主标识编码失败，拒绝访问或操作产物。") from exc
+            if encoded is None:
+                raise ArtifactSecurityError("属主标识编码结果为空，拒绝访问或操作产物。") from None
+            return str(encoded)
+        ok, encoded = try_enc(expected_owner_id)
+        if not ok or encoded is None:
+            raise ArtifactSecurityError("属主标识编码失败，拒绝访问或操作产物。")
+        return str(encoded)
+
+    def _encode_owner_for_write(self, owner_id: str | int | None) -> Any:
+        """写入路径编码属主（保留原生 DB 绑定类型）；编码失败 Fail-Closed 抛 ArtifactSecurityError。"""
+        if owner_id is None:
+            return None
+        try:
+            try_enc = self._spec.try_encode_owner
+        except AttributeError:
+            try:
+                encoded = self._spec.encode_owner(owner_id)
+            except Exception as exc:
+                raise ArtifactSecurityError("属主标识编码失败，拒绝写入产物。") from exc
+            if encoded is None:
+                raise ArtifactSecurityError("属主标识编码结果为空，拒绝写入产物。") from None
+            return encoded
+        ok, encoded = try_enc(owner_id)
+        if not ok or encoded is None:
+            raise ArtifactSecurityError("属主标识编码失败，拒绝写入产物。")
+        return encoded
+
+    async def _load_existing_owner(self, storage_key: str) -> tuple[bool, str | None]:
+        """叠加 base_where 查询同键记录是否存在及其归一化属主（用于写前拦截跨用户覆写劫持）。"""
+        key_col = self._col("storage_key")
+        has_owner = self._has_col("owner_id")
+        target_col = self._col("owner_id") if has_owner else key_col
+        stmt = select(target_col).where(*self._where_with_base(key_col == storage_key)).limit(1)
+        async with self._sp.read_session() as db:
+            row = (await db.execute(stmt)).first()
+        if row is None:
+            return False, None
+        if not has_owner:
+            return True, None
+        return True, (str(row[0]) if row[0] is not None else None)
+
     async def _upsert_metadata(
         self,
         *,
@@ -185,9 +241,12 @@ class ObjectStorageSqlArtifactStore:
         owner_id: str | int | None,
         created_at: datetime,
     ) -> None:
-        """先查后插/更新（使用 SAVEPOINT 防唯一键冲突污染 PG 事务），保证全方言兼容。"""
+        """先查后插/更新（使用 SAVEPOINT 防唯一键冲突污染 PG 事务），叠加 base_where 与属主校验。"""
         tbl = self._tbl
         key_col = self._col("storage_key")
+        has_owner = self._has_col("owner_id")
+        encoded_owner = self._encode_owner_for_write(owner_id) if has_owner else None
+        new_owner_norm = str(encoded_owner) if encoded_owner is not None else None
         fixed_cols = dict(self._spec.fixed_values)
         business_values: dict[str, Any] = {
             self._col_name("artifact_uid"): ref.artifact_uid,
@@ -196,49 +255,88 @@ class ObjectStorageSqlArtifactStore:
             self._col_name("size_bytes"): int(ref.size_bytes),
             self._col_name("storage_key"): ref.storage_key,
         }
-        if self._has_col("owner_id"):
-            business_values[self._col_name("owner_id")] = (
-                self._spec.encode_owner(owner_id) if owner_id is not None else None
-            )
+        if has_owner:
+            business_values[self._col_name("owner_id")] = encoded_owner
         if self._has_col("expires_at"):
             business_values[self._col_name("expires_at")] = self._enc_dt("expires_at", ref.expires_at)
         if self._has_col("created_at"):
             business_values[self._col_name("created_at")] = self._enc_dt("created_at", created_at)
-        if self._has_col("metadata"):
-            business_values[self._col_name("metadata")] = {}
 
-        # INSERT 先复制创建期 fixed_values 作为底表，再合入显式业务列（业务列优先不丢）
+        # INSERT 先复制创建期 fixed_values 作为底表，再合入显式业务列；metadata 仅在未配置 fixed_values 时默认补 {}
         ins_values: dict[str, Any] = {**fixed_cols, **business_values}
-        # UPDATE 排除 created_at 与创建期非重叠 fixed_values 键，仅保留显式业务更新列
+        if self._has_col("metadata"):
+            metadata_col_name = self._col_name("metadata")
+            if metadata_col_name not in fixed_cols:
+                ins_values[metadata_col_name] = {}
+        # UPDATE 排除 created_at 与创建期 metadata（既不覆盖 fixed_values["metadata"] 也不清空 DB 既有 metadata）
         created_col_name = self._col_name("created_at")
         upd_values: dict[str, Any] = {k: v for k, v in business_values.items() if k != created_col_name}
 
+        base_key_conds = self._where_with_base(key_col == ref.storage_key)
+        if has_owner:
+            owner_col = self._col("owner_id")
+            owner_match_cond = (owner_col == encoded_owner) if encoded_owner is not None else owner_col.is_(None)
+            update_conds = self._where_with_base(key_col == ref.storage_key, owner_match_cond)
+        else:
+            update_conds = base_key_conds
+
+        async def _assert_owner_matches_if_present(db: DbExecutor) -> None:
+            if not has_owner:
+                return
+            recheck = (await db.execute(select(self._col("owner_id")).where(*base_key_conds).limit(1))).first()
+            if recheck is not None:
+                recheck_owner = str(recheck[0]) if recheck[0] is not None else None
+                if recheck_owner != new_owner_norm:
+                    raise ArtifactSecurityError("无权覆写其他用户或归属不匹配的产物。")
+
         async def _op(db: DbExecutor) -> None:
-            existing = (await db.execute(select(key_col).where(key_col == ref.storage_key).limit(1))).first()
+            sel_col = self._col("owner_id") if has_owner else key_col
+            existing = (await db.execute(select(sel_col).where(*base_key_conds).limit(1))).first()
             if existing is not None:
-                await db.execute(update(tbl).where(key_col == ref.storage_key).values(**upd_values))
+                if has_owner:
+                    existing_owner = str(existing[0]) if existing[0] is not None else None
+                    if existing_owner != new_owner_norm:
+                        raise ArtifactSecurityError("无权覆写其他用户或归属不匹配的产物。")
+                res = cast(CursorResult[Any], await db.execute(update(tbl).where(*update_conds).values(**upd_values)))
+                if int(res.rowcount or 0) == 0:
+                    await _assert_owner_matches_if_present(db)
                 return
             try:
                 async with db.begin_nested():
                     await db.execute(tbl.insert().values(**ins_values))
             except IntegrityError:
-                # 仅在命中同 storage_key 冲突（update rowcount > 0）时吞并；其他唯一约束冲突必须重抛触发补偿
-                res = cast(
-                    CursorResult[Any],
-                    await db.execute(update(tbl).where(key_col == ref.storage_key).values(**upd_values)),
-                )
+                # 仅在命中同 storage_key 且属主匹配时吞并；属主冲突抛 ArtifactSecurityError，其余唯一冲突重抛触发补偿
+                res = cast(CursorResult[Any], await db.execute(update(tbl).where(*update_conds).values(**upd_values)))
                 if int(res.rowcount or 0) == 0:
+                    await _assert_owner_matches_if_present(db)
                     raise
 
         await self._sp.run_write(_op)
 
     async def _key_exists(self, storage_key: str) -> bool:
-        """写入前探测 DB 是否已存在同键记录（用于覆写失败时避免误删健康旧对象）。"""
+        """叠加 base_where 探测 DB 是否已存在同键记录（用于覆写失败及并发新建补偿时避免误删健康对象）。"""
         key_col = self._col("storage_key")
         async with self._sp.read_session() as db:
-            return (await db.execute(select(key_col).where(key_col == storage_key).limit(1))).first() is not None
+            return (
+                await db.execute(select(key_col).where(*self._where_with_base(key_col == storage_key)).limit(1))
+            ).first() is not None
 
     async def _compensate_delete_object(self, storage_key: str) -> None:
+        # 并发新建 TOCTOU 防护：删除底层对象前先复查 DB 是否已存在记录，避免误删并发成功写入的健康对象
+        try:
+            if await self._key_exists(storage_key):
+                logger.warning(
+                    "ObjectStorageSqlArtifactStore 补偿前复查发现 DB 已存在记录，跳过删除健康对象 storage_key=%s",
+                    storage_key,
+                )
+                return
+        except Exception:
+            logger.warning(
+                "ObjectStorageSqlArtifactStore 补偿前复查 DB 失败，保守跳过删除以避免误删 storage_key=%s",
+                storage_key,
+                exc_info=True,
+            )
+            return
         try:
             await self._backend.delete_object(storage_key)
         except Exception:
@@ -290,6 +388,20 @@ class ObjectStorageSqlArtifactStore:
                 exc_info=True,
             )
 
+    async def wait_background_tasks(self, *, timeout: float | None = None) -> None:
+        """等待当前已追踪的后台补偿删除任务快照完成（支持可选 timeout）。"""
+        pending = [t for t in list(self._bg_tasks) if not t.done()]
+        if not pending:
+            return
+        if timeout is not None and timeout <= 0:
+            return
+        done, _ = await asyncio.wait(pending, timeout=timeout)
+        for task in done:
+            try:
+                task.result()
+            except BaseException:
+                pass
+
     async def _load_checked(
         self,
         storage_key: str,
@@ -297,14 +409,16 @@ class ObjectStorageSqlArtifactStore:
         expected_owner_id: str | int | None,
     ) -> ArtifactRef:
         clean_key = validate_object_key(storage_key)
+        expected_norm = self._normalize_expected_owner(expected_owner_id)
         tbl = self._tbl
         key_col = self._col("storage_key")
         async with self._sp.read_session() as db:
-            row = (await db.execute(select(tbl).where(key_col == clean_key).limit(1))).mappings().first()
+            row = (
+                await db.execute(select(tbl).where(*self._where_with_base(key_col == clean_key)).limit(1))
+            ).mappings().first()
         if row is None:
             raise FileNotFoundError(f"产物不存在: {clean_key}")
         ref, owner = self._row_to_ref_and_owner(row)
-        expected_norm = str(expected_owner_id) if expected_owner_id is not None else None
         if expected_norm is not None and (owner is None or owner != expected_norm):
             raise ArtifactSecurityError("无权访问其他用户或无归属者的产物。")
         if ref.expires_at is not None and ref.expires_at <= _utc_now():
@@ -322,13 +436,19 @@ class ObjectStorageSqlArtifactStore:
         owner_id: str | int | None = None,
         ttl_seconds: int | None = None,
     ) -> ArtifactRef:
-        """先写入对象存储，再写入 SQL 索引；DB 失败自动补偿删除对象。"""
+        """先写入对象存储，再写入 SQL 索引；写前拦截跨属主覆写，DB 失败自动补偿删除新建对象。"""
         safe_scope = _validate_segment(scope, field_name="scope")
         safe_uid = _validate_segment(artifact_uid, field_name="artifact_uid")
         safe_name = _sanitize_filename(filename)
         payload = bytes(content)
         _check_size_limit(len(payload), self._max_size_bytes)
         storage_key = validate_object_key(f"{safe_scope}/{safe_uid}/{safe_name}")
+        has_owner = self._has_col("owner_id")
+        encoded_owner = self._encode_owner_for_write(owner_id) if has_owner else None
+        new_owner_norm = str(encoded_owner) if encoded_owner is not None else None
+        existed_before, existing_owner = await self._load_existing_owner(storage_key)
+        if existed_before and has_owner and existing_owner != new_owner_norm:
+            raise ArtifactSecurityError("无权覆写其他用户或归属不匹配的产物。")
         now = _utc_now()
         expires_at = now + timedelta(seconds=ttl_seconds) if ttl_seconds and ttl_seconds > 0 else None
         ref = ArtifactRef(
@@ -339,7 +459,6 @@ class ObjectStorageSqlArtifactStore:
             storage_key=storage_key,
             expires_at=expires_at,
         )
-        existed_before = await self._key_exists(storage_key)
         await self._backend.put_bytes(storage_key, payload, content_type=mime_type)
         try:
             await self._upsert_metadata(ref=ref, owner_id=owner_id, created_at=now)
@@ -360,7 +479,7 @@ class ObjectStorageSqlArtifactStore:
         ttl_seconds: int | None = None,
         move: bool = False,
     ) -> ArtifactRef:
-        """从本地文件归档至对象存储与 SQL 索引（支持流式 `put_file` 与双写补偿）。"""
+        """从本地文件归档至对象存储与 SQL 索引（支持流式 `put_file`、写前属主拦截与双写补偿）。"""
         safe_scope = _validate_segment(scope, field_name="scope")
         safe_uid = _validate_segment(artifact_uid, field_name="artifact_uid")
         safe_name = _sanitize_filename(filename)
@@ -375,10 +494,15 @@ class ObjectStorageSqlArtifactStore:
 
         file_size = await asyncio.to_thread(_check_src)
         storage_key = validate_object_key(f"{safe_scope}/{safe_uid}/{safe_name}")
+        has_owner = self._has_col("owner_id")
+        encoded_owner = self._encode_owner_for_write(owner_id) if has_owner else None
+        new_owner_norm = str(encoded_owner) if encoded_owner is not None else None
+        existed_before, existing_owner = await self._load_existing_owner(storage_key)
+        if existed_before and has_owner and existing_owner != new_owner_norm:
+            raise ArtifactSecurityError("无权覆写其他用户或归属不匹配的产物。")
         now = _utc_now()
         expires_at = now + timedelta(seconds=ttl_seconds) if ttl_seconds and ttl_seconds > 0 else None
 
-        existed_before = await self._key_exists(storage_key)
         if isinstance(self._backend, StreamingObjectStorageBackend):
             written_size = await self._backend.put_file(storage_key, src, content_type=mime_type)
             size_bytes = int(written_size if written_size is not None else file_size)
@@ -453,7 +577,7 @@ class ObjectStorageSqlArtifactStore:
         safe_uid = _validate_segment(artifact_uid, field_name="artifact_uid")
         tbl = self._tbl
         uid_col = self._col("artifact_uid")
-        stmt = select(tbl).where(uid_col == safe_uid)
+        stmt = select(tbl).where(*self._where_with_base(uid_col == safe_uid))
         if self._has_col("created_at"):
             stmt = stmt.order_by(self._col("created_at").desc())
         stmt = stmt.limit(1)
@@ -474,18 +598,23 @@ class ObjectStorageSqlArtifactStore:
     ) -> bool:
         """按 Fail-Closed 属主校验幂等删除 DB 索引与底层对象。"""
         clean_key = validate_object_key(storage_key)
+        expected_norm = self._normalize_expected_owner(expected_owner_id)
         tbl = self._tbl
         key_col = self._col("storage_key")
-        expected_norm = str(expected_owner_id) if expected_owner_id is not None else None
 
         async def _op(db: DbExecutor) -> bool:
-            row = (await db.execute(select(tbl).where(key_col == clean_key).limit(1))).mappings().first()
+            row = (
+                await db.execute(select(tbl).where(*self._where_with_base(key_col == clean_key)).limit(1))
+            ).mappings().first()
             if row is None:
                 return False
             _, owner = self._row_to_ref_and_owner(row)
             if expected_norm is not None and (owner is None or owner != expected_norm):
                 raise ArtifactSecurityError("无权删除其他用户或无归属者的产物。")
-            res = cast(CursorResult[Any], await db.execute(delete(tbl).where(key_col == clean_key)))
+            res = cast(
+                CursorResult[Any],
+                await db.execute(delete(tbl).where(*self._where_with_base(key_col == clean_key))),
+            )
             return int(res.rowcount or 0) > 0
 
         deleted = await self._sp.run_write(_op)
@@ -529,7 +658,7 @@ class ObjectStorageSqlArtifactStore:
                 rows = (
                     await db.execute(
                         select(key_col)
-                        .where(exp_col.is_not(None), exp_col <= cutoff)
+                        .where(*self._where_with_base(exp_col.is_not(None), exp_col <= cutoff))
                         .limit(_limit)
                     )
                 ).all()
@@ -539,7 +668,9 @@ class ObjectStorageSqlArtifactStore:
                 res = cast(
                     CursorResult[Any],
                     await db.execute(
-                        delete(tbl).where(key_col.in_(keys), exp_col.is_not(None), exp_col <= cutoff)
+                        delete(tbl).where(
+                            *self._where_with_base(key_col.in_(keys), exp_col.is_not(None), exp_col <= cutoff)
+                        )
                     ),
                 )
                 deleted_count = int(res.rowcount or 0)
@@ -548,7 +679,9 @@ class ObjectStorageSqlArtifactStore:
                 # READ COMMITTED 下若部分记录被并发续期，过滤掉仍存活的键避免误删底层对象
                 still_alive = {
                     str(r[0])
-                    for r in (await db.execute(select(key_col).where(key_col.in_(keys)))).all()
+                    for r in (
+                        await db.execute(select(key_col).where(*self._where_with_base(key_col.in_(keys))))
+                    ).all()
                 }
                 return [k for k in keys if k not in still_alive]
 

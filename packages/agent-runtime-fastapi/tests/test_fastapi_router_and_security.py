@@ -145,7 +145,7 @@ def _header_user_resolver(request: Request) -> RequestUser:
 
 
 async def test_fastapi_router_end_to_end_and_ownership_guards() -> None:
-    assert __version__ == "1.2.0rc2"
+    assert __version__ == "1.2.0rc3"
     llm = _build_llm()
     app = AgentRuntimeApp(llm=llm)
     app.register_mode(ModeSpec(name="default", system_prompt="你是测试助手"))

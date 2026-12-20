@@ -2,6 +2,31 @@
 
 所有重要变更都将记录在本文件中。格式遵循 Keep a Changelog。
 
+## [1.2.0-rc.3] - 2026-12-21
+
+### 修复与加固
+- **`ObjectStorageSqlArtifactStore` 多租户隔离、对称属主校验与双写安全收口（`P0-1` / `P1-7` / `P1-8` / `P2-4`）**：
+  - 全路径叠加 `TableMappingSpec.base_where`：`_load_existing_owner`、`_upsert_metadata`（`SELECT`/`UPDATE` 及并发冲突重查）、`_key_exists`、`_load_checked`、`get_ref`、`delete` 与 `purge_expired`（含 `still_alive` 重查）统一叠加 `*self._spec.base_where`，杜绝绕过多租户或软删过滤。
+  - 变换型 `owner_codec` 对称校验（`P0-1`）：新增 `_normalize_expected_owner()` 与 `_encode_owner_for_write()`，读写删统一经 `try_encode_owner`（回退 `encode_owner`）对称编码并 Fail-Closed 抛出 `ArtifactSecurityError`。
+  - `fixed_values["metadata"]` 与 `UPDATE` 保真（`P1-7`）：`metadata` 仅在 `INSERT` 且未配置 `fixed_values` 时默认补 `{}`，`UPDATE` 排除 `metadata`，避免覆盖固定值或清空 DB 既有元数据。
+  - 跨用户同键覆写劫持防护（`P1-8a`）：写对象前先查 `_load_existing_owner()`，属主不匹配（含试图认领无主或去属主）立即 Fail-Closed 拒绝且不污染对象存储；`_upsert_metadata` 的 `UPDATE` 与 `IntegrityError` 并发分支同步附带属主约束与冲突校验。
+  - 并发新建 TOCTOU 防误删（`P1-8b`）：补偿删除底层对象前先复查 `_key_exists()`，DB 已存在有效记录（或复查异常）时跳过删除以免误删健康对象。
+  - 新增 `wait_background_tasks(timeout=...)`（`P2-4`），支持确定性等待后台补偿任务快照完成。
+- **FastAPI 首帧超时后断连清理顺序修复（`P1-5`）**：
+  - `agent-runtime-fastapi/_helpers.py` 在 `closing_async_iter(raw_stream)` 内部围绕 `await pending_first_task` 增加内层 `try...finally`，确保先取消并等待首帧任务退出 `raw_stream.__anext__()` 后再调用 `raw_stream.aclose()`，彻底消除 `RuntimeError: aclose(): asynchronous generator is already running` 并保障 `on_disconnect()` 正常执行。
+- **终态超时竞态修复与 `_flush_task` 全路径纳管（`P1-1` / `P1-2`）**：
+  - `coordinator.py` 与 `runner/turn_runner.py` 增加 `not saw_terminal` / `not session._saw_terminal_frame` 保护；`session._flush_assistant()` 先写 `_final_audit` 再置 `written`；当真实终态帧已落库且非 `TURN_TIMEOUT` 时不再发出矛盾的 `TURN_TIMEOUT` 取消帧或返回 `timed_out=True` 的 Outcome，保持 DB 审计、终态帧与 Outcome 三者严格一致；`coordinator.py` 宽限期内已完成的真实终态帧不再被丢弃。
+  - 新增 `TurnRunner._cancel_and_track_flush_task()`，覆盖 `turn_runner.py` 与 `coordinator.py` 全部 5 条外部取消 / `aclose()` 超时路径。
+- **Redis 代理兼容与混合 `tool_result` 元数据清理（`P2`）**：
+  - `redis_codec.py`：Lua 发布路径直接传入 `stream_maxlen`，且 `compute_xadd_kwargs` 支持 `VAR_KEYWORD`（`**kwargs`）代理客户端。
+  - `redis_lua.py`：`script_load` / `evalsha` 遇禁用脚本错误（`unknown command` / `NOPERM` / `AttributeError` / `NotImplementedError`）回退 `eval` 并按客户端弱引用缓存跳过标记。
+  - `runner/session.py`：混合 `tool_result` 消息部分项被 `upsert_tool_results` 消费、剩余项回退 `append_messages` 时，精确剥离行级脏占位标记（若仍含占位块则收窄 `placeholderCallIds` 至剩余占位项）。
+- **发版校验脚本加固（`P1-9` / `P2`）**：
+  - `.github/scripts/release_check.py` 收紧 CHANGELOG 节标题边界正则（防止 `1.2.0` 误匹配 `## [1.2.0-rc.2]`），并静态校验全部 3 个包的 `__init__.__version__ == expected_pep440`。
+
+### 版本
+- 全 3 包（主包、`sqlalchemy`、`fastapi`）锁步升版至 `1.2.0rc3`，单仓内部互引升为 `>=1.2.0rc3,<2.0`；外部上游 `tidaltolabs-agent-protocol` / `tidaltolabs-agent-core` 暂保持 `>=1.2.0rc2,<2.0`。
+
 ## [1.2.0-rc.2] - 2026-12-20
 
 ### 修复与兼容增强

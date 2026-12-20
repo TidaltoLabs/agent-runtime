@@ -159,6 +159,19 @@ def is_noscript_error(exc: BaseException) -> bool:
     return False
 
 
+def _is_script_command_disabled_error(exc: BaseException) -> bool:
+    """追溯异常链判断是否为禁用 `SCRIPT` / `EVALSHA` 的受限错误（如 unknown command / NOPERM）。"""
+    seen: set[int] = set()
+    cur: BaseException | None = exc
+    while cur is not None and id(cur) not in seen:
+        seen.add(id(cur))
+        msg = str(cur).upper()
+        if "UNKNOWN COMMAND" in msg or "NOPERM" in msg:
+            return True
+        cur = cur.__cause__ if cur.__cause__ is not None else cur.__context__
+    return False
+
+
 async def maybe_await(val: Any) -> Any:
     """兼容异步与同步返回值（常用于自定义测试 FakeRedis）。"""
     if inspect.isawaitable(val):
@@ -210,6 +223,8 @@ class WeakClientCache:
 _WEAK_SCRIPT_SHA_CACHE: weakref.WeakKeyDictionary[Any, dict[str, str]] = weakref.WeakKeyDictionary()
 _FALLBACK_SCRIPT_SHA_CACHE: OrderedDict[tuple[int, str], str] = OrderedDict()
 _FALLBACK_CACHE_MAXLEN = 256
+# 缓存禁用 SCRIPT / EVALSHA 的客户端跳过标记（WeakKey 防 id 碰撞与重复报错）
+_SCRIPT_LOAD_DISABLED_CACHE = WeakClientCache(maxlen=_FALLBACK_CACHE_MAXLEN)
 
 
 def _get_cached_sha(client: Any, digest: str) -> str | None:
@@ -256,26 +271,43 @@ async def eval_lua_cached(
 ) -> Any:
     """优先使用 `EVALSHA` + `NOSCRIPT` 自动 `SCRIPT LOAD` 执行 Lua；无脚本命令时退回 `EVAL`。"""
     digest = hashlib.sha1(script.encode("utf-8")).hexdigest()
-    if isinstance(client, RedisScriptLoadClient):
+    if isinstance(client, RedisScriptLoadClient) and not _SCRIPT_LOAD_DISABLED_CACHE.get(client):
         sha = _get_cached_sha(client, digest)
         if sha is None:
             try:
                 loaded = await maybe_await(client.script_load(script))
                 sha = decode_redis_text(loaded)
                 _set_cached_sha(client, digest, sha)
-            except NotImplementedError:
+            except (AttributeError, NotImplementedError):
+                _SCRIPT_LOAD_DISABLED_CACHE.set(client, True)
                 sha = None
+            except Exception as exc:
+                if _is_script_command_disabled_error(exc):
+                    _SCRIPT_LOAD_DISABLED_CACHE.set(client, True)
+                    sha = None
+                else:
+                    raise
         if sha is not None:
             try:
                 return await maybe_await(client.evalsha(sha, numkeys, *keys_and_args))
             except Exception as exc:
                 if is_noscript_error(exc):
                     _drop_cached_sha(client, digest)
-                    loaded = await maybe_await(client.script_load(script))
-                    new_sha = decode_redis_text(loaded)
-                    _set_cached_sha(client, digest, new_sha)
-                    return await maybe_await(client.evalsha(new_sha, numkeys, *keys_and_args))
-                if not isinstance(exc, NotImplementedError):
+                    try:
+                        loaded = await maybe_await(client.script_load(script))
+                        new_sha = decode_redis_text(loaded)
+                        _set_cached_sha(client, digest, new_sha)
+                        return await maybe_await(client.evalsha(new_sha, numkeys, *keys_and_args))
+                    except (AttributeError, NotImplementedError):
+                        _SCRIPT_LOAD_DISABLED_CACHE.set(client, True)
+                    except Exception as reload_exc:
+                        if _is_script_command_disabled_error(reload_exc):
+                            _SCRIPT_LOAD_DISABLED_CACHE.set(client, True)
+                        else:
+                            raise
+                elif isinstance(exc, (AttributeError, NotImplementedError)) or _is_script_command_disabled_error(exc):
+                    _SCRIPT_LOAD_DISABLED_CACHE.set(client, True)
+                else:
                     raise
     if isinstance(client, RedisEvalClient):
         return await maybe_await(client.eval(script, numkeys, *keys_and_args))

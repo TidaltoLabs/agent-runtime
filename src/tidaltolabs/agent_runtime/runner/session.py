@@ -204,6 +204,7 @@ class RunnerExecutionSession:
             pairing = self._runner.pairing_port
             is_hitl_resume = self._turn_input.hitl_resolution is not None
             batch_items: list[ToolResultUpsertItem] = []
+            block_is_placeholder: list[bool] = []
             for lm in msgs:
                 if lm.role != "tool":
                     continue
@@ -214,6 +215,13 @@ class RunnerExecutionSession:
                         lm,
                         blk,
                         is_hitl_resume=is_hitl_resume,
+                    )
+                    block_is_placeholder.append(
+                        bool(
+                            item_meta.get(TOOL_RESULT_PLACEHOLDER_META_KEY)
+                            or item_meta.get("is_placeholder")
+                            or rk != "executed"
+                        )
                     )
                     batch_items.append(
                         ToolResultUpsertItem(
@@ -257,19 +265,45 @@ class RunnerExecutionSession:
             for lm in msgs:
                 if lm.role == "tool":
                     unhandled_blocks: list[Any] = []
+                    consumed_any = False
+                    remaining_ph_call_ids: list[str] = []
                     for blk in lm.blocks:
                         if blk.type == "tool_result":
                             if not outcomes[cursor]:
                                 unhandled_blocks.append(blk)
+                                if block_is_placeholder[cursor]:
+                                    remaining_ph_call_ids.append(str(blk.call_id))
+                            else:
+                                consumed_any = True
                             cursor += 1
                         else:
                             unhandled_blocks.append(blk)
                     if unhandled_blocks:
+                        cleaned_meta = dict(lm.metadata)
+                        if consumed_any:
+                            if not remaining_ph_call_ids:
+                                # 部分项已被消费且剩余项不含任何占位块，精确剥离全部行级脏占位标记
+                                for dirty_key in (
+                                    TOOL_RESULT_PLACEHOLDER_META_KEY,
+                                    "is_placeholder",
+                                    TOOL_RESULT_PLACEHOLDER_CALL_IDS_KEY,
+                                    "placeholder_call_ids",
+                                    TOOL_RESULT_PLACEHOLDER_REASON_KEY,
+                                    "placeholder_reason",
+                                    "result_kind",
+                                    "resultKind",
+                                ):
+                                    cleaned_meta.pop(dirty_key, None)
+                            else:
+                                # 仍含占位块时同步收窄 placeholderCallIds 至剩余占位项，避免污染同消息真实项
+                                cleaned_meta[TOOL_RESULT_PLACEHOLDER_CALL_IDS_KEY] = list(remaining_ph_call_ids)
+                                if "placeholder_call_ids" in cleaned_meta:
+                                    cleaned_meta["placeholder_call_ids"] = list(remaining_ph_call_ids)
                         remaining_msgs.append(
                             LlmMessage(
                                 role=lm.role,
                                 blocks=tuple(unhandled_blocks),
-                                metadata=dict(lm.metadata),
+                                metadata=cleaned_meta,
                             )
                         )
                 else:
@@ -510,6 +544,8 @@ class RunnerExecutionSession:
         if should_write_audit and self._runner.audits is not None:
             try:
                 audit = await self._runner.audits.record_turn_audit(audit)
+                # 先写入 _final_audit 再标记 written，消除外层读取审计终态时的微秒竞态
+                self._final_audit = audit
                 # 无论是否由 timeout 栅栏抢占，正常落库成功后均置 written 防微秒窗被 TURN_TIMEOUT 覆盖
                 self._mark_timeout_audit_written()
             except asyncio.CancelledError:
@@ -594,6 +630,16 @@ class RunnerExecutionSession:
         elapsed_ms = max(0, int((time.perf_counter() - self._started_at) * 1000))
         audit = self._final_audit or self._build_turn_audit(snap, elapsed_ms)
         final_meta = dict(self._ctx.metadata) if self._ctx is not None else dict(self._turn_input.metadata)
+        audit_is_turn_timeout = (
+            self._final_audit is not None
+            and self._final_audit.status == "cancelled"
+            and self._final_audit.reason_detail == "TURN_TIMEOUT"
+        )
+        eff_timed_out = (
+            False
+            if (self._saw_terminal_frame and self._timeout_audit_state == "written" and not audit_is_turn_timeout)
+            else self._timed_out
+        )
         return TurnRunOutcome(
             run_id=self._run_id,
             conversation_uid=self._conversation_uid,
@@ -604,8 +650,8 @@ class RunnerExecutionSession:
             pending_hitl=snap.pending_hitl,
             reused_fallback_reply=self._reused_fallback_reply,
             used_default_empty_reply=self._used_default_empty_reply,
-            cancelled=self._was_cancelled or self._timed_out or snap.status == "cancelled" or snap.phase == "cancelled",
-            timed_out=self._timed_out,
+            cancelled=self._was_cancelled or eff_timed_out or snap.status == "cancelled" or snap.phase == "cancelled",
+            timed_out=eff_timed_out,
             metadata=final_meta,
         )
 

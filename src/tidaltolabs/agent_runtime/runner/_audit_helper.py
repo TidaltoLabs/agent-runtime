@@ -111,3 +111,13 @@ def build_turn_audit_record(
         error_message=str(err_msg) if err_msg is not None else None,
         telemetry=dict(telem),
     )
+
+
+def _is_non_timeout_terminal_written(session: Any) -> bool:
+    """判断会话是否已收到终态帧且非 TURN_TIMEOUT 审计已自然成功落库。"""
+    if session is None or not session._saw_terminal_frame or session._timeout_audit_state != "written":
+        return False
+    final_audit = session._final_audit
+    return not (
+        final_audit is not None and final_audit.status == "cancelled" and final_audit.reason_detail == "TURN_TIMEOUT"
+    )
