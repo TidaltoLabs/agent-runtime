@@ -82,7 +82,21 @@ def main() -> int:
         print(f"CHANGELOG.md does not contain a non-empty section for {expected_semver}", file=sys.stderr)
         return 1
 
-    notes = f"# Release v{expected_semver}\n\n{match.group(1).strip()}\n"
+    mirror_hint = (
+        "\n<details>\n"
+        "<summary>国内 PyPI 镜像同步滞后兜底命令</summary>\n\n"
+        "发版后 5–30 分钟内若国内镜像（清华/阿里/腾讯源）尚未同步全部锁步包，可临时补充官方源：\n\n"
+        "```bash\n"
+        "# uv 项目\n"
+        "uv lock --refresh --extra-index-url https://pypi.org/simple --index-strategy unsafe-best-match\n"
+        "# pip 项目\n"
+        f'pip install --upgrade --extra-index-url https://pypi.org/simple "tidaltolabs-agent-runtime=={expected_pep440}" '
+        f'"tidaltolabs-agent-runtime-sqlalchemy=={expected_pep440}" '
+        f'"tidaltolabs-agent-runtime-fastapi=={expected_pep440}"\n'
+        "```\n"
+        "</details>\n"
+    )
+    notes = f"# Release v{expected_semver}\n\n{match.group(1).strip()}\n{mirror_hint}"
     output_path.parent.mkdir(parents=True, exist_ok=True)
     output_path.write_text(notes, encoding="utf-8")
     print(

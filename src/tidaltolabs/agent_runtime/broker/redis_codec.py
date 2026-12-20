@@ -20,6 +20,7 @@ from tidaltolabs.agent_runtime.broker._redis_helpers import (
     lru_put,
     make_terminal_done_frame,
     make_terminal_error_frame,
+    renew_active_run_lock,
     resolve_broker_client,
     resolve_broker_sub_client,
     resolve_conv_from_redis,
@@ -203,25 +204,27 @@ async def publish_frame_to_redis(
         payload_suffix = "}" if rest_json == "{}" else ("," + rest_json[1:])
         xadd_kwargs = compute_xadd_kwargs(client, stream_maxlen, xadd_kwargs_cache)
         maxlen_val = int(xadd_kwargs.get("maxlen") or 0)
-        keys = [meta_key, stream_key]
-        if active_key:
-            keys.append(active_key)
-        return int(
+        # 仅操作同槽的 meta_key 与 stream_key，消除 Cluster CROSSSLOT
+        seq = int(
             await eval_lua_cached(
                 client,
                 LUA_PUBLISH_EVENT,
-                len(keys),
-                *keys,
+                2,
+                meta_key,
+                stream_key,
                 frame.event,
                 '{"seq":',
                 payload_suffix,
                 run_id,
                 now_iso,
                 str(stream_ttl),
-                str(active_ttl if active_key else 0),
                 str(maxlen_val),
             )
         )
+        # active_key 独立续期且严格校验 GET active_key == run_id
+        if active_key and active_ttl > 0:
+            await renew_active_run_lock(client, active_key, run_id, active_ttl)
+        return seq
 
     seq = int(await client.hincrby(meta_key, "last_seq", 1))
     dumped = frame.payload.model_copy(update={"seq": seq}).model_dump(by_alias=True, exclude_none=True)
@@ -237,16 +240,14 @@ async def publish_frame_to_redis(
         pipe.expire(stream_key, stream_ttl)
         pipe.hset(meta_key, mapping={"run_id": run_id, "updated_at": now_iso})
         pipe.expire(meta_key, stream_ttl)
-        if active_key:
-            pipe.expire(active_key, active_ttl)
         await pipe.execute()
     else:
         await client.xadd(stream_key, xadd_fields, **xadd_kwargs)
         await client.expire(stream_key, stream_ttl)
         await client.hset(meta_key, mapping={"run_id": run_id, "updated_at": now_iso})
         await client.expire(meta_key, stream_ttl)
-        if active_key:
-            await client.expire(active_key, active_ttl)
+    if active_key and active_ttl > 0:
+        await renew_active_run_lock(client, active_key, run_id, active_ttl)
     return seq
 
 

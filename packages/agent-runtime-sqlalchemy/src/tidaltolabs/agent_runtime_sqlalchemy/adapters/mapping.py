@@ -104,6 +104,7 @@ class TableMappingSpec:
     legacy_guard_source_aliases: Mapping[str, str] = field(default_factory=dict)
     naive_utc: bool | None = None
     parent_join: ParentJoinSpec | None = None
+    dialect: str | None = None
 
     @property
     def sa_table(self) -> Table:

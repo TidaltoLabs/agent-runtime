@@ -71,6 +71,7 @@ class EmbeddedAuditOptions:
     legacy_guard_source_aliases: Mapping[str, str] | None = None
     sanitizer: TextSanitizer | None = None
     post_sanitizer: Callable[[TurnAuditRecord], TurnAuditRecord] | None = None
+    dialect: str | None = None
 
 
 class EmbeddedJsonAuditStore:
@@ -104,6 +105,7 @@ class EmbeddedJsonAuditStore:
         self._legacy_aliases = dict(opts.legacy_guard_source_aliases or {})
         self._sanitizer = opts.sanitizer or TextSanitizer()
         self._post_sanitizer = opts.post_sanitizer
+        self._dialect = opts.dialect
 
     def _encode_col_id(self, col_name: str, value: Any) -> tuple[bool, Any]:
         """仅当目标列非字符串且配置了 `id_codec` 时编码 ID（失败返回 `(False, None)` 以 Fail-Closed）。"""
@@ -359,8 +361,8 @@ class EmbeddedJsonAuditStore:
             if order_cols:
                 sel = sel.order_by(*order_cols)
             sel = sel.limit(1)
-            # PostgreSQL 下加行锁防止并发写丢失 JSON 其他键；SQLite 不支持 FOR UPDATE 故跳过
-            if executor_dialect_name(db, self._sp.dialect_name) == "postgresql":
+            # PostgreSQL 下加行锁防止并发写丢失 JSON 其他键；SQLite/未知方言安全跳过
+            if executor_dialect_name(db, self._sp.dialect_name, explicit_dialect=self._dialect) == "postgresql":
                 sel = sel.with_for_update()
             row = (await db.execute(sel)).mappings().first()
             if row is not None:
@@ -424,7 +426,7 @@ class EmbeddedJsonAuditStore:
             stmt = select(tbl)
 
         async with self._sp.read_session() as db:
-            dialect = executor_dialect_name(db, self._sp.dialect_name)
+            dialect = executor_dialect_name(db, self._sp.dialect_name, explicit_dialect=self._dialect)
             conds: list[ColumnElement[bool]] = [*self._base_where]
             if is_json:
                 # 将审计存在性（排除 NULL/空串/纯空白）下推至 SQL WHERE，消除 500 行拉取上限导致的跨租户饿死

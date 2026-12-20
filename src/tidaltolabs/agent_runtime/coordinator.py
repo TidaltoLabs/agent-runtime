@@ -33,7 +33,8 @@ from tidaltolabs.agent_runtime.runner import (
     llm_messages_to_canonical,
     stringify_principal,
 )
-from tidaltolabs.agent_runtime.runner.converters import aclosing_iter
+from tidaltolabs.agent_runtime.runner.converters import AsyncClosable, aclosing_iter
+from tidaltolabs.agent_runtime.runner.turn_runner import _validate_positive_finite
 
 
 @dataclass(slots=True)
@@ -197,10 +198,14 @@ class TurnLifecycleCoordinator:
         timeout_seconds: float | None = None,
     ) -> tuple[str, str]:
         """校验模式权限、抢占 Broker 锁、加载历史、落库 user 消息并启动异步运行流。"""
-        if timeout_seconds is not None and (isinstance(timeout_seconds, bool) or not (timeout_seconds > 0)):
-            raise ValueError(f"timeout_seconds 必须为正数: {timeout_seconds!r}")
+        eff_timeout = (
+            _validate_positive_finite(timeout_seconds, name="timeout_seconds")
+            if timeout_seconds is not None
+            else self.runner.default_timeout_seconds
+        )
         started_perf = time.perf_counter()
-        deadline = (time.monotonic() + float(timeout_seconds)) if timeout_seconds is not None else None
+        deadline = (time.monotonic() + eff_timeout) if eff_timeout is not None else None
+        grace = self.runner.timeout_grace_seconds
 
         mode_spec = self.app.get_mode(mode)
         mode_spec.access_policy.check_mode_access(mode_spec.name, principal)
@@ -225,22 +230,23 @@ class TurnLifecycleCoordinator:
             last_seq = 0
             saw_terminal = False
             timed_out_in_stream = False
-            async with aclosing_iter(
-                self.runner.stream_prepared_turn(
-                    prepared,
-                    conversation_uid=conversation_uid,
-                    user_id=user_id,
-                    username=username,
-                    principal=principal,
-                    run_id=assigned_run_id,
-                    is_cancelled=_combined_cancel,
-                    before_step=before_step,
-                    on_step_persisted=on_step_persisted,
-                    llm=llm,
-                    on_context_created=on_context_created,
-                    _session_box=session_box,
-                )
-            ) as stream:
+            aclose_strayed = False
+            active_next_task: asyncio.Task[SseEventFrame] | None = None
+            stream = self.runner.stream_prepared_turn(
+                prepared,
+                conversation_uid=conversation_uid,
+                user_id=user_id,
+                username=username,
+                principal=principal,
+                run_id=assigned_run_id,
+                is_cancelled=_combined_cancel,
+                before_step=before_step,
+                on_step_persisted=on_step_persisted,
+                llm=llm,
+                on_context_created=on_context_created,
+                _session_box=session_box,
+            )
+            try:
                 if deadline is None:
                     async for frame in stream:
                         last_seq = max(last_seq, frame.seq)
@@ -255,16 +261,45 @@ class TurnLifecycleCoordinator:
                                 session_box[-1]._timed_out = True
                             timed_out_in_stream = True
                             break
-                        next_task = asyncio.create_task(stream.__anext__())
+                        async def _pull_next() -> SseEventFrame:
+                            return await stream.__anext__()
+
+                        next_task: asyncio.Task[SseEventFrame] = asyncio.create_task(_pull_next())
+                        active_next_task = next_task
                         try:
                             done, _ = await asyncio.wait({next_task}, timeout=remaining)
                             if not done:
-                                if session_box:
-                                    session_box[-1]._timed_out = True
+                                # 阶段 1：软超时标记并首次 cancel
+                                session = session_box[-1] if session_box else None
+                                if session is not None:
+                                    session._timed_out = True
                                 timed_out_in_stream = True
                                 next_task.cancel()
-                                with contextlib.suppress(BaseException):
-                                    await next_task
+                                # 阶段 2：宽限期内等待协作退出
+                                done_grace, _ = await asyncio.wait({next_task}, timeout=grace)
+                                if not done_grace:
+                                    # 阶段 3：硬超时再次 cancel 并移交 stray，严禁对运行中异步生成器调 aclose()
+                                    next_task.cancel()
+                                    if (
+                                        session is not None
+                                        and session._flush_task is not None
+                                        and not session._flush_task.done()
+                                    ):
+                                        session._flush_task.cancel()
+                                        done_fl, _ = await asyncio.wait(
+                                            {session._flush_task}, timeout=min(grace, 0.05)
+                                        )
+                                        if not done_fl:
+                                            self.runner._track_stray_task(
+                                                session._flush_task, label="coord_flush_assistant"
+                                            )
+                                        else:
+                                            with contextlib.suppress(BaseException):
+                                                session._flush_task.result()
+                                    self.runner._track_stray_task(next_task, label="coord_stream_next")
+                                else:
+                                    with contextlib.suppress(BaseException):
+                                        await next_task
                                 break
                             try:
                                 frame = await next_task
@@ -273,16 +308,52 @@ class TurnLifecycleCoordinator:
                         except BaseException:
                             if not next_task.done():
                                 next_task.cancel()
-                                with contextlib.suppress(BaseException):
-                                    await next_task
+                                try:
+                                    done_cancel, _ = await asyncio.wait({next_task}, timeout=grace)
+                                except BaseException:
+                                    # 二次取消也不得泄漏未追踪的 next_task
+                                    self.runner._track_stray_task(next_task, label="coord_stream_cancel")
+                                    raise
+                                if not done_cancel:
+                                    self.runner._track_stray_task(next_task, label="coord_stream_cancel")
+                                else:
+                                    with contextlib.suppress(BaseException):
+                                        next_task.result()
                             raise
                         last_seq = max(last_seq, frame.seq)
                         if frame.event in {"done", "error"}:
                             saw_terminal = True
                         yield frame
+            finally:
+                # 仅在 next_task 已结束（或未创建）时关闭异步生成器，并加有界宽限期防 aclose 挂死
+                if (active_next_task is None or active_next_task.done()) and isinstance(stream, AsyncClosable):
+                    aclose_task: asyncio.Task[Any] = asyncio.create_task(stream.aclose())
+                    try:
+                        done_cl, _ = await asyncio.wait({aclose_task}, timeout=grace)
+                    except BaseException:
+                        aclose_strayed = True
+                        aclose_task.cancel()
+                        self.runner._track_stray_task(aclose_task, label="coord_stream_aclose")
+                        raise
+                    if not done_cl:
+                        aclose_strayed = True
+                        aclose_task.cancel()
+                        self.runner._track_stray_task(aclose_task, label="coord_stream_aclose")
+                    else:
+                        with contextlib.suppress(BaseException):
+                            aclose_task.result()
 
             if timed_out_in_stream and not saw_terminal:
-                if not session_box or session_box[-1]._final_audit is None:
+                session = session_box[-1] if session_box else None
+                need_audit = (
+                    session is None
+                    or (
+                        session._force_claim_fallback_timeout_audit()
+                        if ((active_next_task is not None and not active_next_task.done()) or aclose_strayed)
+                        else session._try_claim_timeout_audit()
+                    )
+                )
+                if need_audit:
                     elapsed_ms = max(0, int((time.perf_counter() - started_perf) * 1000))
                     await self.runner.record_timeout_audit(
                         run_id=assigned_run_id,
@@ -330,7 +401,35 @@ class TurnLifecycleCoordinator:
                 prepared = await self.runner.prepare_turn(load_req)
             else:
                 prep_remaining = max(0.0, deadline - time.monotonic())
-                prepared = await asyncio.wait_for(self.runner.prepare_turn(load_req), timeout=prep_remaining)
+                prep_task = asyncio.create_task(self.runner.prepare_turn(load_req))
+                try:
+                    done_prep, _ = await asyncio.wait({prep_task}, timeout=prep_remaining)
+                    if not done_prep:
+                        prep_task.cancel()
+                        done_pg, _ = await asyncio.wait({prep_task}, timeout=grace)
+                        if not done_pg:
+                            prep_task.cancel()
+                            self.runner._track_stray_task(prep_task, label="coord_prepare_turn")
+                        else:
+                            with contextlib.suppress(BaseException):
+                                prep_task.result()
+                        raise TimeoutError("轮次准备阶段超过墙钟超时上限")
+                    prepared = await prep_task
+                except asyncio.CancelledError:
+                    if not prep_task.done():
+                        prep_task.cancel()
+                        try:
+                            done_pc, _ = await asyncio.wait({prep_task}, timeout=grace)
+                        except BaseException:
+                            self.runner._track_stray_task(prep_task, label="coord_prepare_cancel")
+                            raise
+                        if not done_pc:
+                            prep_task.cancel()
+                            self.runner._track_stray_task(prep_task, label="coord_prepare_cancel")
+                        else:
+                            with contextlib.suppress(BaseException):
+                                prep_task.result()
+                    raise
         except BaseException as exc:
             is_timeout = isinstance(exc, (TimeoutError, asyncio.TimeoutError))
             try:

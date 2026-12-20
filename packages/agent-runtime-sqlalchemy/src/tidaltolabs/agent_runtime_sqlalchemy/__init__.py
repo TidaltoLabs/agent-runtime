@@ -11,7 +11,10 @@ from tidaltolabs.agent_runtime_sqlalchemy.adapters import (
     MessageCodecAdapter,
     MessageCodecTableSpec,
     MessageRowCodec,
+    ObjectStorageBackend,
+    ObjectStorageSqlArtifactStore,
     ParentJoinSpec,
+    StreamingObjectStorageBackend,
     TableMappingSpec,
 )
 from tidaltolabs.agent_runtime_sqlalchemy.alembic_guard import (
@@ -26,12 +29,16 @@ from tidaltolabs.agent_runtime_sqlalchemy.migrations import (
     upgrade_agent_schema_sync,
 )
 from tidaltolabs.agent_runtime_sqlalchemy.session import (
+    UNKNOWN_DIALECT,
     BoundSessionProvider,
     DbExecutor,
     EngineSessionProvider,
     SessionFactoryProvider,
     SessionProvider,
     coerce_session_provider,
+    detect_dialect_name,
+    executor_dialect_name,
+    normalize_dialect_name,
 )
 from tidaltolabs.agent_runtime_sqlalchemy.stores import (
     SqlAlchemyAuditStore,
@@ -48,7 +55,7 @@ from tidaltolabs.agent_runtime_sqlalchemy.tables import (
     validate_table_prefix,
 )
 
-__version__ = "1.1.0"
+__version__ = "1.2.0rc1"
 
 __all__ = [
     "__version__",
@@ -69,6 +76,8 @@ __all__ = [
     "MessageCodecAdapter",
     "MessageCodecTableSpec",
     "MessageRowCodec",
+    "ObjectStorageBackend",
+    "ObjectStorageSqlArtifactStore",
     "ParentJoinSpec",
     "SessionFactoryProvider",
     "SessionProvider",
@@ -77,12 +86,17 @@ __all__ = [
     "SqlAlchemyScheduleStore",
     "SqlAlchemyStoreSuite",
     "SqlAlchemyTaskLedgerStore",
+    "StreamingObjectStorageBackend",
     "TableMappingSpec",
+    "UNKNOWN_DIALECT",
     "build_agent_tables",
     "coerce_session_provider",
+    "detect_dialect_name",
+    "executor_dialect_name",
     "get_agent_schema_version",
     "is_agent_table",
     "make_alembic_include_object",
+    "normalize_dialect_name",
     "render_agent_schema_sql",
     "upgrade_agent_schema",
     "upgrade_agent_schema_sync",

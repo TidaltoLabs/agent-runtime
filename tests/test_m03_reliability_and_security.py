@@ -476,7 +476,22 @@ async def test_redis_brokers_fault_injection_hash_expiry_throttle_and_bytes() ->
         async def delete(self, key: str) -> int:
             return 1 if self.kv.pop(key, None) is not None else 0
 
-        async def eval(self, _script: str, _n: int, key: str, expected: str) -> int:
+        async def eval(self, script: str, numkeys: int, *args: Any) -> int:
+            if "EXISTS" in script and "HSET" in script:
+                meta_key = str(args[0])
+                if meta_key in self.hashes:
+                    return 0
+                argv = args[numkeys:]
+                self.hashes[meta_key] = {str(argv[i]): str(argv[i + 1]) for i in range(1, len(argv), 2)}
+                return 1
+            if "EXPIRE" in script and "GET" in script:
+                key, expected = str(args[0]), str(args[1])
+                raw_e = self.kv.get(key)
+                if raw_e is None:
+                    return 0
+                tv_e = raw_e.decode("utf-8") if isinstance(raw_e, bytes) else raw_e
+                return 1 if tv_e == expected else 0
+            key, expected = str(args[0]), str(args[1])
             raw = self.kv.get(key)
             if raw is None:
                 return 0
@@ -692,7 +707,10 @@ async def test_m03_review_fixes_ownership_concurrency_and_incomplete_audit(tmp_p
         async def get(self, key: str) -> str | None:
             return self.kv.get(key)
 
-        async def eval(self, _script: str, _n: int, key: str, expected: str) -> int:
+        async def eval(self, script: str, _n: int, *args: Any) -> int:
+            if "EXISTS" in script and "HSET" in script:
+                raise NotImplementedError("模拟不支持抢占脚本以验证 _save_meta 取消释锁")
+            key, expected = str(args[0]), str(args[1])
             if self.kv.get(key) == expected:
                 self.kv.pop(key, None)
                 return 1
@@ -770,7 +788,18 @@ async def test_b6_runtime_rc_fixes(tmp_path: Path) -> None:
         async def get(self, key: str) -> str | None:
             return self.kv.get(key)
 
-        async def eval(self, _script: str, _n: int, key: str, expected: str) -> int:
+        async def eval(self, script: str, numkeys: int, *args: Any) -> int:
+            if "EXISTS" in script and "HSET" in script:
+                meta_key = str(args[0])
+                if meta_key in self.hashes:
+                    return 0
+                argv = args[numkeys:]
+                self.hashes[meta_key] = {str(argv[i]): str(argv[i + 1]) for i in range(1, len(argv), 2)}
+                return 1
+            if "EXPIRE" in script and "GET" in script:
+                key, expected = str(args[0]), str(args[1])
+                return 1 if self.kv.get(key) == expected else 0
+            key, expected = str(args[0]), str(args[1])
             if self.kv.get(key) == expected:
                 self.kv.pop(key, None)
                 return 1

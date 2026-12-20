@@ -3,14 +3,56 @@
 from __future__ import annotations
 
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from datetime import datetime
 from typing import Any
 
 from sqlalchemy import RowMapping, Table, and_, func, select, update
 from tidaltolabs.agent_protocol import CanonicalMessage, ToolCallBlock, ToolResultBlock
+from tidaltolabs.agent_runtime.ports import (
+    TOOL_RESULT_PLACEHOLDER_CALL_IDS_KEY,
+    TOOL_RESULT_PLACEHOLDER_META_KEY,
+    TOOL_RESULT_PLACEHOLDER_REASON_KEY,
+    ToolResultKind,
+)
 
 from tidaltolabs.agent_runtime_sqlalchemy.session import DbExecutor
+
+
+def _make_tool_result_dump(
+    *,
+    call_id: str,
+    name: str,
+    content: str,
+    is_error: bool,
+    result_kind: ToolResultKind,
+) -> dict[str, Any]:
+    """兼容 protocol 1.1.x / 1.2+ 构造 ToolResultBlock JSON 字典。"""
+    kwargs: dict[str, Any] = {
+        "call_id": call_id,
+        "name": name,
+        "content": content,
+        "is_error": is_error,
+    }
+    if "result_kind" in ToolResultBlock.model_fields:
+        kwargs["result_kind"] = result_kind
+    return ToolResultBlock(**kwargs).model_dump(by_alias=True, mode="json")
+
+
+def _is_row_or_block_placeholder(row_meta: Mapping[str, Any], blk: Mapping[str, Any], call_id: str) -> bool:
+    """判定既有工具结果块是否处于占位态（P1-4：存在 `placeholderCallIds` 时不连坐同消息已执行兄弟块）。"""
+    blk_kind = blk.get("resultKind") or blk.get("result_kind")
+    if isinstance(blk_kind, str) and blk_kind != "executed":
+        return True
+    raw_ids = row_meta.get(TOOL_RESULT_PLACEHOLDER_CALL_IDS_KEY)
+    if isinstance(raw_ids, (list, tuple, set, frozenset)) and len(raw_ids) > 0:
+        return call_id in {str(x) for x in raw_ids}
+    if bool(row_meta.get(TOOL_RESULT_PLACEHOLDER_META_KEY)):
+        return True
+    meta_kind = row_meta.get("result_kind") or row_meta.get("resultKind")
+    if isinstance(meta_kind, str) and meta_kind != "executed":
+        return True
+    return False
 
 
 async def repair_paused_siblings_in_tx(
@@ -82,18 +124,24 @@ async def repair_paused_siblings_in_tx(
     to_insert: list[dict[str, Any]] = []
     for call in missing_calls:
         seq += 1
+        tr_kwargs: dict[str, Any] = {
+            "call_id": call.call_id,
+            "name": call.name,
+            "content": placeholder_content,
+            "is_error": False,
+        }
+        if "result_kind" in ToolResultBlock.model_fields:
+            tr_kwargs["result_kind"] = "hitl_sibling_skipped"
         placeholder = CanonicalMessage(
             id=f"msg_{uuid.uuid4().hex[:12]}",
             role="tool",
-            blocks=[
-                ToolResultBlock(
-                    call_id=call.call_id,
-                    name=call.name,
-                    content=placeholder_content,
-                    is_error=False,
-                )
-            ],
-            metadata={"placeholder": True},
+            blocks=[ToolResultBlock(**tr_kwargs)],
+            metadata={
+                TOOL_RESULT_PLACEHOLDER_META_KEY: True,
+                TOOL_RESULT_PLACEHOLDER_REASON_KEY: "hitl_paused_sibling",
+                TOOL_RESULT_PLACEHOLDER_CALL_IDS_KEY: [call.call_id],
+                "result_kind": "hitl_sibling_skipped",
+            },
             created_at=now,
         )
         dumped = placeholder.model_dump(by_alias=True, mode="json")
@@ -137,10 +185,14 @@ async def upsert_tool_result_in_tx(
     name: str,
     content: str,
     is_error: bool,
+    result_kind: ToolResultKind = "executed",
+    only_if_placeholder: bool = False,
+    placeholder_reason: str | None = None,
+    metadata: Mapping[str, Any] | None = None,
     scan_batch_size: int = 50,
     max_scan_rows: int = 500,
 ) -> bool:
-    """在已加锁事务内有界倒序游标扫描并原地覆写匹配 call_id 的 tool_result 块。"""
+    """在已加锁事务内有界倒序游标扫描并原地覆写匹配 call_id 的 tool_result 块（支持占位保护）。"""
     batch_sz = max(1, int(scan_batch_size))
     scan_cap = max(batch_sz, int(max_scan_rows))
     scanned = 0
@@ -166,7 +218,9 @@ async def upsert_tool_result_in_tx(
         cursor_seq = int(rows[-1]["seq"] or 0)
         for row in rows:
             raw_blocks = list(row["blocks"] or [])
+            row_meta = dict(row["metadata"] or {})
             replaced = False
+            blocked_by_real = False
             new_blocks: list[dict[str, Any]] = []
             for blk in raw_blocks:
                 if (
@@ -174,23 +228,61 @@ async def upsert_tool_result_in_tx(
                     and (blk.get("callId") == call_id or blk.get("call_id") == call_id)
                     and blk.get("type") == "tool_result"
                 ):
-                    updated_blk = ToolResultBlock(
+                    if only_if_placeholder and not _is_row_or_block_placeholder(row_meta, blk, call_id):
+                        blocked_by_real = True
+                        break
+                    updated_blk = _make_tool_result_dump(
                         call_id=call_id,
                         name=name,
                         content=content,
                         is_error=is_error,
-                    ).model_dump(by_alias=True, mode="json")
+                        result_kind=result_kind,
+                    )
                     new_blocks.append(updated_blk)
                     replaced = True
                     continue
                 new_blocks.append(blk)
+            if blocked_by_real:
+                # 已执行真实结果受保护拒绝覆写，返回 True 绝不诱导上层回退重复追加
+                return True
             if replaced:
-                meta = dict(row["metadata"] or {})
-                meta.pop("placeholder", None)
+                if metadata:
+                    row_meta.update(dict(metadata))
+                is_new_placeholder = result_kind != "executed" or bool(
+                    (metadata or {}).get(TOOL_RESULT_PLACEHOLDER_META_KEY)
+                )
+                if is_new_placeholder:
+                    row_meta[TOOL_RESULT_PLACEHOLDER_META_KEY] = True
+                    row_meta["result_kind"] = result_kind
+                    if placeholder_reason is not None:
+                        row_meta[TOOL_RESULT_PLACEHOLDER_REASON_KEY] = placeholder_reason
+                    raw_ids = row_meta.get(TOOL_RESULT_PLACEHOLDER_CALL_IDS_KEY)
+                    id_list = [str(x) for x in raw_ids] if isinstance(raw_ids, list) else []
+                    if call_id not in id_list:
+                        id_list.append(call_id)
+                    row_meta[TOOL_RESULT_PLACEHOLDER_CALL_IDS_KEY] = id_list
+                else:
+                    raw_ids = row_meta.get(TOOL_RESULT_PLACEHOLDER_CALL_IDS_KEY)
+                    if isinstance(raw_ids, list):
+                        rem = [str(x) for x in raw_ids if str(x) != call_id]
+                        if rem:
+                            # 同消息仍有其他占位块未替换，保留行级 placeholder 与 placeholderReason 标记
+                            row_meta[TOOL_RESULT_PLACEHOLDER_CALL_IDS_KEY] = rem
+                        else:
+                            row_meta.pop(TOOL_RESULT_PLACEHOLDER_CALL_IDS_KEY, None)
+                            row_meta.pop(TOOL_RESULT_PLACEHOLDER_META_KEY, None)
+                            row_meta.pop(TOOL_RESULT_PLACEHOLDER_REASON_KEY, None)
+                            row_meta.pop("resultKind", None)
+                            row_meta["result_kind"] = "executed"
+                    else:
+                        row_meta.pop(TOOL_RESULT_PLACEHOLDER_META_KEY, None)
+                        row_meta.pop(TOOL_RESULT_PLACEHOLDER_REASON_KEY, None)
+                        row_meta.pop("resultKind", None)
+                        row_meta["result_kind"] = "executed"
                 await conn.execute(
                     update(msg_tbl)
                     .where(msg_tbl.c.message_uid == row["message_uid"])
-                    .values(blocks=new_blocks, metadata=meta)
+                    .values(blocks=new_blocks, metadata=row_meta)
                 )
                 return True
         if len(rows) < batch_sz:

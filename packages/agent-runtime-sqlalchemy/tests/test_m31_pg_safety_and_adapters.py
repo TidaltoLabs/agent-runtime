@@ -107,15 +107,15 @@ async def test_detect_dialect_eight_shapes_and_lazy_resolution() -> None:
             assert detect_dialect_name(bound_sess) == "sqlite"
             # 6. unbound AsyncSession 安全不抛 UnboundExecutionError
             assert detect_dialect_name(unbound_sess) is None
-            assert BoundSessionProvider(unbound_sess).dialect_name == "postgresql"
+            assert BoundSessionProvider(unbound_sess).dialect_name == "unknown"
             # 7. functools.partial 包装会话构造器
             partial_factory = functools.partial(AsyncSession, bind=async_eng)
             assert detect_dialect_name(partial_factory) == "sqlite"
             assert isinstance(coerce_session_provider(partial_factory), SessionFactoryProvider)
             assert coerce_session_provider(partial_factory).dialect_name == "sqlite"
-            # 8. 不透明 lambda 工厂：构造期回退 postgresql，首次读写会话懒回填为 sqlite
+            # 8. 不透明 lambda 工厂：构造期回退安全中性 unknown，首次读写会话懒回填为 sqlite
             opaque_sfp = SessionFactoryProvider(lambda: async_sf())
-            assert opaque_sfp.dialect_name == "postgresql"
+            assert opaque_sfp.dialect_name == "unknown"
             assert opaque_sfp._dialect_resolved is False
             async with opaque_sfp.read_session():
                 pass
@@ -124,7 +124,7 @@ async def test_detect_dialect_eight_shapes_and_lazy_resolution() -> None:
 
         # write_session 懒回填同样生效
         opaque_write_sfp = SessionFactoryProvider(lambda: async_sf())
-        assert opaque_write_sfp.dialect_name == "postgresql"
+        assert opaque_write_sfp.dialect_name == "unknown"
         async with opaque_write_sfp.write_session():
             pass
         assert opaque_write_sfp.dialect_name == "sqlite"
@@ -1459,8 +1459,8 @@ async def test_message_codec_adapter_parent_fk_child_table_and_fail_closed() -> 
                 },
             ),
         )
-        with pytest.raises(ConversationAccessError):
-            await adapter_b.get_recent_messages("c_missing", user_id=101)
+        # 1.2.0rc1 拓扑 A/B 对齐：父会话不存在时读路径返回 []，写路径仍 Fail-Closed 抛 ConversationAccessError
+        assert await adapter_b.get_recent_messages("c_missing", user_id=101) == []
         with pytest.raises(ConversationAccessError):
             await adapter_b.append_messages("c_missing", [sample_msg], user_id=101)
         with pytest.raises(ConversationAccessError):

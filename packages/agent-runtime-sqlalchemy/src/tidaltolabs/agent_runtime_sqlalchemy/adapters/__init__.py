@@ -1,5 +1,10 @@
 """存量自有表三模式同构适配器子包汇总导出。"""
 
+from tidaltolabs.agent_runtime_sqlalchemy.adapters.artifact import (
+    ObjectStorageBackend,
+    ObjectStorageSqlArtifactStore,
+    StreamingObjectStorageBackend,
+)
 from tidaltolabs.agent_runtime_sqlalchemy.adapters.conversation import MappedSqlConversationStore
 from tidaltolabs.agent_runtime_sqlalchemy.adapters.embedded_audit import (
     CompositeAuditStore,
@@ -27,6 +32,9 @@ __all__ = [
     "MessageCodecAdapter",
     "MessageCodecTableSpec",
     "MessageRowCodec",
+    "ObjectStorageBackend",
+    "ObjectStorageSqlArtifactStore",
     "ParentJoinSpec",
+    "StreamingObjectStorageBackend",
     "TableMappingSpec",
 ]

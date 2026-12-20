@@ -1639,7 +1639,7 @@ wheels = [
 
 [[package]]
 name = "tidaltolabs-agent-runtime"
-version = "1.1.0"
+version = "1.2.0rc1"
 source = { editable = "." }
 dependencies = [
     { name = "tidaltolabs-agent-core" },
@@ -1687,7 +1687,7 @@ provides-extras = ["redis", "fastapi", "sqlalchemy", "dev"]
 
 [[package]]
 name = "tidaltolabs-agent-runtime-fastapi"
-version = "1.1.0"
+version = "1.2.0rc1"
 source = { editable = "packages/agent-runtime-fastapi" }
 dependencies = [
     { name = "fastapi", version = "0.162.5", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.11'" },
@@ -1720,7 +1720,7 @@ provides-extras = ["dev"]
 
 [[package]]
 name = "tidaltolabs-agent-runtime-sqlalchemy"
-version = "1.1.0"
+version = "1.2.0rc1"
 source = { editable = "packages/agent-runtime-sqlalchemy" }
 dependencies = [
     { name = "sqlalchemy", version = "2.0.59", source = { registry = "https://pypi.org/simple" }, extra = ["asyncio"], marker = "python_full_version < '3.11'" },

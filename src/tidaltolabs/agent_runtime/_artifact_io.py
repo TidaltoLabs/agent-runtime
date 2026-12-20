@@ -142,19 +142,40 @@ def _sanitize_filename(filename: str) -> str:
 
 @contextlib.contextmanager
 def _file_lock_sync(lock_path: Path, *, shared: bool = False) -> Iterator[None]:
-    """跨进程文件锁（POSIX 下使用 fcntl.flock），防止多 Pod 共享卷并发读写踩踏。"""
+    """跨进程文件锁（POSIX fcntl.flock + fstat/stat inode 校验重锁循环，消除 unlink 替换竞态）。"""
     lock_path.parent.mkdir(parents=True, exist_ok=True)
     if _fcntl is None:  # pragma: no cover
         yield
         return
-    with lock_path.open("a+b") as lock_fh:
-        mode = _fcntl.LOCK_SH if shared else _fcntl.LOCK_EX
-        _fcntl.flock(lock_fh.fileno(), mode)
+    mode = _fcntl.LOCK_SH if shared else _fcntl.LOCK_EX
+    while True:
+        lock_fh = lock_path.open("a+b")
         try:
-            yield
-        finally:
-            with contextlib.suppress(OSError):
+            _fcntl.flock(lock_fh.fileno(), mode)
+            # P1-6：核验持锁 fd 与磁盘当前路径inode 一致；若已被并发 GC 替换/删除则闭句柄重试
+            try:
+                fd_stat = os.fstat(lock_fh.fileno())
+                path_stat = os.stat(lock_path)
+            except FileNotFoundError:
                 _fcntl.flock(lock_fh.fileno(), _fcntl.LOCK_UN)
+                lock_fh.close()
+                continue
+            if fd_stat.st_ino != path_stat.st_ino or fd_stat.st_dev != path_stat.st_dev:
+                _fcntl.flock(lock_fh.fileno(), _fcntl.LOCK_UN)
+                lock_fh.close()
+                continue
+            break
+        except BaseException:
+            with contextlib.suppress(OSError):
+                lock_fh.close()
+            raise
+    try:
+        yield
+    finally:
+        with contextlib.suppress(OSError):
+            _fcntl.flock(lock_fh.fileno(), _fcntl.LOCK_UN)
+        with contextlib.suppress(OSError):
+            lock_fh.close()
 
 
 class _StageCancelledError(BaseException):

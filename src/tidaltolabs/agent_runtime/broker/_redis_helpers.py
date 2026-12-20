@@ -12,7 +12,9 @@ from typing import Any
 from tidaltolabs.agent_protocol import DonePayload, ErrorPayload, SseEventFrame
 
 from tidaltolabs.agent_runtime.broker.redis_lua import (
+    LUA_CLAIM_EXPLICIT_RUN_META,
     LUA_CLEAR_ACTIVE_RUN,
+    LUA_RENEW_ACTIVE_RUN,
     RedisHGetClient,
     RedisPubSubClient,
     decode_redis_text,
@@ -172,17 +174,20 @@ async def cancel_and_await_task(task: asyncio.Task[Any] | None) -> None:
         await task
 
 
-def resolve_redis_key(prefix: str, kind: str, ident: str) -> str:
-    """统一构造 Redis Streams 运行态与 Pub/Sub 取消频道键名。"""
+def resolve_redis_key(prefix: str, kind: str, ident: str, *, use_hash_tag: bool = False) -> str:
+    """统一构造 Redis Streams 运行态与 Pub/Sub 取消频道键名（Cluster 模式可选 `{id}` hash-tag 同槽）。"""
+    if use_hash_tag and ("{" in ident or "}" in ident):
+        raise ValueError(f"use_hash_tag=True 时键标识不得包含 '{{' 或 '}}': {ident!r}")
+    tag_ident = f"{{{ident}}}" if use_hash_tag else ident
     if kind == "events":
-        return f"{prefix}{ident}:events"
+        return f"{prefix}{tag_ident}:events"
     if kind == "meta":
-        return f"{prefix}{ident}:meta"
+        return f"{prefix}{tag_ident}:meta"
     if kind == "cancel":
-        return f"{prefix}{ident}:cancel"
+        return f"{prefix}{tag_ident}:cancel"
     if kind == "cancel_ch":
-        return f"{prefix.rstrip(':')}:cancel_ch:{ident}"
-    return f"{prefix}conv:{ident}:active_run"
+        return f"{prefix.rstrip(':')}:cancel_ch:{tag_ident}"
+    return f"{prefix}conv:{tag_ident}:active_run"
 
 
 async def resolve_conv_from_redis(client: Any, meta_key: str) -> str:
@@ -231,6 +236,58 @@ async def release_active_run_lock(
         return
     with contextlib.suppress(Exception):
         await eval_lua_cached(target, LUA_CLEAR_ACTIVE_RUN, 1, active_key, run_id)
+
+
+async def renew_active_run_lock(
+    target: Any,
+    active_key: str,
+    run_id: str,
+    active_ttl: int,
+) -> bool:
+    """独立校验 `GET active_key == run_id` 后续期锁 TTL（避免与事件发布跨槽 CROSSSLOT 及误续期新锁）。"""
+    if target is None or not active_key or active_ttl <= 0:
+        return False
+    # P1-5：直接走 eval_lua_cached，不前置拦截 register_script，兼容仅暴露 eval/evalsha 的代理客户端
+    try:
+        res = await eval_lua_cached(target, LUA_RENEW_ACTIVE_RUN, 1, active_key, run_id, str(active_ttl))
+        return bool(res)
+    except (NotImplementedError, AttributeError):
+        pass
+    with contextlib.suppress(Exception):
+        current = await maybe_await(target.get(active_key))
+        if current is not None and decode_redis_text(current) == run_id:
+            await maybe_await(target.expire(active_key, active_ttl))
+            return True
+    return False
+
+
+async def claim_explicit_run_meta(
+    target: Any,
+    meta_key: str,
+    mapping: dict[str, str],
+    stream_ttl: int,
+) -> bool | None:
+    """使用 Lua 原子 CAS 抢占显式 `run_id` 的 meta 键，防止多 Pod 并发覆盖元信息与事件流。
+
+    返回 `True` 表示已完成原子写入，`False` 表示 `run_id` 冲突；
+    仅在客户端抛出 `NotImplementedError`/`AttributeError` 时退回 `hgetall` 预检并返回 `None`。
+    """
+    if isinstance(stream_ttl, bool) or not isinstance(stream_ttl, int) or stream_ttl < 1:
+        raise ValueError(f"stream_ttl 必须为 >= 1 的整数: {stream_ttl!r}")
+    flat_args: list[str] = [str(stream_ttl)]
+    for k, v in mapping.items():
+        flat_args.append(k)
+        flat_args.append(v)
+    try:
+        res = await eval_lua_cached(target, LUA_CLAIM_EXPLICIT_RUN_META, 1, meta_key, *flat_args)
+        return int(res) == 1
+    except (NotImplementedError, AttributeError):
+        pass
+    with contextlib.suppress(AttributeError, NotImplementedError):
+        existing = await maybe_await(target.hgetall(meta_key))
+        if existing:
+            return False
+    return None
 
 
 async def publish_terminal_frame_with_retry(
@@ -286,12 +343,14 @@ __all__ = [
     "build_new_run_meta",
     "build_redis_url_client",
     "cancel_and_await_task",
+    "claim_explicit_run_meta",
     "finalize_redis_run",
     "lru_put",
     "make_terminal_done_frame",
     "make_terminal_error_frame",
     "publish_terminal_frame_with_retry",
     "release_active_run_lock",
+    "renew_active_run_lock",
     "resolve_broker_client",
     "resolve_broker_sub_client",
     "resolve_conv_from_redis",

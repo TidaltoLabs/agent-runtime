@@ -6,6 +6,7 @@ import asyncio
 import contextlib
 import contextvars
 import functools
+import logging
 import random
 import weakref
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
@@ -14,45 +15,76 @@ from typing import Any, Protocol, TypeVar, runtime_checkable
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine, AsyncSession
 
+logger = logging.getLogger(__name__)
+
 DbExecutor = AsyncConnection | AsyncSession
+UNKNOWN_DIALECT = "unknown"
+
+_DIALECT_ALIASES: dict[str, str] = {
+    "pg": "postgresql",
+    "postgres": "postgresql",
+}
 
 _SQLITE_WRITE_LOCKS: weakref.WeakKeyDictionary[AsyncEngine, asyncio.Lock] = weakref.WeakKeyDictionary()
 _WriteResT = TypeVar("_WriteResT")
 
 
-def detect_dialect_name(target: Any, *, _depth: int = 0) -> str | None:
-    """递归探测 SQLAlchemy Engine/Connection/Session/sessionmaker 的方言名（上限深度 4）。
+def normalize_dialect_name(raw: str | None) -> str | None:
+    """规范化数据库方言名称（小写去空白，并将 `pg` / `postgres` 统一为 `postgresql`）。"""
+    if raw is None or not isinstance(raw, str):
+        return None
+    cleaned = raw.strip().lower()
+    if not cleaned:
+        return None
+    return _DIALECT_ALIASES.get(cleaned, cleaned)
+
+
+def detect_dialect_name(
+    target: Any,
+    *,
+    _depth: int = 0,
+    _seen: set[int] | None = None,
+) -> str | None:
+    """递归探测 SQLAlchemy Engine/Connection/Session/sessionmaker/代理包装器的方言名（带环检测）。
 
     安全捕获 `get_bind()` 异常（如 `UnboundExecutionError`），绝不主动调用任意工厂函数。
     """
     if target is None or _depth > 4:
         return None
+    seen = _seen if _seen is not None else set()
+    obj_id = id(target)
+    if obj_id in seen:
+        return None
+    seen.add(obj_id)
 
     # 1. 直接持有 dialect.name（Engine / Connection / Dialect 等）
     dialect = getattr(target, "dialect", None)
     raw_name = getattr(dialect, "name", None)
-    if isinstance(raw_name, str) and raw_name.strip():
-        return raw_name.strip().lower()
+    if isinstance(raw_name, str):
+        norm = normalize_dialect_name(raw_name)
+        if norm is not None:
+            return norm
 
-    # 2. AsyncEngine / AsyncConnection 暴露 sync_engine
-    sync_engine = getattr(target, "sync_engine", None)
-    if sync_engine is not None and sync_engine is not target:
-        found = detect_dialect_name(sync_engine, _depth=_depth + 1)
-        if found is not None:
-            return found
+    # 2. AsyncEngine / AsyncConnection / AsyncSession 暴露 sync_engine / sync_session
+    for sync_attr in ("sync_engine", "sync_session"):
+        sync_obj = getattr(target, sync_attr, None)
+        if sync_obj is not None and sync_obj is not target:
+            found = detect_dialect_name(sync_obj, _depth=_depth + 1, _seen=seen)
+            if found is not None:
+                return found
 
     # 3. functools.partial 包装的会话构造器
     if isinstance(target, functools.partial):
         kw = target.keywords or {}
         for key in ("bind", "engine"):
-            found = detect_dialect_name(kw.get(key), _depth=_depth + 1)
+            found = detect_dialect_name(kw.get(key), _depth=_depth + 1, _seen=seen)
             if found is not None:
                 return found
         for arg in target.args:
-            found = detect_dialect_name(arg, _depth=_depth + 1)
+            found = detect_dialect_name(arg, _depth=_depth + 1, _seen=seen)
             if found is not None:
                 return found
-        return detect_dialect_name(target.func, _depth=_depth + 1)
+        return detect_dialect_name(target.func, _depth=_depth + 1, _seen=seen)
 
     # 4. Session / AsyncSession 的 get_bind()（安全捕获未绑定异常）
     get_bind = getattr(target, "get_bind", None)
@@ -60,15 +92,15 @@ def detect_dialect_name(target: Any, *, _depth: int = 0) -> str | None:
         with contextlib.suppress(Exception):
             bound = get_bind()
             if bound is not None and bound is not target:
-                found = detect_dialect_name(bound, _depth=_depth + 1)
+                found = detect_dialect_name(bound, _depth=_depth + 1, _seen=seen)
                 if found is not None:
                     return found
 
-    # 5. .bind / .engine 属性
-    for attr in ("bind", "engine"):
+    # 5. .bind / .engine / .__wrapped__ / ._proxied 属性
+    for attr in ("bind", "engine", "__wrapped__", "_proxied"):
         sub = getattr(target, attr, None)
         if sub is not None and sub is not target:
-            found = detect_dialect_name(sub, _depth=_depth + 1)
+            found = detect_dialect_name(sub, _depth=_depth + 1, _seen=seen)
             if found is not None:
                 return found
 
@@ -78,16 +110,37 @@ def detect_dialect_name(target: Any, *, _depth: int = 0) -> str | None:
         for key in ("bind", "engine"):
             sub = kw_attr.get(key)
             if sub is not None and sub is not target:
-                found = detect_dialect_name(sub, _depth=_depth + 1)
+                found = detect_dialect_name(sub, _depth=_depth + 1, _seen=seen)
                 if found is not None:
                     return found
 
     return None
 
 
-def executor_dialect_name(executor: DbExecutor, fallback: str) -> str:
-    """读取当前执行器（AsyncConnection / AsyncSession）的实时方言名，探测失败则回退。"""
-    return detect_dialect_name(executor) or fallback
+def executor_dialect_name(
+    executor: DbExecutor,
+    fallback: str | None = None,
+    *,
+    explicit_dialect: str | None = None,
+) -> str:
+    """读取执行器方言名；支持规范化别名、显式漂移告警与安全中性回退 `unknown`。"""
+    detected = normalize_dialect_name(detect_dialect_name(executor))
+    explicit = normalize_dialect_name(explicit_dialect)
+    fb = normalize_dialect_name(fallback)
+    if explicit is not None and detected is not None and explicit != detected:
+        logger.warning(
+            "检测到显式方言配置(%s)与真实执行器方言(%s)不一致，按实测方言执行以防 SQL 语法冲突。",
+            explicit,
+            detected,
+        )
+        return detected
+    if detected is not None:
+        return detected
+    if explicit is not None:
+        return explicit
+    if fb is not None:
+        return fb
+    return UNKNOWN_DIALECT
 
 
 def get_sqlite_write_lock(engine: AsyncEngine) -> asyncio.Lock:
@@ -184,8 +237,10 @@ class SessionFactoryProvider:
             )
         self._factory = session_factory
         self._commit_on_write = commit_on_write
-        if dialect_name is not None:
-            self._dialect_name = dialect_name.strip().lower()
+        self._dialect_warned = False
+        norm_explicit = normalize_dialect_name(dialect_name)
+        if norm_explicit is not None:
+            self._dialect_name = norm_explicit
             self._dialect_resolved = True
         else:
             detected = detect_dialect_name(session_factory)
@@ -193,16 +248,24 @@ class SessionFactoryProvider:
                 self._dialect_name = detected
                 self._dialect_resolved = True
             else:
-                self._dialect_name = "postgresql"
+                # 严禁默认回退 postgresql；未探测到时使用安全中性哨兵 unknown
+                self._dialect_name = UNKNOWN_DIALECT
                 self._dialect_resolved = False
 
     def _maybe_resolve_dialect(self, session: Any) -> None:
-        """若构造期工厂不透明，则在首次获得真实会话对象后懒回填方言名。"""
+        """若构造期工厂不透明，则在首次获得真实会话对象后懒回填方言名（失败按实例去重告警）。"""
         if not self._dialect_resolved:
             detected = detect_dialect_name(session)
             if detected is not None:
                 self._dialect_name = detected
                 self._dialect_resolved = True
+            elif not self._dialect_warned:
+                self._dialect_warned = True
+                logger.warning(
+                    "SessionFactoryProvider 未能探测数据库方言，将使用安全通用路径 (%s)；"
+                    "如需启用方言专属优化请显式传入 dialect_name。",
+                    UNKNOWN_DIALECT,
+                )
 
     @property
     def dialect_name(self) -> str:
@@ -255,10 +318,20 @@ class BoundSessionProvider:
             f"bound_session_lock_{id(self)}", default=False
         )
         self._closed = False
-        if dialect_name is not None:
-            self._dialect_name = dialect_name.strip().lower()
+        norm_explicit = normalize_dialect_name(dialect_name)
+        if norm_explicit is not None:
+            self._dialect_name = norm_explicit
         else:
-            self._dialect_name = detect_dialect_name(session) or "postgresql"
+            detected = detect_dialect_name(session)
+            if detected is not None:
+                self._dialect_name = detected
+            else:
+                self._dialect_name = UNKNOWN_DIALECT
+                logger.warning(
+                    "BoundSessionProvider 未能探测数据库方言，将使用安全通用路径 (%s)；"
+                    "如需启用方言专属优化请显式传入 dialect_name。",
+                    UNKNOWN_DIALECT,
+                )
 
     @property
     def dialect_name(self) -> str:
@@ -350,9 +423,11 @@ __all__ = [
     "EngineSessionProvider",
     "SessionFactoryProvider",
     "SessionProvider",
+    "UNKNOWN_DIALECT",
     "coerce_session_provider",
     "detect_dialect_name",
     "executor_dialect_name",
     "get_sqlite_write_lock",
+    "normalize_dialect_name",
     "run_engine_write_tx",
 ]

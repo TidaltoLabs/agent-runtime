@@ -112,6 +112,7 @@ class RedisStreamBroker:
         self._cancel_check_interval = max(0.0, float(cfg.cancel_check_interval_seconds))
         self._cancel_grace_seconds = max(0.0, float(cfg.cancel_grace_seconds))
         self._xrange_batch_size = cfg.xrange_batch_size
+        self._use_hash_tag = bool(cfg.use_hash_tag)
         self._fallback = InMemoryRunBroker(
             retention_seconds=self._stream_ttl,
             cancel_grace_seconds=self._cancel_grace_seconds,
@@ -212,7 +213,7 @@ class RedisStreamBroker:
         return self._static_fallback or self._last_fallback_state
 
     def _key(self, kind: str, ident: str) -> str:
-        return resolve_redis_key(self._prefix, kind, ident)
+        return resolve_redis_key(self._prefix, kind, ident, use_hash_tag=self._use_hash_tag)
 
     def _wake_subscribers(self, run_id: str) -> None:
         for ev in list(self._local_wake.get(run_id, ())):
@@ -256,12 +257,21 @@ class RedisStreamBroker:
             )
 
         rid = run_id or f"run_{uuid.uuid4().hex[:12]}"
+        meta = build_new_run_meta(
+            run_id=rid, conversation_uid=conversation_uid, user_id=user_id, metadata=metadata
+        )
+        initial_mapping = encode_meta_mapping(meta, include_last_seq=True)
         try:
-            await acquire_run_slot(
-                client, rid, conversation_uid, explicit_run_id=run_id is not None,
+            meta_claimed = await acquire_run_slot(
+                client,
+                rid,
+                conversation_uid,
+                explicit_run_id=run_id is not None,
                 meta_key=self._key("meta", rid),
                 active_key=self._key("active", conversation_uid),
                 active_ttl=self._resolve_active_ttl(),
+                initial_meta_mapping=initial_mapping,
+                stream_ttl=self._resolve_stream_ttl(),
             )
         except (RunConflictError, RunBusyError):
             raise
@@ -275,15 +285,13 @@ class RedisStreamBroker:
                 runner_factory=runner_factory, run_id=rid, metadata=metadata,
             )
 
-        meta = build_new_run_meta(
-            run_id=rid, conversation_uid=conversation_uid, user_id=user_id, metadata=metadata
-        )
-        try:
-            await self._save_meta(meta, include_last_seq=True, client=client)
-        except BaseException:
-            with contextlib.suppress(Exception):
-                await asyncio.shield(self._release_active_lock(conversation_uid, rid, client=client))
-            raise
+        if not meta_claimed:
+            try:
+                await self._save_meta(meta, include_last_seq=True, client=client)
+            except BaseException:
+                with contextlib.suppress(Exception):
+                    await asyncio.shield(self._release_active_lock(conversation_uid, rid, client=client))
+                raise
         if conversation_uid:
             self._set_conv_cache(rid, conversation_uid)
         local_state = _LocalRedisRunState(meta=meta)

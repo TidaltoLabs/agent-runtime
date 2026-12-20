@@ -35,6 +35,7 @@ class RedisBrokerConfig:
     cancel_check_interval_seconds: float = 0.2
     cancel_grace_seconds: float = 0.2
     xrange_batch_size: int = 200
+    use_hash_tag: bool = False
 
 
 __all__ = [

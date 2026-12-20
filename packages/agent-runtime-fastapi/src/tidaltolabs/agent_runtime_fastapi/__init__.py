@@ -1,9 +1,11 @@
 """Agent Runtime 可选 FastAPI REST/SSE 路由适配包。"""
 
+from tidaltolabs.agent_runtime_fastapi.handlers import AgentRuntimeHandlers
 from tidaltolabs.agent_runtime_fastapi.router import (
     CreateConversationBody,
     HitlResolutionBody,
     RequestUser,
+    ResponseWrapper,
     StartTurnBody,
     UpdateConversationBody,
     UserResolver,
@@ -21,11 +23,12 @@ from tidaltolabs.agent_runtime_fastapi.schemas import (
     StartTurnResponse,
 )
 
-__version__ = "1.1.0"
+__version__ = "1.2.0rc1"
 
 __all__ = [
     "__version__",
     "ActiveRunResponse",
+    "AgentRuntimeHandlers",
     "CancelResponse",
     "CapabilitiesResponse",
     "CapabilityFeatures",
@@ -36,6 +39,7 @@ __all__ = [
     "DeleteResponse",
     "HitlResolutionBody",
     "RequestUser",
+    "ResponseWrapper",
     "StartTurnBody",
     "StartTurnResponse",
     "UpdateConversationBody",

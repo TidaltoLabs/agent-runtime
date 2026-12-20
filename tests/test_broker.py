@@ -84,7 +84,19 @@ class _FakeAsyncRedis:
         return True
 
     async def eval(self, script: str, numkeys: int, *args: Any) -> int:
-        _ = (script, numkeys)
+        if "EXISTS" in script and "HSET" in script:
+            meta_key = str(args[0])
+            if meta_key in self.hashes:
+                return 0
+            argv = args[numkeys:]
+            self.hashes[meta_key] = {str(argv[i]): str(argv[i + 1]) for i in range(1, len(argv), 2)}
+            return 1
+        if "EXPIRE" in script and "GET" in script:
+            key, expected, ttl = str(args[0]), str(args[1]), int(args[2])
+            if self.strings.get(key) == expected:
+                self.ttls[key] = ttl
+                return 1
+            return 0
         key, expected = str(args[0]), str(args[1])
         if self.strings.get(key) == expected:
             self.strings.pop(key, None)

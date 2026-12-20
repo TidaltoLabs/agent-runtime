@@ -17,11 +17,19 @@ from tidaltolabs.agent_protocol import (
     TurnAuditRecord,
 )
 
+from tidaltolabs.agent_runtime._testing_fakes import (
+    InMemoryEmptyReplyFallbackPort,
+    InMemoryObjectStorageBackend,
+    InMemoryToolResultPairingPort,
+    InMemoryTurnPorts,
+)
 from tidaltolabs.agent_runtime.artifacts import ArtifactStore
 from tidaltolabs.agent_runtime.audit import AuditStore
 from tidaltolabs.agent_runtime.errors import ArtifactSecurityError, ConversationAccessError
 from tidaltolabs.agent_runtime.hitl_store import HitlDraft, HitlDraftStore
 from tidaltolabs.agent_runtime.ports import (
+    TOOL_RESULT_PLACEHOLDER_META_KEY,
+    BatchToolResultPairingPort,
     EmptyReplyFallbackPort,
     PreparedTurn,
     TaskLedgerPort,
@@ -30,6 +38,7 @@ from tidaltolabs.agent_runtime.ports import (
     TurnContextLoader,
     TurnHistoryPort,
     TurnLoadRequest,
+    default_upsert_tool_results,
 )
 from tidaltolabs.agent_runtime.stores import ConversationStore
 
@@ -246,8 +255,9 @@ async def verify_tool_result_pairing_contract(
     pairing: ToolResultPairingPort,
     *,
     conversation_uid: str | None = None,
+    check_placeholder_protection: bool = True,
 ) -> None:
-    """校验 C7 HITL 暂停兄弟占位补齐与恢复原地覆写契约。"""
+    """校验 C7 HITL 暂停兄弟占位补齐、恢复原地覆写与占位保护契约。"""
     cid = conversation_uid or f"conv_pair_{uuid.uuid4().hex[:8]}"
     asst_msg = CanonicalMessage(
         id=f"asst_{uuid.uuid4().hex[:6]}",
@@ -298,6 +308,75 @@ async def verify_tool_result_pairing_contract(
         if isinstance(blk, ToolResultBlock) and blk.call_id == "call_sibling"
     ]
     assert sibling_texts == ["二次覆写结果"], "upsert_tool_result 必须原地覆写占位而不产生重复工具行"
+
+    if check_placeholder_protection:
+        # 1. 已执行真实结果在 only_if_placeholder=True 下不得被覆写，且返回值不得为 False（防诱导重复追加）
+        protect_item = ToolResultUpsertItem(
+            call_id="call_sibling",
+            name="read_op",
+            content="不应覆盖真结果的占位内容",
+            is_error=False,
+            only_if_placeholder=True,
+        )
+        if isinstance(pairing, BatchToolResultPairingPort):
+            protect_res = await pairing.upsert_tool_results(cid, [protect_item])
+        else:
+            protect_res = await default_upsert_tool_results(pairing, cid, [protect_item])
+        if isinstance(protect_res, Sequence) and not isinstance(protect_res, (str, bytes)):
+            assert protect_res[0] is not False, "only_if_placeholder=True 命中真结果不得返回 False"
+        else:
+            assert protect_res is not False, "only_if_placeholder=True 命中真结果不得返回 False"
+
+        after_protect = await history.get_recent_messages(cid, limit=10)
+        protected_texts = [
+            blk.content
+            for m in after_protect
+            for blk in m.blocks
+            if isinstance(blk, ToolResultBlock) and blk.call_id == "call_sibling"
+        ]
+        assert protected_texts == ["二次覆写结果"], "only_if_placeholder=True 严禁覆写已执行真结果"
+
+        # 2. 占位态必须允许被 only_if_placeholder=True 原地覆写并清除占位标记
+        ph_asst = CanonicalMessage(
+            id=f"asst_ph_{uuid.uuid4().hex[:6]}",
+            role="assistant",
+            blocks=[
+                ToolCallBlock(call_id="call_ph_paused", name="dangerous_op", arguments={}),
+                ToolCallBlock(call_id="call_ph", name="read_op", arguments={}),
+            ],
+        )
+        await history.append_messages(cid, [ph_asst])
+        await pairing.repair_paused_siblings(cid, paused_call_id="call_ph_paused", placeholder_content="待替换占位")
+        replace_item = ToolResultUpsertItem(
+            call_id="call_ph",
+            name="read_op",
+            content="占位已替换为真结果",
+            is_error=False,
+            only_if_placeholder=True,
+        )
+        if isinstance(pairing, BatchToolResultPairingPort):
+            await pairing.upsert_tool_results(cid, [replace_item])
+        else:
+            await default_upsert_tool_results(pairing, cid, [replace_item])
+        after_replace = await history.get_recent_messages(cid, limit=20)
+        ph_matches = [
+            (m, blk)
+            for m in after_replace
+            for blk in m.blocks
+            if isinstance(blk, ToolResultBlock) and blk.call_id == "call_ph"
+        ]
+        assert len(ph_matches) == 1 and ph_matches[0][1].content == "占位已替换为真结果"
+        assert not bool(ph_matches[0][0].metadata.get(TOOL_RESULT_PLACEHOLDER_META_KEY)), "覆写真结果后必须清除占位标记"
+
+        # 3. 未知 call_id 必须返回 False（允许上层按需追加新工具结果）
+        miss_res = await pairing.upsert_tool_result(
+            cid,
+            call_id=f"call_missing_{uuid.uuid4().hex[:8]}",
+            name="ghost_op",
+            content="missing",
+            is_error=False,
+        )
+        assert miss_res is False, "未知 call_id 的 upsert_tool_result 必须返回 False"
 
 
 async def verify_empty_reply_fallback_contract(
@@ -489,17 +568,32 @@ async def assert_tool_result_pairing_port_batch_contract(
         ],
     )
     await pairing.repair_paused_siblings(cid, paused_call_id="c1", placeholder_content="占位")
-    res = await pairing.upsert_tool_results(
-        cid,
-        [
-            ToolResultUpsertItem(call_id="c2", name="t2", content="batch-v1"),
-            ToolResultUpsertItem(call_id="c_missing", name="t_miss", content="miss"),
-        ],
-    )
+    if isinstance(pairing, BatchToolResultPairingPort):
+        res = await pairing.upsert_tool_results(
+            cid,
+            [
+                ToolResultUpsertItem(call_id="c2", name="t2", content="batch-v1"),
+                ToolResultUpsertItem(call_id="c_missing", name="t_miss", content="miss"),
+            ],
+        )
+    else:
+        res = await default_upsert_tool_results(
+            pairing,
+            cid,
+            [
+                ToolResultUpsertItem(call_id="c2", name="t2", content="batch-v1"),
+                ToolResultUpsertItem(call_id="c_missing", name="t_miss", content="miss"),
+            ],
+        )
     if isinstance(res, Sequence) and not isinstance(res, (str, bytes)):
         assert len(res) == 2
         assert res[0] is not False
-    await pairing.upsert_tool_results(cid, [ToolResultUpsertItem(call_id="c2", name="t2", content="batch-v2")])
+    if isinstance(pairing, BatchToolResultPairingPort):
+        await pairing.upsert_tool_results(cid, [ToolResultUpsertItem(call_id="c2", name="t2", content="batch-v2")])
+    else:
+        await default_upsert_tool_results(
+            pairing, cid, [ToolResultUpsertItem(call_id="c2", name="t2", content="batch-v2")]
+        )
     recent = await history.get_recent_messages(cid, limit=10)
     c2_texts = [
         blk.content
@@ -515,6 +609,10 @@ assert_empty_reply_fallback_port_contract = verify_empty_reply_fallback_contract
 
 
 __all__ = [
+    "InMemoryEmptyReplyFallbackPort",
+    "InMemoryObjectStorageBackend",
+    "InMemoryToolResultPairingPort",
+    "InMemoryTurnPorts",
     "assert_empty_reply_fallback_port_contract",
     "assert_tool_result_pairing_port_batch_contract",
     "assert_tool_result_pairing_port_contract",

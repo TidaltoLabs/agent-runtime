@@ -494,6 +494,19 @@ class _FullFakeRedisCluster:
                 (eid, {"event": ev, "seq": str(seq), "payload": f"{prefix}{seq}{suffix}"})
             )
             return seq
+        if "EXISTS" in script and "HSET" in script:
+            meta_k = str(args[0])
+            if meta_k in self.hashes:
+                return 0
+            argv = args[numkeys:]
+            mapping: dict[str, str] = {}
+            for i in range(1, len(argv), 2):
+                mapping[str(argv[i])] = str(argv[i + 1])
+            self.hashes[meta_k] = mapping
+            return 1
+        if "EXPIRE" in script and "GET" in script:
+            key, expected = str(args[0]), str(args[1])
+            return 1 if self.strings.get(key) == expected else 0
         key, expected = str(args[0]), str(args[1])
         if self.strings.get(key) == expected:
             self.strings.pop(key, None)
@@ -679,13 +692,17 @@ async def test_redis_broker_backoff_pubsub_evalsha_xrange_lru_finalize_and_url_c
         SseEventFrame(event="content_delta", seq=99, payload=ContentDeltaPayload(seq=99, delta="ns")),
     )
     assert len(shared_rds.evalsha_calls) >= 2 and shared_rds.script_load_calls >= 2
-    _sha, numkeys, eval_args = shared_rds.evalsha_calls[-1]
-    assert numkeys == 3
-    assert eval_args[0] == "agent:run:r_dup:meta"
-    assert eval_args[1] == "agent:run:r_dup:events"
-    assert eval_args[2] == "agent:run:conv:c_pub:active_run"
-    assert eval_args[3] == "content_delta"
-    assert eval_args[6] == "r_dup"
+    # 发布事件脚本仅操作同槽 meta/events（2 键），active_key 改为紧随其后的独立续期脚本
+    _sha_pub, numkeys_pub, eval_args_pub = shared_rds.evalsha_calls[-2]
+    assert numkeys_pub == 2
+    assert eval_args_pub[0] == "agent:run:r_dup:meta"
+    assert eval_args_pub[1] == "agent:run:r_dup:events"
+    assert eval_args_pub[2] == "content_delta"
+    assert eval_args_pub[5] == "r_dup"
+    _sha_ren, numkeys_ren, eval_args_ren = shared_rds.evalsha_calls[-1]
+    assert numkeys_ren == 1
+    assert eval_args_ren[0] == "agent:run:conv:c_pub:active_run"
+    assert eval_args_ren[1] == "r_dup"
 
     # 验证 is_noscript_error 追溯 __cause__ 链
     wrapped = RuntimeError("outer")

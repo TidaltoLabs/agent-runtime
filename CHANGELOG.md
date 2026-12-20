@@ -2,6 +2,32 @@
 
 所有重要变更都将记录在本文件中。格式遵循 Keep a Changelog。
 
+## [1.2.0-rc.1] - 2026-12-20
+
+### 新增
+- **主包 `tidaltolabs-agent-runtime`**：
+  - `ports.py` 新增与 `agent-protocol` 1.2+ 同构的 `ToolResultKind`、`TOOL_RESULT_KINDS`、`DEFAULT_PAUSED_SIBLING_PLACEHOLDER`（中/英文常量）、`TOOL_RESULT_PLACEHOLDER_META_KEY`、`TOOL_RESULT_PLACEHOLDER_REASON_KEY`、`TOOL_RESULT_PLACEHOLDER_CALL_IDS_KEY` 与 `@runtime_checkable class BatchToolResultPairingPort`；`ToolResultUpsertItem` 新增兼容默认字段 `result_kind`、`only_if_placeholder`、`placeholder_reason`、`metadata` 与只读派生属性 `is_placeholder`。
+  - `TurnRunnerConfig` 新增 `default_timeout_seconds: float | None = None`、`timeout_grace_seconds: float = 15.0`，并将 `paused_sibling_placeholder` 改为 `str | None = None`（运行时自动按 `app.prompt_catalog.locale` 派生中/英文默认文案，显式传入最高优先）。
+  - `RedisBrokerConfig` 新增 `use_hash_tag: bool = False`（开启后 `meta`/`events`/`cancel` 采用 `{run_id}` hash-tag 同槽，兼容 Redis Cluster）。
+  - `testing.py` 扩展 `verify_tool_result_pairing_contract(..., check_placeholder_protection=True)` 并新增导出官方测试双打：`InMemoryToolResultPairingPort`、`InMemoryEmptyReplyFallbackPort`、`InMemoryTurnPorts`、`InMemoryObjectStorageBackend`。
+- **`tidaltolabs-agent-runtime-sqlalchemy`**：
+  - 新增 `adapters/artifact.py`（零云 SDK 依赖）：导出 `ObjectStorageBackend`、`StreamingObjectStorageBackend` 与 `ObjectStorageSqlArtifactStore`（键/体积门禁、先对象后 DB 双写失败补偿删除对象、过期过滤、Fail-Closed 属主隔离、流式回退分块、幂等删除与有界 `purge_expired`）。
+  - `session.py` 新增导出 `UNKNOWN_DIALECT = "unknown"`、`normalize_dialect_name` 并升级 `executor_dialect_name(executor, fallback=None, *, explicit_dialect=None)`；`TableMappingSpec`、`EmbeddedAuditOptions`、`MessageCodecTableSpec` 均新增可选字段 `dialect: str | None = None`。
+- **`tidaltolabs-agent-runtime-fastapi`**：
+  - 新增 `handlers.py` 并从顶层导出路径与信封无关的 `AgentRuntimeHandlers`（封装原 17 个端点纯业务编排逻辑），`router.py` 拆薄至 `< 300 LOC`。
+  - `create_fastapi_router` 渐进增强（100% 兼容 `1.1.0`）：新增 `auth_dependency`（原生 `Depends`，与 `user_resolver` 互斥）、`response_wrapper`（跳过 `StreamingResponse` 并自动置 `response_model=None`）、`handlers` 及 7 个子路由开关 `include_runs`/`include_capabilities`/`include_conversations`/`include_hitl`/`include_audits`/`include_tasks`/`include_artifacts`（联动 `CapabilitiesResponse.features`，`include_hitl=False` 时带 `hitl_resolution` 的 `start_turn` 返 400）。
+
+### 修复与重构
+- **HITL 结构化占位与批量探测兼容（P1-2 / P1-5）**：`TurnRunner.__init__` 对 `pairing_port` 做 Fail-Fast 校验并缓存批量探测结果；`runner/session.py` 消除无探测直调 `upsert_tool_results`，支持 `LlmMessage.metadata` 透传 `result_kind`/`is_placeholder` 并在 HITL 恢复轮默认传 `only_if_placeholder=True`；`default_upsert_tool_results` 安全探测旧 4 参签名。
+- **双层超时治理收口（P1-3）**：兼容 Python 3.10 实现「软超时标记与首次 `cancel()` → 宽限期协作等待 → 硬超时二次 `cancel()` 并移交 `_stray_tasks` 接管异常告警 + 原子栅栏幂等补写 `TURN_TIMEOUT` 审计」三阶段收口；消除 `session.py` 裸 `asyncio.shield(self._flush_assistant())` 孤儿任务，并在 `coordinator.py` 严禁对仍在运行中的异步生成器调 `stream.aclose()`。
+- **Redis Cluster `CROSSSLOT` 与显式 `run_id` 原子抢占（P1-1 / P1-6）**：`LUA_PUBLISH_EVENT` 剥离 `EXPIRE active_key`，改为校验 `GET active_key == run_id` 的独立 `LUA_RENEW_ACTIVE_RUN`；显式 `run_id` 改走 `LUA_CLAIM_EXPLICIT_RUN_META` 原子 CAS 抢占防止多 Pod 并发覆盖。
+- **`artifacts.py` 拆分与 `.locks/` 泄漏清理（O2 / P2-5）**：拆薄为 `artifacts/{__init__,protocol,memory,local_fs}.py`（顶层导出 100% 兼容）；`LocalFsArtifactStore.delete` 与 `purge_expired` 在无并发等待者时非阻塞回收 `.locks/*.lock`。
+- **SQLAlchemy 方言防御加固（P1-4）与 `rc.3` 2 项 P2 修复**：`detect_dialect_name` 增覆盖 `sync_session`/`__wrapped__`/`_proxied`（带环检测）；`SessionFactoryProvider`/`BoundSessionProvider` 未探测方言改用 `UNKNOWN_DIALECT = "unknown"` 并去重告警；`stores/_conversation_pairing.py` 落实结构化占位与 `only_if_placeholder=True` 真结果保护（返回 `True` 防重复追加）；`adapters/message_codec.py` 统一拓扑 A/B 父会话不存在读路径返回 `[]`、写路径抛 `ConversationAccessError`，并将 `setdefault` 改为 `row_vals.get(col) is None` 判定回填。
+- **FastAPI 安全与响应头修复（P2-3 / P2-4）**：`user_resolver` 执行纳入 `domain_error_boundary()` 保护；产物下载在 `size_bytes <= 0` 时省略 `Content-Length` 头防止发 0 截断响应体。
+
+### 版本
+- 全 3 包（主包、`sqlalchemy`、`fastapi`）锁步升版至 `1.2.0rc1`，内部互引对齐为 `>=1.2.0rc1,<2.0`；外部上游 `tidaltolabs-agent-protocol` / `tidaltolabs-agent-core` 在发版前暂保持 `>=1.1.0,<2.0` 并通过本地 `1.2.0rc1` wheel 隔离联调验证。
+
 ## [1.1.0] - 2026-12-20
 
 ### 正式版发布（GA）

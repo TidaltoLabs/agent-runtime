@@ -14,6 +14,7 @@ from tidaltolabs.agent_protocol import DonePayload, RunStartedPayload, SseEventF
 
 from tidaltolabs.agent_runtime.broker._redis_helpers import (
     cancel_and_await_task,
+    claim_explicit_run_meta,
     make_terminal_done_frame,
     make_terminal_error_frame,
     start_remote_cancel_watcher_task,
@@ -130,19 +131,38 @@ async def acquire_run_slot(
     meta_key: str,
     active_key: str,
     active_ttl: int,
-) -> None:
-    """校验显式 run_id 冲突并尝试抢占会话级防重入活跃锁。"""
-    if explicit_run_id and isinstance(client, RedisHGetAllClient):
-        if await maybe_await(client.hgetall(meta_key)):
-            raise RunConflictError(rid)
+    initial_meta_mapping: dict[str, str] | None = None,
+    stream_ttl: int = 3600,
+) -> bool:
+    """校验显式 run_id（Lua 原子 CAS 抢占 meta）并尝试抢占会话级防重入活跃锁。
+
+    返回 `True` 表示已原子写入初始 meta，调用方无需再重复 `save_meta`。
+    """
+    meta_claimed = False
+    if explicit_run_id:
+        if initial_meta_mapping is not None:
+            claimed = await claim_explicit_run_meta(client, meta_key, initial_meta_mapping, stream_ttl)
+            if claimed is False:
+                raise RunConflictError(rid)
+            meta_claimed = claimed is True
+        elif isinstance(client, RedisHGetAllClient):
+            if await maybe_await(client.hgetall(meta_key)):
+                raise RunConflictError(rid)
     if conversation_uid:
-        acquired = await client.set(active_key, rid, nx=True, ex=active_ttl)
-        if not acquired:
-            current = await client.get(active_key)
-            raise RunBusyError(
-                conversation_uid,
-                decode_redis_text(current) if current is not None else "unknown",
-            )
+        try:
+            acquired = await client.set(active_key, rid, nx=True, ex=active_ttl)
+            if not acquired:
+                current = await client.get(active_key)
+                raise RunBusyError(
+                    conversation_uid,
+                    decode_redis_text(current) if current is not None else "unknown",
+                )
+        except BaseException:
+            if meta_claimed:
+                with contextlib.suppress(Exception):
+                    await asyncio.shield(maybe_await(client.delete(meta_key)))
+            raise
+    return meta_claimed
 
 
 async def bind_late_conv(

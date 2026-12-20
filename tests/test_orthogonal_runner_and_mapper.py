@@ -274,7 +274,9 @@ async def test_turn_runner_inband_execution_without_broker() -> None:
 async def test_turn_runner_pairing_and_empty_reply_fallback() -> None:
     """验证 ToolResultPairingPort C7 暂停补齐/恢复原地覆写，及 EmptyReplyFallbackPort 空正文兜底复用。"""
     store = _InMemoryPairingStore()
-    await verify_tool_result_pairing_contract(store, store, conversation_uid="c_contract")
+    await verify_tool_result_pairing_contract(
+        store, store, conversation_uid="c_contract", check_placeholder_protection=False
+    )
 
     # 模拟 HITL 暂停：一轮产出两枚 tool_call（其中危险操作需审批）
     llm = _build_llm(
@@ -1352,7 +1354,9 @@ async def test_testing_contract_helpers_for_microkernel_ports() -> None:
     )
 
     store = _InMemoryPairingStore()
-    await verify_tool_result_pairing_contract(store, store, conversation_uid="conv_pair_rc1")
+    await verify_tool_result_pairing_contract(
+        store, store, conversation_uid="conv_pair_rc1", check_placeholder_protection=False
+    )
 
     class _ContractFallbackStore(_InMemoryPairingStore):
         async def find_last_plain_assistant_reply(

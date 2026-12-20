@@ -70,7 +70,15 @@ from tidaltolabs.agent_runtime.mapper import (
     to_protocol_usage,
 )
 from tidaltolabs.agent_runtime.ports import (
+    DEFAULT_PAUSED_SIBLING_PLACEHOLDER,
+    DEFAULT_PAUSED_SIBLING_PLACEHOLDER_EN,
+    DEFAULT_PAUSED_SIBLING_PLACEHOLDER_ZH,
+    TOOL_RESULT_KINDS,
+    TOOL_RESULT_PLACEHOLDER_CALL_IDS_KEY,
+    TOOL_RESULT_PLACEHOLDER_META_KEY,
+    TOOL_RESULT_PLACEHOLDER_REASON_KEY,
     BatchToolAuditWritePort,
+    BatchToolResultPairingPort,
     CredentialProvider,
     DeliveryMessagePort,
     EmptyReplyFallbackPort,
@@ -80,12 +88,14 @@ from tidaltolabs.agent_runtime.ports import (
     SummaryPort,
     TaskEventListener,
     TaskLedgerPort,
+    ToolResultKind,
     ToolResultPairingPort,
     ToolResultUpsertItem,
     TurnContextLoader,
     TurnHistoryPort,
     TurnLoadRequest,
     TurnRunOutcome,
+    default_upsert_tool_results,
 )
 from tidaltolabs.agent_runtime.runner import (
     CanonicalHistoryLoader,
@@ -113,7 +123,7 @@ from tidaltolabs.agent_runtime.stores import (
     TaskLedgerStore,
 )
 
-__version__ = "1.1.0"
+__version__ = "1.2.0rc1"
 
 __all__ = [
     "__version__",
@@ -127,12 +137,16 @@ __all__ = [
     "AuditStore",
     "BackgroundTaskPool",
     "BatchToolAuditWritePort",
+    "BatchToolResultPairingPort",
     "CanonicalHistoryLoader",
     "ConversationAccessError",
     "ConversationAdminPort",
     "ConversationRecord",
     "ConversationStore",
     "CredentialProvider",
+    "DEFAULT_PAUSED_SIBLING_PLACEHOLDER",
+    "DEFAULT_PAUSED_SIBLING_PLACEHOLDER_EN",
+    "DEFAULT_PAUSED_SIBLING_PLACEHOLDER_ZH",
     "DeliveryMessagePort",
     "EmptyReplyFallbackPort",
     "EventToFrameMapper",
@@ -172,11 +186,16 @@ __all__ = [
     "SessionRunOptions",
     "StoredArtifactRecord",
     "SummaryPort",
+    "TOOL_RESULT_KINDS",
+    "TOOL_RESULT_PLACEHOLDER_CALL_IDS_KEY",
+    "TOOL_RESULT_PLACEHOLDER_META_KEY",
+    "TOOL_RESULT_PLACEHOLDER_REASON_KEY",
     "TaskConflictError",
     "TaskEventListener",
     "TaskLedgerPort",
     "TaskLedgerStore",
     "ToolAuditWritePort",
+    "ToolResultKind",
     "ToolResultPairingPort",
     "ToolResultUpsertItem",
     "TurnContextLoader",
@@ -191,6 +210,7 @@ __all__ = [
     "build_scoped_object_key",
     "canonical_to_history_dicts",
     "compute_next_cron_run",
+    "default_upsert_tool_results",
     "frames_to_sse_with_heartbeat",
     "llm_messages_to_canonical",
     "map_finish_reason",

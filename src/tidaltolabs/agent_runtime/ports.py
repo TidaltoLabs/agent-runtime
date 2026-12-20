@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
-from collections.abc import Awaitable, Callable, Sequence
+import inspect
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
-from typing import Any, Protocol, runtime_checkable
+from typing import Any, Literal, Protocol, runtime_checkable
 
 from tidaltolabs.agent_core import HitlResolution, TurnInput
 from tidaltolabs.agent_protocol import (
@@ -102,6 +103,35 @@ class TurnContextLoader(Protocol):
     async def load_turn(self, request: TurnLoadRequest) -> PreparedTurn: ...
 
 
+# 本地定义与 agent-protocol 1.2+ 同构的工具结果语义分类（兼容 >=1.1.0,<2.0 运行环境）
+ToolResultKind = Literal[
+    "executed",
+    "hitl_waiting",
+    "hitl_sibling_skipped",
+    "cancelled",
+    "aborted",
+    "pairing_repaired",
+]
+TOOL_RESULT_KINDS: tuple[ToolResultKind, ...] = (
+    "executed",
+    "hitl_waiting",
+    "hitl_sibling_skipped",
+    "cancelled",
+    "aborted",
+    "pairing_repaired",
+)
+
+# 跨包统一 HITL 占位文案与结构化元数据键名
+DEFAULT_PAUSED_SIBLING_PLACEHOLDER_ZH: str = "（该工具调用因人工确认暂停暂未执行。）"
+DEFAULT_PAUSED_SIBLING_PLACEHOLDER_EN: str = (
+    "(This tool call was paused awaiting human confirmation and has not run yet.)"
+)
+DEFAULT_PAUSED_SIBLING_PLACEHOLDER: str = DEFAULT_PAUSED_SIBLING_PLACEHOLDER_ZH
+TOOL_RESULT_PLACEHOLDER_META_KEY: str = "placeholder"
+TOOL_RESULT_PLACEHOLDER_REASON_KEY: str = "placeholderReason"
+TOOL_RESULT_PLACEHOLDER_CALL_IDS_KEY: str = "placeholderCallIds"
+
+
 @dataclass(frozen=True, slots=True)
 class ToolResultUpsertItem:
     """批量工具结果原地覆写/落库条目（配合 `ToolResultPairingPort.upsert_tool_results` 使用）。"""
@@ -110,6 +140,15 @@ class ToolResultUpsertItem:
     name: str
     content: str
     is_error: bool = False
+    result_kind: ToolResultKind = "executed"
+    only_if_placeholder: bool = False
+    placeholder_reason: str | None = None
+    metadata: Mapping[str, Any] = field(default_factory=dict)
+
+    @property
+    def is_placeholder(self) -> bool:
+        """只读派生属性：语义类型非 `executed` 或元数据显式标示占位时返回 `True`。"""
+        return self.result_kind != "executed" or bool(self.metadata.get(TOOL_RESULT_PLACEHOLDER_META_KEY))
 
 
 @runtime_checkable
@@ -121,7 +160,7 @@ class ToolResultPairingPort(Protocol):
         conversation_uid: str,
         *,
         paused_call_id: str | None = None,
-        placeholder_content: str = "（该工具调用因人工确认暂停暂未执行。）",
+        placeholder_content: str = DEFAULT_PAUSED_SIBLING_PLACEHOLDER,
     ) -> int:
         """为同批尚未落库结果的兄弟 `tool_call_id` 补齐占位 `role='tool'` 行，返回补齐行数。"""
         ...
@@ -142,6 +181,11 @@ class ToolResultPairingPort(Protocol):
         """
         ...
 
+
+@runtime_checkable
+class BatchToolResultPairingPort(Protocol):
+    """可选扩展协议：支持单事务或单锁批量覆写工具结果的配对端口。"""
+
     async def upsert_tool_results(
         self,
         conversation_uid: str,
@@ -155,23 +199,45 @@ class ToolResultPairingPort(Protocol):
         ...
 
 
+def _extract_supported_upsert_kwargs(fn: Any, item: ToolResultUpsertItem) -> dict[str, Any]:
+    """安全探测单条 `upsert_tool_result` 可选扩展关键字参数，兼容旧 4 参签名。"""
+    kwargs: dict[str, Any] = {
+        "call_id": item.call_id,
+        "name": item.name,
+        "content": item.content,
+        "is_error": item.is_error,
+    }
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return kwargs
+    params = sig.parameters
+    has_var_kw = any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
+    optional_pairs = (
+        ("result_kind", item.result_kind),
+        ("only_if_placeholder", item.only_if_placeholder),
+        ("placeholder_reason", item.placeholder_reason),
+        ("metadata", dict(item.metadata) if item.metadata else None),
+    )
+    for key, val in optional_pairs:
+        param = params.get(key)
+        if has_var_kw or (param is not None and param.kind is not inspect.Parameter.POSITIONAL_ONLY):
+            kwargs[key] = val
+    return kwargs
+
+
 async def default_upsert_tool_results(
     pairing: ToolResultPairingPort,
     conversation_uid: str,
     items: Sequence[ToolResultUpsertItem],
 ) -> list[bool]:
-    """默认批量工具结果覆写辅助函数（供适配器直接委托单条 `upsert_tool_result`）。"""
-    return [
-        await pairing.upsert_tool_result(
-            conversation_uid,
-            call_id=item.call_id,
-            name=item.name,
-            content=item.content,
-            is_error=item.is_error,
-        )
-        is not False
-        for item in items
-    ]
+    """默认批量工具结果覆写辅助函数（通过安全签名探测兼容旧 4 参及新扩展 `upsert_tool_result`）。"""
+    results: list[bool] = []
+    fn = pairing.upsert_tool_result
+    for item in items:
+        kwargs = _extract_supported_upsert_kwargs(fn, item)
+        results.append(await fn(conversation_uid, **kwargs) is not False)
+    return results
 
 
 @runtime_checkable
@@ -336,15 +402,24 @@ __all__ = [
     "AuditQueryPort",
     "AuditSink",
     "BatchToolAuditWritePort",
+    "BatchToolResultPairingPort",
     "CredentialProvider",
+    "DEFAULT_PAUSED_SIBLING_PLACEHOLDER",
+    "DEFAULT_PAUSED_SIBLING_PLACEHOLDER_EN",
+    "DEFAULT_PAUSED_SIBLING_PLACEHOLDER_ZH",
     "DeliveryMessagePort",
     "EmptyReplyFallbackPort",
     "FrameConsumer",
     "FrameTransform",
     "PreparedTurn",
     "SummaryPort",
+    "TOOL_RESULT_KINDS",
+    "TOOL_RESULT_PLACEHOLDER_CALL_IDS_KEY",
+    "TOOL_RESULT_PLACEHOLDER_META_KEY",
+    "TOOL_RESULT_PLACEHOLDER_REASON_KEY",
     "TaskEventListener",
     "TaskLedgerPort",
+    "ToolResultKind",
     "ToolResultPairingPort",
     "ToolResultUpsertItem",
     "TurnContextLoader",

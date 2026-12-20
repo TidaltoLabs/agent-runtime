@@ -1,4 +1,4 @@
-"""产物存储端口（ArtifactStore）、内存参考实现与本地文件系统安全适配器。"""
+"""基于本地目录的产物存储安全适配器（LocalFsArtifactStore，含 .locks 锁文件回收）。"""
 
 from __future__ import annotations
 
@@ -9,13 +9,14 @@ import logging
 import os
 import shutil
 import threading
+import time
 import weakref
 from collections.abc import AsyncIterator
 from datetime import datetime, timedelta
 from pathlib import Path
-from typing import Any, BinaryIO, Protocol
+from typing import Any, BinaryIO
 
-from pydantic import BaseModel, ValidationError
+from pydantic import ValidationError
 from tidaltolabs.agent_protocol import ArtifactRef
 
 from tidaltolabs.agent_runtime._artifact_io import (
@@ -29,265 +30,102 @@ from tidaltolabs.agent_runtime._artifact_io import (
     _sanitize_filename,
     _validate_max_size_bytes,
     _validate_segment,
-    build_scoped_object_key,
-    validate_object_key,
 )
 from tidaltolabs.agent_runtime._time import utc_now as _utc_now
+from tidaltolabs.agent_runtime.artifacts.protocol import StoredArtifactRecord
 from tidaltolabs.agent_runtime.errors import ArtifactSecurityError
+
+try:
+    import fcntl as _fcntl
+except ImportError:  # pragma: no cover - 仅非 POSIX 平台兜底
+    _fcntl = None  # type: ignore[assignment]
 
 logger = logging.getLogger(__name__)
 
 
-class StoredArtifactRecord(BaseModel):
-    """包含归属者元数据的存储索引记录。"""
+def _gc_stale_locks_sync(locks_dir: Path, *, max_age_seconds: float) -> int:
+    """低频安全回收超过宽限期且当前空闲可非阻塞独占锁定的陈旧 `.lock` 文件。
 
-    ref: ArtifactRef
-    owner_id: str | None = None
-    created_at: datetime
-
-
-class ArtifactStore(Protocol):
-    """异步产出物归档、隔离读取与 TTL 清理端口协议。"""
-
-    async def save(
-        self,
-        artifact_uid: str,
-        filename: str,
-        mime_type: str,
-        content: bytes,
-        *,
-        scope: str = "default",
-        owner_id: str | None = None,
-        ttl_seconds: int | None = None,
-    ) -> ArtifactRef: ...
-
-    async def read_bytes(
-        self,
-        storage_key: str,
-        *,
-        expected_owner_id: str | None = None,
-    ) -> tuple[ArtifactRef, bytes]: ...
-
-    async def save_file(
-        self,
-        artifact_uid: str,
-        filename: str,
-        mime_type: str,
-        source_path: str | Path,
-        *,
-        scope: str = "default",
-        owner_id: str | None = None,
-        ttl_seconds: int | None = None,
-        move: bool = False,
-    ) -> ArtifactRef: ...
-
-    async def open_stream(
-        self,
-        storage_key: str,
-        *,
-        expected_owner_id: str | None = None,
-        chunk_size: int = 65536,
-    ) -> tuple[ArtifactRef, AsyncIterator[bytes]]:
-        """打开分块异步流；调用方务必配合 `contextlib.aclosing(stream)` 消费以确定性释放底层句柄。"""
-        ...
-
-    async def get_ref(self, artifact_uid: str) -> ArtifactRef | None: ...
-
-    async def delete(
-        self,
-        storage_key: str,
-        *,
-        expected_owner_id: str | None = None,
-    ) -> bool: ...
-
-    async def purge_expired(self, now: datetime | None = None) -> int: ...
-
-
-class InMemoryArtifactStore:
-    """内存产物存储实现，支持体积上限、归属隔离校验与 TTL 过期清理。"""
-
-    def __init__(self, *, max_size_bytes: int | None = None) -> None:
-        self._max_size_bytes = _validate_max_size_bytes(max_size_bytes)
-        self._lock = asyncio.Lock()
-        self._by_key: dict[str, tuple[StoredArtifactRecord, bytes]] = {}
-        self._uid_to_key: dict[str, str] = {}
-
-    async def save(
-        self,
-        artifact_uid: str,
-        filename: str,
-        mime_type: str,
-        content: bytes,
-        *,
-        scope: str = "default",
-        owner_id: str | None = None,
-        ttl_seconds: int | None = None,
-    ) -> ArtifactRef:
-        safe_scope = _validate_segment(scope, field_name="scope")
-        safe_uid = _validate_segment(artifact_uid, field_name="artifact_uid")
-        safe_name = _sanitize_filename(filename)
-        payload = bytes(content)
-        _check_size_limit(len(payload), self._max_size_bytes)
-        storage_key = f"{safe_scope}/{safe_uid}/{safe_name}"
-        now = _utc_now()
-        expires_at = now + timedelta(seconds=ttl_seconds) if ttl_seconds and ttl_seconds > 0 else None
-        ref = ArtifactRef(
-            artifact_uid=safe_uid,
-            filename=safe_name,
-            mime_type=mime_type,
-            size_bytes=len(payload),
-            storage_key=storage_key,
-            expires_at=expires_at,
-        )
-        rec = StoredArtifactRecord(ref=ref, owner_id=owner_id, created_at=now)
-        async with self._lock:
-            self._by_key[storage_key] = (rec, payload)
-            self._uid_to_key[safe_uid] = storage_key
-        return ref
-
-    async def read_bytes(
-        self,
-        storage_key: str,
-        *,
-        expected_owner_id: str | None = None,
-    ) -> tuple[ArtifactRef, bytes]:
-        clean_key = validate_object_key(storage_key)
-        async with self._lock:
-            item = self._by_key.get(clean_key)
-        if item is None:
-            raise FileNotFoundError(f"产物不存在: {clean_key}")
-        rec, data = item
-        if expected_owner_id is not None and (rec.owner_id is None or rec.owner_id != expected_owner_id):
-            raise ArtifactSecurityError("无权读取其他用户或无归属者的产物。")
-        if rec.ref.expires_at is not None and rec.ref.expires_at <= _utc_now():
-            raise FileNotFoundError(f"产物已过期: {clean_key}")
-        return rec.ref, data
-
-    async def save_file(
-        self,
-        artifact_uid: str,
-        filename: str,
-        mime_type: str,
-        source_path: str | Path,
-        *,
-        scope: str = "default",
-        owner_id: str | None = None,
-        ttl_seconds: int | None = None,
-        move: bool = False,
-    ) -> ArtifactRef:
-        """从本地文件归档至内存产物存储；阶段 1 提交成功后，阶段 2 独立 best-effort 删除源文件。"""
-        safe_scope = _validate_segment(scope, field_name="scope")
-        safe_uid = _validate_segment(artifact_uid, field_name="artifact_uid")
-        src = Path(source_path)
-
-        def _read_sync() -> bytes:
-            if not src.is_file():
-                raise FileNotFoundError(f"源产物文件不存在: {source_path}")
-            _check_size_limit(src.stat().st_size, self._max_size_bytes)
-            raw = src.read_bytes()
-            _check_size_limit(len(raw), self._max_size_bytes)
-            return raw
-
-        data = await asyncio.to_thread(_read_sync)
-        ref = await self.save(
-            safe_uid,
-            filename,
-            mime_type,
-            data,
-            scope=safe_scope,
-            owner_id=owner_id,
-            ttl_seconds=ttl_seconds,
-        )
-        if move:
-            await _best_effort_unlink_src(src, ref.storage_key)
-        return ref
-
-    async def open_stream(
-        self,
-        storage_key: str,
-        *,
-        expected_owner_id: str | None = None,
-        chunk_size: int = 65536,
-    ) -> tuple[ArtifactRef, AsyncIterator[bytes]]:
-        """打开内存产物分块流（推荐配合 `contextlib.aclosing(stream)` 消费）。"""
-        ref, data = await self.read_bytes(storage_key, expected_owner_id=expected_owner_id)
-        step = max(1, int(chunk_size))
-
-        async def _iter() -> AsyncIterator[bytes]:
-            for pos in range(0, len(data), step):
-                yield data[pos : pos + step]
-
-        return ref, _iter()
-
-    async def get_ref(self, artifact_uid: str) -> ArtifactRef | None:
-        now = _utc_now()
-        async with self._lock:
-            key = self._uid_to_key.get(artifact_uid)
-            if key is None:
-                return None
-            item = self._by_key.get(key)
-            if item is None:
-                self._uid_to_key.pop(artifact_uid, None)
-                return None
-            rec = item[0]
-            if rec.ref.expires_at is not None and rec.ref.expires_at <= now:
-                return None
-            return rec.ref
-
-    async def delete(
-        self,
-        storage_key: str,
-        *,
-        expected_owner_id: str | None = None,
-    ) -> bool:
-        clean_key = validate_object_key(storage_key)
-        async with self._lock:
-            item = self._by_key.get(clean_key)
-            if item is None:
-                return False
-            rec, _ = item
-            if expected_owner_id is not None and (rec.owner_id is None or rec.owner_id != expected_owner_id):
-                raise ArtifactSecurityError("无权删除其他用户或无归属者的产物。")
-            self._by_key.pop(clean_key, None)
-            # 仅当映射仍指向被删除 key 时才清除，防止删旧键误删同 uid 新键
-            if self._uid_to_key.get(rec.ref.artifact_uid) == clean_key:
-                self._uid_to_key.pop(rec.ref.artifact_uid, None)
-            return True
-
-    async def purge_expired(self, now: datetime | None = None) -> int:
-        cutoff = now or _utc_now()
-        removed = 0
-        async with self._lock:
-            expired_keys = [
-                k
-                for k, (rec, _) in self._by_key.items()
-                if rec.ref.expires_at is not None and rec.ref.expires_at <= cutoff
-            ]
-            for k in expired_keys:
-                item = self._by_key.pop(k)
-                uid = item[0].ref.artifact_uid
-                if self._uid_to_key.get(uid) == k:
-                    self._uid_to_key.pop(uid, None)
-                removed += 1
+    配合 `_file_lock_sync` 的 `fstat`/`stat` inode 重锁校验循环彻底消除 POSIX 替换竞态。
+    """
+    if not locks_dir.is_dir():
+        return 0
+    cutoff = time.time() - max(0.0, float(max_age_seconds))
+    removed = 0
+    try:
+        with os.scandir(locks_dir) as entries:
+            for entry in entries:
+                if not entry.name.endswith(".lock"):
+                    continue
+                lock_path = Path(entry.path)
+                try:
+                    if entry.is_symlink():
+                        continue
+                    st = os.stat(lock_path)
+                except OSError:
+                    continue
+                if st.st_mtime > cutoff:
+                    continue
+                if _fcntl is None:  # pragma: no cover
+                    with contextlib.suppress(OSError):
+                        lock_path.unlink()
+                        removed += 1
+                    continue
+                try:
+                    with lock_path.open("r+b") as lock_fh:
+                        try:
+                            _fcntl.flock(lock_fh.fileno(), _fcntl.LOCK_EX | _fcntl.LOCK_NB)
+                        except OSError:
+                            continue
+                        try:
+                            fd_st = os.fstat(lock_fh.fileno())
+                            cur_st = os.stat(lock_path)
+                            if (
+                                fd_st.st_ino == cur_st.st_ino
+                                and fd_st.st_dev == cur_st.st_dev
+                                and cur_st.st_mtime <= cutoff
+                            ):
+                                lock_path.unlink()
+                                removed += 1
+                        except OSError:
+                            continue
+                        finally:
+                            with contextlib.suppress(OSError):
+                                _fcntl.flock(lock_fh.fileno(), _fcntl.LOCK_UN)
+                except OSError:
+                    continue
+    except OSError:
         return removed
+    return removed
 
 
 class LocalFsArtifactStore:
-    """基于本地目录的产物存储实现（按 storage_key 细粒度锁、原子备份覆写与防 symlink/穿越）。"""
+    """基于本地目录的产物存储实现（按 storage_key 细粒度锁、原子备份覆写、锁文件回收与防 symlink/穿越）。"""
 
     def __init__(self, root_dir: str | Path, *, max_size_bytes: int | None = None) -> None:
         self._max_size_bytes = _validate_max_size_bytes(max_size_bytes)
         self._root = Path(root_dir).resolve()
         self._root.mkdir(parents=True, exist_ok=True)
         self._key_locks: weakref.WeakValueDictionary[str, asyncio.Lock] = weakref.WeakValueDictionary()
+        self._key_refcounts: dict[str, int] = {}
 
-    def _key_lock(self, storage_key: str) -> asyncio.Lock:
-        """获取指定 storage_key 对应的细粒度协程锁（随引用释放自动回收）。"""
+    @contextlib.asynccontextmanager
+    async def _use_key_lock(self, storage_key: str) -> AsyncIterator[int]:
+        """获取细粒度锁并维护在途引用计数（返回值 1 表示无其他同进程并发等待者）。"""
         lock = self._key_locks.get(storage_key)
         if lock is None:
             lock = asyncio.Lock()
             self._key_locks[storage_key] = lock
-        return lock
+        self._key_refcounts[storage_key] = self._key_refcounts.get(storage_key, 0) + 1
+        try:
+            async with lock:
+                yield self._key_refcounts.get(storage_key, 1)
+        finally:
+            remaining = self._key_refcounts.get(storage_key, 1) - 1
+            if remaining <= 0:
+                self._key_refcounts.pop(storage_key, None)
+            else:
+                self._key_refcounts[storage_key] = remaining
 
     def _resolve_safe_path(self, storage_key: str) -> Path:
         if (
@@ -386,7 +224,7 @@ class LocalFsArtifactStore:
             with _file_lock_sync(lock_path, shared=False):
                 _atomic_commit_pair_sync(target, meta_path, _stage, cancel_flag=cancel_flag)
 
-        async with self._key_lock(storage_key):
+        async with self._use_key_lock(storage_key):
             cancel_flag = threading.Event()
             write_task = asyncio.create_task(asyncio.to_thread(_commit_locked))
             try:
@@ -416,7 +254,7 @@ class LocalFsArtifactStore:
                 )
                 return rec.ref, target.read_bytes()
 
-        async with self._key_lock(storage_key):
+        async with self._use_key_lock(storage_key):
             return await asyncio.to_thread(_read_sync)
 
     async def save_file(
@@ -477,7 +315,7 @@ class LocalFsArtifactStore:
             with _file_lock_sync(lock_path, shared=False):
                 _atomic_commit_pair_sync(target, meta_path, _stage_copy, cancel_flag=cancel_flag)
 
-        async with self._key_lock(storage_key):
+        async with self._use_key_lock(storage_key):
             await asyncio.to_thread(_stat_src_sync)
             cancel_flag = threading.Event()
             transfer_task = asyncio.create_task(asyncio.to_thread(_commit_copy_locked))
@@ -514,7 +352,7 @@ class LocalFsArtifactStore:
                 )
                 return rec, target.open("rb")
 
-        async with self._key_lock(storage_key):
+        async with self._use_key_lock(storage_key):
             rec, fh = await asyncio.to_thread(_open_sync)
 
         step = max(1, int(chunk_size))
@@ -602,6 +440,7 @@ class LocalFsArtifactStore:
         lock_path = self._lock_path(target)
 
         def _delete_sync() -> bool:
+            # P1-6：热路径不再即时 unlink .locks/*.lock，避免 POSIX flock inode 替换竞态
             with _file_lock_sync(lock_path, shared=False):
                 if meta_path.is_symlink():
                     raise ArtifactSecurityError(f"禁止删除符号链接元数据: {storage_key!r}")
@@ -623,8 +462,16 @@ class LocalFsArtifactStore:
                     meta_path.unlink()
                 return True
 
-        async with self._key_lock(storage_key):
+        async with self._use_key_lock(storage_key):
             return await asyncio.to_thread(_delete_sync)
+
+    async def gc_idle_locks(self, *, max_age_seconds: float = 86400.0) -> int:
+        """显式安全回收超过宽限期的陈旧空闲锁文件（配合 `_file_lock_sync` inode 重锁防竞态）。"""
+        return await asyncio.to_thread(
+            _gc_stale_locks_sync,
+            self._root / ".locks",
+            max_age_seconds=max_age_seconds,
+        )
 
     async def purge_expired(self, now: datetime | None = None, *, max_scan: int = 10000) -> int:
         cutoff = now or _utc_now()
@@ -643,7 +490,11 @@ class LocalFsArtifactStore:
                 continue
             lock_path = self._lock_path(data_path)
 
-            def _purge_one_sync(dp: Path = data_path, mp: Path = meta_path, lp: Path = lock_path) -> bool:
+            def _purge_one_sync(
+                dp: Path = data_path,
+                mp: Path = meta_path,
+                lp: Path = lock_path,
+            ) -> bool:
                 with _file_lock_sync(lp, shared=False):
                     if mp.is_symlink() or not mp.is_file() or self._meta_path(dp) != mp.resolve():
                         return False
@@ -657,19 +508,12 @@ class LocalFsArtifactStore:
                         dp.unlink()
                     if mp.exists():
                         mp.unlink()
-                    return True
+                return True
 
-            async with self._key_lock(storage_key):
+            async with self._use_key_lock(storage_key):
                 if await asyncio.to_thread(_purge_one_sync):
                     removed += 1
         return removed
 
 
-__all__ = [
-    "ArtifactStore",
-    "InMemoryArtifactStore",
-    "LocalFsArtifactStore",
-    "StoredArtifactRecord",
-    "build_scoped_object_key",
-    "validate_object_key",
-]
+__all__ = ["LocalFsArtifactStore"]

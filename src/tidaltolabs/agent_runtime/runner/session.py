@@ -9,7 +9,7 @@ import time
 import uuid
 from collections.abc import AsyncIterator, Sequence
 from datetime import datetime, timezone
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 
 from tidaltolabs.agent_core import AgentContext
 from tidaltolabs.agent_llm import LlmMessage
@@ -27,7 +27,16 @@ from tidaltolabs.agent_protocol import (
     TurnSnapshot,
 )
 
-from tidaltolabs.agent_runtime.ports import ToolResultUpsertItem, TurnRunOutcome
+from tidaltolabs.agent_runtime.ports import (
+    TOOL_RESULT_KINDS,
+    TOOL_RESULT_PLACEHOLDER_META_KEY,
+    TOOL_RESULT_PLACEHOLDER_REASON_KEY,
+    BatchToolResultPairingPort,
+    ToolResultKind,
+    ToolResultUpsertItem,
+    TurnRunOutcome,
+    default_upsert_tool_results,
+)
 from tidaltolabs.agent_runtime.runner._audit_helper import build_turn_audit_record
 from tidaltolabs.agent_runtime.runner.config import SessionIdentity, SessionRunOptions
 from tidaltolabs.agent_runtime.runner.converters import (
@@ -86,6 +95,9 @@ class RunnerExecutionSession:
         self._reused_fallback_reply = False
         self._used_default_empty_reply = False
         self._timed_out = False
+        # 三态审计栅栏：idle / writing / written（被取消时复位为 idle 防丢审计）
+        self._timeout_audit_state: Literal["idle", "writing", "written"] = "idle"
+        self._flush_task: asyncio.Task[str] | None = None
         self._final_text = ""
         self._final_snapshot: TurnSnapshot | None = None
         self._final_audit: TurnAuditRecord | None = None
@@ -102,27 +114,106 @@ class RunnerExecutionSession:
             return bool(await self._user_is_cancelled())
         return False
 
+    def _try_claim_timeout_audit(self) -> bool:
+        """三态审计栅栏：仅在 idle 时抢占 writing 权（非超时已落库时由 _saved_assistant 防重入）。"""
+        if self._timeout_audit_state != "idle":
+            return False
+        self._timeout_audit_state = "writing"
+        return True
+
+    def _force_claim_fallback_timeout_audit(self) -> bool:
+        """硬超时强杀后幂等抢占兜底审计写入权（仅在尚未真正 written 时允许补写）。"""
+        if self._timeout_audit_state == "written":
+            return False
+        self._timeout_audit_state = "written"
+        return True
+
+    def _mark_timeout_audit_written(self) -> None:
+        self._timeout_audit_state = "written"
+
+    def _reset_timeout_audit_state(self) -> None:
+        if self._timeout_audit_state == "writing":
+            self._timeout_audit_state = "idle"
+
+    def _ensure_flush_task(self) -> asyncio.Task[str]:
+        """幂等创建收尾落库任务句柄，供外层在宽限期内等待或在硬超时取消。"""
+        if self._flush_task is None:
+            self._flush_task = asyncio.create_task(self._flush_assistant())
+        return self._flush_task
+
+    @staticmethod
+    def _extract_tool_result_meta(
+        lm: LlmMessage,
+        blk: Any,
+        *,
+        is_hitl_resume: bool,
+    ) -> tuple[ToolResultKind, bool, str | None, dict[str, Any]]:
+        """从 LlmMessage.metadata 与工具结果块安全提取语义分类与占位保护参数（零 getattr）。"""
+        src_meta = dict(lm.metadata) if isinstance(lm.metadata, dict) else {}
+        raw_kind: Any = src_meta.get("result_kind")
+        if raw_kind is None:
+            raw_kind = src_meta.get("resultKind")
+        if raw_kind is None:
+            try:
+                raw_kind = blk.result_kind
+            except AttributeError:
+                raw_kind = None
+        result_kind: ToolResultKind = (
+            raw_kind if isinstance(raw_kind, str) and raw_kind in TOOL_RESULT_KINDS else "executed"
+        )
+        raw_reason = src_meta.get(TOOL_RESULT_PLACEHOLDER_REASON_KEY)
+        if raw_reason is None:
+            raw_reason = src_meta.get("placeholder_reason")
+        placeholder_reason = str(raw_reason) if isinstance(raw_reason, str) and raw_reason else None
+
+        is_ph_flag = bool(src_meta.get(TOOL_RESULT_PLACEHOLDER_META_KEY) or src_meta.get("is_placeholder"))
+        item_meta: dict[str, Any] = {}
+        if is_ph_flag:
+            item_meta[TOOL_RESULT_PLACEHOLDER_META_KEY] = True
+        if placeholder_reason is not None:
+            item_meta[TOOL_RESULT_PLACEHOLDER_REASON_KEY] = placeholder_reason
+
+        raw_only_ph = src_meta.get("only_if_placeholder")
+        only_if_placeholder = bool(raw_only_ph) if isinstance(raw_only_ph, bool) else is_hitl_resume
+        return result_kind, only_if_placeholder, placeholder_reason, item_meta
+
     async def _combined_on_step_persisted(self, msgs: Sequence[LlmMessage], kind: str) -> None:
         remaining_msgs: list[LlmMessage] = []
         if kind == "tool_results" and self._runner.pairing_port is not None:
             pairing = self._runner.pairing_port
-            batch_items: list[ToolResultUpsertItem] = [
-                ToolResultUpsertItem(
-                    call_id=blk.call_id,
-                    name=blk.name,
-                    content=blk.content,
-                    is_error=blk.is_error,
-                )
-                for lm in msgs
-                if lm.role == "tool"
-                for blk in lm.blocks
-                if blk.type == "tool_result"
-            ]
+            is_hitl_resume = self._turn_input.hitl_resolution is not None
+            batch_items: list[ToolResultUpsertItem] = []
+            for lm in msgs:
+                if lm.role != "tool":
+                    continue
+                for blk in lm.blocks:
+                    if blk.type != "tool_result":
+                        continue
+                    rk, only_if_ph, ph_reason, item_meta = self._extract_tool_result_meta(
+                        lm,
+                        blk,
+                        is_hitl_resume=is_hitl_resume,
+                    )
+                    batch_items.append(
+                        ToolResultUpsertItem(
+                            call_id=blk.call_id,
+                            name=blk.name,
+                            content=blk.content,
+                            is_error=blk.is_error,
+                            result_kind=rk,
+                            only_if_placeholder=only_if_ph,
+                            placeholder_reason=ph_reason,
+                            metadata=item_meta,
+                        )
+                    )
             outcomes: list[bool] = []
             if batch_items:
                 try:
-                    # 统一强类型直调显式批量端口方法 upsert_tool_results
-                    res = await pairing.upsert_tool_results(self._conversation_uid, batch_items)
+                    # 按初始化期缓存探测结果安全分发：支持批量直调批量接口，否则优雅委托单条助手
+                    if self._runner._pairing_supports_batch and isinstance(pairing, BatchToolResultPairingPort):
+                        res = await pairing.upsert_tool_results(self._conversation_uid, batch_items)
+                    else:
+                        res = await default_upsert_tool_results(pairing, self._conversation_uid, batch_items)
                     if res is False:
                         outcomes = [False] * len(batch_items)
                     elif res is None or res is True:
@@ -390,10 +481,24 @@ class RunnerExecutionSession:
                 )
 
         audit = self._build_turn_audit(snap, elapsed_ms)
-        if self._runner.audits is not None:
+        claimed_timeout = False
+        should_write_audit = self._runner.audits is not None
+        if should_write_audit and self._timed_out:
+            claimed_timeout = self._try_claim_timeout_audit()
+            should_write_audit = claimed_timeout
+        if should_write_audit and self._runner.audits is not None:
             try:
                 audit = await self._runner.audits.record_turn_audit(audit)
+                # 无论是否由 timeout 栅栏抢占，正常落库成功后均置 written 防微秒窗被 TURN_TIMEOUT 覆盖
+                self._mark_timeout_audit_written()
+            except asyncio.CancelledError:
+                if claimed_timeout:
+                    # 写入期间被取消必须复位为 idle，允许外层兜底补写 TURN_TIMEOUT 审计
+                    self._reset_timeout_audit_state()
+                raise
             except Exception:
+                if claimed_timeout:
+                    self._reset_timeout_audit_state()
                 logger.warning(
                     "写入轮次审计记录失败 conversation_uid=%s run_id=%s",
                     self._conversation_uid,
@@ -545,7 +650,8 @@ class RunnerExecutionSession:
                     flushed_text = ""
                     if frame.event in {"done", "error"}:
                         self._saw_terminal_frame = True
-                        flushed_text = await self._flush_assistant() or ""
+                        # 统一收口至 _ensure_flush_task()，消除 done/error 路径直接调用导致双写竞争
+                        flushed_text = await self._ensure_flush_task() or ""
                     is_terminal_cancelled = self._was_cancelled or (
                         self._final_snapshot is not None
                         and (
@@ -572,7 +678,10 @@ class RunnerExecutionSession:
             self._unhandled_exc = exc
             raise
         finally:
-            await asyncio.shield(self._flush_assistant())
+            # 使用显式 _flush_task 由外层宽限期内等待/硬超时取消，消除裸 asyncio.shield 孤儿任务
+            flush_task = self._ensure_flush_task()
+            if not flush_task.done():
+                await flush_task
 
 
 __all__ = ["RunnerExecutionSession"]

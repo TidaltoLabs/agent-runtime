@@ -131,14 +131,20 @@ def llm_messages_to_canonical(
                     )
                 )
             elif blk.type == "tool_result":
-                blocks.append(
-                    ToolResultBlock(
-                        call_id=blk.call_id,
-                        name=blk.name,
-                        content=blk.content,
-                        is_error=blk.is_error,
-                    )
-                )
+                tr_kwargs: dict[str, Any] = {
+                    "call_id": blk.call_id,
+                    "name": blk.name,
+                    "content": blk.content,
+                    "is_error": blk.is_error,
+                }
+                if "result_kind" in ToolResultBlock.model_fields:
+                    try:
+                        blk_rk = blk.result_kind  # type: ignore[attr-defined]
+                    except AttributeError:
+                        blk_rk = None
+                    if blk_rk is not None:
+                        tr_kwargs["result_kind"] = blk_rk
+                blocks.append(ToolResultBlock(**tr_kwargs))
             elif blk.type == "image":
                 blocks.append(
                     ImageBlock(
@@ -157,7 +163,18 @@ def llm_messages_to_canonical(
         if redacted_entries:
             msg_meta["redactedThinking"] = redacted_entries
         src_meta = lm.metadata if isinstance(lm.metadata, Mapping) else {}
-        for meta_key in ("thought_signatures", "source_model", "source_api"):
+        for meta_key in (
+            "thought_signatures",
+            "source_model",
+            "source_api",
+            "placeholder",
+            "placeholderReason",
+            "placeholder_reason",
+            "placeholderCallIds",
+            "result_kind",
+            "resultKind",
+            "is_placeholder",
+        ):
             if meta_key in src_meta and src_meta[meta_key] is not None:
                 val = src_meta[meta_key]
                 msg_meta[meta_key] = dict(val) if isinstance(val, Mapping) else val

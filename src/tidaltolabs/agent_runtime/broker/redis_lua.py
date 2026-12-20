@@ -12,12 +12,27 @@ from typing import Any, Protocol, runtime_checkable
 LUA_CLEAR_ACTIVE_RUN = (
     "if redis.call('GET', KEYS[1]) == ARGV[1] then return redis.call('DEL', KEYS[1]) else return 0 end"
 )
+# 仅当 active_run 等于当前 run_id 时才续期锁 TTL，并独立于事件发布脚本以避免 Cluster CROSSSLOT
+LUA_RENEW_ACTIVE_RUN = (
+    "if redis.call('GET', KEYS[1]) == ARGV[1] then "
+    "return redis.call('EXPIRE', KEYS[1], tonumber(ARGV[2])) "
+    "else return 0 end"
+)
+# 显式 run_id 原子抢占 CAS：仅当 meta 键不存在时一次性写入全部字段并设置 TTL，防多 Pod 并发覆盖
+LUA_CLAIM_EXPLICIT_RUN_META = (
+    "if redis.call('EXISTS', KEYS[1]) == 1 then return 0 end\n"
+    "for i = 2, #ARGV, 2 do\n"
+    "  redis.call('HSET', KEYS[1], ARGV[i], ARGV[i + 1])\n"
+    "end\n"
+    "redis.call('EXPIRE', KEYS[1], tonumber(ARGV[1]))\n"
+    "return 1"
+)
 LUA_GETDEL = "local v = redis.call('GET', KEYS[1]); if v then redis.call('DEL', KEYS[1]) end; return v"
-# 原子递增 last_seq、拼接首键 seq 并 XADD 落流与刷新 TTL，消除并发发布乱序丢帧
+# 原子递增 last_seq、拼接首键 seq 并 XADD 落流与刷新 TTL（仅操作同槽 meta/events，消除 Cluster CROSSSLOT）
 LUA_PUBLISH_EVENT = (
     "local seq = tonumber(redis.call('HINCRBY', KEYS[1], 'last_seq', 1))\n"
     "local payload = ARGV[2] .. tostring(seq) .. ARGV[3]\n"
-    "local maxlen = tonumber(ARGV[8])\n"
+    "local maxlen = tonumber(ARGV[7])\n"
     "if maxlen and maxlen > 0 then\n"
     "  redis.call('XADD', KEYS[2], 'MAXLEN', '~', tostring(maxlen), '*', "
     "'event', ARGV[1], 'seq', tostring(seq), 'payload', payload)\n"
@@ -28,10 +43,6 @@ LUA_PUBLISH_EVENT = (
     "redis.call('EXPIRE', KEYS[2], ttl)\n"
     "redis.call('HSET', KEYS[1], 'run_id', ARGV[4], 'updated_at', ARGV[5])\n"
     "redis.call('EXPIRE', KEYS[1], ttl)\n"
-    "local active_ttl = tonumber(ARGV[7])\n"
-    "if KEYS[3] and KEYS[3] ~= '' and active_ttl and active_ttl > 0 then\n"
-    "  redis.call('EXPIRE', KEYS[3], active_ttl)\n"
-    "end\n"
     "return seq"
 )
 
@@ -272,9 +283,11 @@ async def eval_lua_cached(
 
 
 __all__ = [
+    "LUA_CLAIM_EXPLICIT_RUN_META",
     "LUA_CLEAR_ACTIVE_RUN",
     "LUA_GETDEL",
     "LUA_PUBLISH_EVENT",
+    "LUA_RENEW_ACTIVE_RUN",
     "RedisAsyncCloseClient",
     "RedisEvalClient",
     "RedisGetDelClient",

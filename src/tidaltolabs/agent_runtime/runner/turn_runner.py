@@ -6,6 +6,7 @@ import asyncio
 import contextlib
 import inspect
 import logging
+import math
 import time
 import uuid
 import weakref
@@ -24,6 +25,8 @@ from tidaltolabs.agent_protocol import (
 )
 
 from tidaltolabs.agent_runtime.ports import (
+    DEFAULT_PAUSED_SIBLING_PLACEHOLDER_EN,
+    DEFAULT_PAUSED_SIBLING_PLACEHOLDER_ZH,
     FrameConsumer,
     PreparedTurn,
     SummaryPort,
@@ -49,6 +52,53 @@ from tidaltolabs.agent_runtime.runner.session import RunnerExecutionSession
 from tidaltolabs.agent_runtime.stores import ConversationAdminPort
 
 logger = logging.getLogger(__name__)
+
+
+def _validate_positive_finite(value: float, *, name: str) -> float:
+    """校验超时时长必须为有限正数且拒收 bool。"""
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, (int, float))
+        or not math.isfinite(float(value))
+        or float(value) <= 0
+    ):
+        raise ValueError(f"{name} 必须为有限正数: {value!r}")
+    return float(value)
+
+
+def _resolve_paused_sibling_placeholder(app: AgentRuntimeApp, explicit: str | None) -> str:
+    """显式配置优先，否则按 `app.prompt_catalog.locale` 自动派生中/英文暂停占位文案（零 getattr）。"""
+    if explicit is not None:
+        return explicit
+    raw_locale: Any = None
+    try:
+        catalog = app.prompt_catalog
+    except AttributeError:
+        catalog = None
+    if catalog is not None:
+        try:
+            raw_locale = catalog.locale
+        except AttributeError:
+            raw_locale = None
+    if isinstance(raw_locale, str) and raw_locale.strip().lower().startswith("en"):
+        return DEFAULT_PAUSED_SIBLING_PLACEHOLDER_EN
+    return DEFAULT_PAUSED_SIBLING_PLACEHOLDER_ZH
+
+
+def _validate_pairing_port(pairing: Any) -> bool:
+    """Fail-Fast 校验 pairing_port 必需方法并探测是否支持批量 `upsert_tool_results`（零 getattr）。"""
+    for req_name in ("repair_paused_siblings", "upsert_tool_result"):
+        try:
+            fn = pairing.repair_paused_siblings if req_name == "repair_paused_siblings" else pairing.upsert_tool_result
+        except AttributeError as exc:
+            raise TypeError(f"pairing_port 缺少必需方法 {req_name}") from exc
+        if not callable(fn):
+            raise TypeError(f"pairing_port.{req_name} 必须为可调用对象")
+    try:
+        batch_fn = pairing.upsert_tool_results
+    except AttributeError:
+        return False
+    return callable(batch_fn)
 
 
 def _make_weak_audit_listener(
@@ -87,6 +137,13 @@ class TurnRunner:
         p = ports or TurnPorts()
         c = config or TurnRunnerConfig()
         eff_history_limit = validate_history_limit(c.history_limit)
+        eff_timeout_grace = _validate_positive_finite(c.timeout_grace_seconds, name="timeout_grace_seconds")
+        eff_default_timeout = (
+            _validate_positive_finite(c.default_timeout_seconds, name="default_timeout_seconds")
+            if c.default_timeout_seconds is not None
+            else None
+        )
+        pairing_supports_batch = _validate_pairing_port(p.pairing_port) if p.pairing_port is not None else False
         self.app = app
         self.history = p.history
         self.summary_port = p.summary_port
@@ -101,6 +158,7 @@ class TurnRunner:
         else:
             self.context_loader = None
         self.pairing_port = p.pairing_port
+        self._pairing_supports_batch: bool = pairing_supports_batch
         self.empty_reply_fallback = p.empty_reply_fallback
         self.audits = p.audits
         self.jobs = p.jobs
@@ -113,8 +171,11 @@ class TurnRunner:
         self.persist_empty_deliverable_assistant = c.persist_empty_deliverable_assistant
         self.dedupe_paired_tool_results = c.dedupe_paired_tool_results
         self.default_empty_reply = c.default_empty_reply
-        self.paused_sibling_placeholder = c.paused_sibling_placeholder
+        self.paused_sibling_placeholder = _resolve_paused_sibling_placeholder(app, c.paused_sibling_placeholder)
+        self.default_timeout_seconds = eff_default_timeout
+        self.timeout_grace_seconds = eff_timeout_grace
         self._bg_tasks: set[asyncio.Task[Any]] = set()
+        self._stray_tasks: set[asyncio.Task[Any]] = set()
         self._compact_locks: weakref.WeakValueDictionary[str, asyncio.Lock] = weakref.WeakValueDictionary()
 
         # 实例唯一监听器键 + weakref.finalize 自动卸载：既防多实例互卸又防 GC 泄漏
@@ -467,6 +528,24 @@ class TurnRunner:
             metadata=dict(request.metadata or {}),
         )
 
+    def _track_stray_task(self, task: asyncio.Task[Any], *, label: str) -> None:
+        """接管硬超时后仍未收敛的孤儿任务，挂完成回调吞并异常并记录告警以防事件环报警。"""
+        if task.done():
+            with contextlib.suppress(BaseException):
+                task.exception()
+            return
+        self._stray_tasks.add(task)
+
+        def _on_done(done_task: asyncio.Task[Any]) -> None:
+            self._stray_tasks.discard(done_task)
+            if done_task.cancelled():
+                return
+            exc = done_task.exception()
+            if exc is not None:
+                logger.warning("超时孤儿任务（%s）后台退出异常: %s", label, exc, exc_info=exc)
+
+        task.add_done_callback(_on_done)
+
     async def run_turn(
         self,
         request: TurnLoadRequest,
@@ -480,22 +559,51 @@ class TurnRunner:
         timeout_seconds: float | None = None,
     ) -> TurnRunOutcome:
         """IM / CLI / 定时任务直驱入口：完成单轮推演、回调 `frame_consumer` 并返回 `TurnRunOutcome`。"""
-        if timeout_seconds is not None and (isinstance(timeout_seconds, bool) or not (timeout_seconds > 0)):
-            raise ValueError(f"timeout_seconds 必须为正数: {timeout_seconds!r}")
+        eff_timeout = (
+            _validate_positive_finite(timeout_seconds, name="timeout_seconds")
+            if timeout_seconds is not None
+            else self.default_timeout_seconds
+        )
         started_perf = time.perf_counter()
-        deadline = (time.monotonic() + float(timeout_seconds)) if timeout_seconds is not None else None
+        deadline = (time.monotonic() + eff_timeout) if eff_timeout is not None else None
+        grace = self.timeout_grace_seconds
         if deadline is None:
             prepared = await self.prepare_turn(request)
         else:
             prep_timeout = max(0.0, deadline - time.monotonic())
+            prep_task = asyncio.create_task(self.prepare_turn(request))
             try:
-                prepared = await asyncio.wait_for(self.prepare_turn(request), timeout=prep_timeout)
-            except (TimeoutError, asyncio.TimeoutError):
-                return await self._build_timeout_outcome(
-                    request,
-                    started_perf=started_perf,
-                    err_msg="轮次准备阶段超过墙钟超时上限",
-                )
+                done_prep, _ = await asyncio.wait({prep_task}, timeout=prep_timeout)
+                if not done_prep:
+                    prep_task.cancel()
+                    done_grace, _ = await asyncio.wait({prep_task}, timeout=grace)
+                    if not done_grace:
+                        prep_task.cancel()
+                        self._track_stray_task(prep_task, label="prepare_turn")
+                    else:
+                        with contextlib.suppress(BaseException):
+                            prep_task.result()
+                    return await self._build_timeout_outcome(
+                        request,
+                        started_perf=started_perf,
+                        err_msg="轮次准备阶段超过墙钟超时上限",
+                    )
+                prepared = await prep_task
+            except asyncio.CancelledError:
+                if not prep_task.done():
+                    prep_task.cancel()
+                    try:
+                        done_pc, _ = await asyncio.wait({prep_task}, timeout=grace)
+                    except BaseException:
+                        self._track_stray_task(prep_task, label="prepare_turn_cancel")
+                        raise
+                    if not done_pc:
+                        prep_task.cancel()
+                        self._track_stray_task(prep_task, label="prepare_turn_cancel")
+                    else:
+                        with contextlib.suppress(BaseException):
+                            prep_task.result()
+                raise
         outcome_box: list[TurnRunOutcome] = []
         session_box: list[RunnerExecutionSession] = []
 
@@ -539,28 +647,60 @@ class TurnRunner:
         try:
             done, _ = await asyncio.wait({driver_task}, timeout=remaining)
             if not done:
-                if session_box:
-                    session_box[-1]._timed_out = True
+                # 阶段 1：软超时标记并首次 cancel
+                session = session_box[-1] if session_box else None
+                if session is not None:
+                    session._timed_out = True
                 driver_task.cancel()
-                try:
-                    await driver_task
-                except asyncio.CancelledError:
-                    pass
-                if not session_box or session_box[-1]._final_audit is None:
+                # 阶段 2：宽限期内等待协作退出与审计/终态落库（兼容 Python 3.10）
+                done_driver_grace, _ = await asyncio.wait({driver_task}, timeout=grace)
+                if not done_driver_grace:
+                    # 阶段 3：宽限期满强制二次 cancel 并移交 stray，绝不无限卡死
+                    driver_task.cancel()
+                    if session is not None and session._flush_task is not None and not session._flush_task.done():
+                        session._flush_task.cancel()
+                        done_flush, _ = await asyncio.wait({session._flush_task}, timeout=min(grace, 0.05))
+                        if not done_flush:
+                            self._track_stray_task(session._flush_task, label="flush_assistant")
+                        else:
+                            with contextlib.suppress(BaseException):
+                                session._flush_task.result()
+                    self._track_stray_task(driver_task, label="run_turn_driver")
+                else:
+                    with contextlib.suppress(asyncio.CancelledError):
+                        await driver_task
+                need_fallback_audit = (
+                    session is None
+                    or (
+                        session._force_claim_fallback_timeout_audit()
+                        if not done_driver_grace
+                        else session._try_claim_timeout_audit()
+                    )
+                )
+                if need_fallback_audit or session is None:
                     return await self._build_timeout_outcome(
                         request,
                         started_perf=started_perf,
                         err_msg="轮次执行超过墙钟超时上限",
                     )
                 if not outcome_box:
-                    return session_box[-1].build_outcome()
+                    return session.build_outcome()
             else:
                 await driver_task
         except asyncio.CancelledError:
             if not driver_task.done():
                 driver_task.cancel()
-                with contextlib.suppress(asyncio.CancelledError):
-                    await driver_task
+                try:
+                    done_ext, _ = await asyncio.wait({driver_task}, timeout=grace)
+                except BaseException:
+                    self._track_stray_task(driver_task, label="run_turn_external_cancel")
+                    raise
+                if not done_ext:
+                    driver_task.cancel()
+                    self._track_stray_task(driver_task, label="run_turn_external_cancel")
+                else:
+                    with contextlib.suppress(BaseException):
+                        driver_task.result()
             raise
 
         return outcome_box[-1]
@@ -580,12 +720,22 @@ class TurnRunner:
         if self.jobs is not None:
             await self.jobs.shutdown(grace_seconds=grace_seconds)
         pending_bg = [t for t in list(self._bg_tasks) if not t.done()]
-        if pending_bg:
-            done_bg, still_pending = await asyncio.wait(pending_bg, timeout=max(0.1, grace_seconds))
+        pending_stray = [t for t in list(self._stray_tasks) if not t.done()]
+        all_pending = [*pending_bg, *pending_stray]
+        if all_pending:
+            eff_grace = max(0.1, grace_seconds)
+            done_bg, still_pending = await asyncio.wait(all_pending, timeout=eff_grace)
             for task in still_pending:
                 task.cancel()
             if still_pending:
-                await asyncio.gather(*still_pending, return_exceptions=True)
+                # P2-2：有界等待取消收敛，仍卡死者移交 stray 绝不让 shutdown() 永久挂死
+                done_after, stubborn = await asyncio.wait(still_pending, timeout=min(eff_grace, 0.5))
+                for task in done_after:
+                    with contextlib.suppress(BaseException):
+                        task.result()
+                for task in stubborn:
+                    logger.warning("shutdown 宽限期满仍有后台任务未退出，已移交 stray 追踪: %r", task)
+                    self._track_stray_task(task, label="shutdown_stray")
             for task in done_bg:
                 with contextlib.suppress(BaseException):
                     task.result()

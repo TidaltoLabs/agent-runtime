@@ -40,6 +40,7 @@ class MessageCodecTableSpec:
     owner_codec: Callable[[Any], Any] | None = None
     parent_join: ParentJoinSpec | None = None
     owner_checker: Callable[[DbExecutor, str, str | int], Awaitable[bool]] | None = None
+    dialect: str | None = None
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -72,6 +73,7 @@ class MessageCodecAdapter:
         self._owner_codec = spec.owner_codec
         self._parent_join = spec.parent_join
         self._owner_checker = spec.owner_checker
+        self._dialect = spec.dialect
         self._locks: weakref.WeakValueDictionary[str, asyncio.Lock] = weakref.WeakValueDictionary()
 
     def adapt_datetime(self, col_name: str, dt: datetime | None) -> datetime | None:
@@ -123,7 +125,9 @@ class MessageCodecAdapter:
     ) -> tuple[bool, Any]:
         """解析父会话上下文与子表过滤键；对父会话缺失与跨用户访问一律 Fail-Closed。"""
         if not self._uses_parent_fk():
-            await self._assert_owner(db, conversation_uid, user_id)
+            exists = await self._assert_owner(db, conversation_uid, user_id, for_write=for_write)
+            if not exists:
+                return False, None
             return True, self._encode_conv_key(conversation_uid)
 
         pj = self._parent_join
@@ -199,14 +203,19 @@ class MessageCodecAdapter:
         db: DbExecutor,
         conversation_uid: str,
         user_id: str | int | None,
-    ) -> None:
-        """按 owner_checker -> parent_join -> user_id_column 顺序校验属主；均不可用时 Fail-Closed。"""
+        *,
+        for_write: bool = True,
+    ) -> bool:
+        """按 owner_checker -> parent_join -> user_id_column 顺序校验属主；均不可用时 Fail-Closed。
+
+        父会话缺失时统一拓扑 A/B 语义：读路径返回 `False`（上层返回 `[]`），写路径抛 `ConversationAccessError`。
+        """
         if user_id is None:
-            return
+            return True
         if self._owner_checker is not None:
             if not await self._owner_checker(db, conversation_uid, user_id):
                 raise ConversationAccessError("会话属主校验未通过，禁止跨用户访问或写入。")
-            return
+            return True
         pj = self._parent_join
         if pj is not None and pj.user_id_column and pj.user_id_column in pj.sa_table.c:
             ptbl = pj.sa_table
@@ -218,7 +227,9 @@ class MessageCodecAdapter:
             if pj.id_codec is not None and not isinstance(conv_col.type, SaString):
                 ok_id, encoded_id = pj.try_encode_id(conversation_uid)
                 if not ok_id:
-                    raise ConversationAccessError("会话标识无法编码，拒绝跨用户访问。")
+                    if for_write:
+                        raise ConversationAccessError("会话标识无法编码，拒绝跨用户写入。")
+                    return False
                 lookup_conv = encoded_id
             row = (
                 await db.execute(
@@ -226,10 +237,12 @@ class MessageCodecAdapter:
                 )
             ).first()
             if row is None:
-                raise ConversationAccessError("未找到目标父会话，拒绝跨用户访问或写入。")
+                if for_write:
+                    raise ConversationAccessError("未找到目标父会话，拒绝跨用户访问或写入。")
+                return False
             if row[0] is None or str(row[0]) != str(encoded):
                 raise ConversationAccessError("会话已被其他用户占用，禁止跨用户访问或写入。")
-            return
+            return True
         if self._user_id_col and self._user_id_col in self._tbl.c:
             encoded = self._encode_owner_or_deny(user_id)
             conv_key = self._encode_conv_key(conversation_uid)
@@ -250,7 +263,7 @@ class MessageCodecAdapter:
             ).first()
             if conflict is not None:
                 raise ConversationAccessError("会话已被其他用户占用，禁止跨用户访问或写入。")
-            return
+            return True
         raise ConversationAccessError(
             "MessageCodecAdapter 未配置可用的属主校验机制（user_id_column / parent_join / owner_checker），"
             "已按 Fail-Closed 拒绝带 user_id 的访问。"
@@ -350,8 +363,15 @@ class MessageCodecAdapter:
             for attempt in range(max_attempts):
 
                 async def _op(db: DbExecutor) -> int:
-                    # PostgreSQL 下使用 64 位事务级咨询锁串行化同会话 seq 分配；SQLite 安全跳过
-                    if executor_dialect_name(db, self._sp.dialect_name) == "postgresql":
+                    # PostgreSQL 下使用 64 位事务级咨询锁串行化同会话 seq 分配；SQLite/未知方言安全跳过
+                    if (
+                        executor_dialect_name(
+                            db,
+                            self._sp.dialect_name,
+                            explicit_dialect=self._dialect,
+                        )
+                        == "postgresql"
+                    ):
                         await db.execute(
                             text(
                                 "SELECT pg_advisory_xact_lock("
@@ -386,10 +406,11 @@ class MessageCodecAdapter:
                         for msg in messages:
                             seq += 1
                             row_vals = self._message_to_row_values(conversation_uid, msg, seq)
-                            if use_parent_fk and pj is not None:
-                                row_vals.setdefault(pj.fk_column, filter_val)
+                            if use_parent_fk and pj is not None and row_vals.get(pj.fk_column) is None:
+                                row_vals[pj.fk_column] = filter_val
                             if fill_child_owner and self._user_id_col is not None:
-                                row_vals.setdefault(self._user_id_col, encoded_child_owner)
+                                if row_vals.get(self._user_id_col) is None:
+                                    row_vals[self._user_id_col] = encoded_child_owner
                             rows_to_insert.append(row_vals)
                         await db.execute(tbl.insert(), rows_to_insert)
                         total = (

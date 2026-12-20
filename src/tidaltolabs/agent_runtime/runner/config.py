@@ -53,7 +53,9 @@ class TurnRunnerConfig:
     persist_empty_deliverable_assistant: bool = DEFAULT_PERSIST_EMPTY_DELIVERABLE_ASSISTANT
     dedupe_paired_tool_results: bool = True
     default_empty_reply: str | None = None
-    paused_sibling_placeholder: str = "（该工具调用因人工确认暂停暂未执行。）"
+    paused_sibling_placeholder: str | None = None
+    default_timeout_seconds: float | None = None
+    timeout_grace_seconds: float = 15.0
 
 
 @dataclass(frozen=True, kw_only=True)

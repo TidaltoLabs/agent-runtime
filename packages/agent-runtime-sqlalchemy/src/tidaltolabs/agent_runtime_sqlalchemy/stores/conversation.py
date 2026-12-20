@@ -7,7 +7,7 @@ import hashlib
 import random
 import uuid
 import weakref
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from typing import Any, TypeVar, cast
 
 from sqlalchemy import CursorResult, RowMapping, and_, delete, func, select, text, update
@@ -19,7 +19,11 @@ from tidaltolabs.agent_runtime import (
     ConversationRecord,
     ToolResultUpsertItem,
 )
-from tidaltolabs.agent_runtime.ports import default_upsert_tool_results
+from tidaltolabs.agent_runtime.ports import (
+    DEFAULT_PAUSED_SIBLING_PLACEHOLDER,
+    ToolResultKind,
+    default_upsert_tool_results,
+)
 
 from tidaltolabs.agent_runtime_sqlalchemy._utils import _as_utc, _as_utc_req, _utc_now
 from tidaltolabs.agent_runtime_sqlalchemy.session import (
@@ -549,7 +553,7 @@ class SqlAlchemyConversationStore:
         conversation_uid: str,
         *,
         paused_call_id: str | None = None,
-        placeholder_content: str = "（该工具调用因人工确认暂停暂未执行。）",
+        placeholder_content: str = DEFAULT_PAUSED_SIBLING_PLACEHOLDER,
         scan_batch_size: int = 50,
         max_scan_rows: int = 500,
     ) -> int:
@@ -584,10 +588,14 @@ class SqlAlchemyConversationStore:
         name: str,
         content: str,
         is_error: bool = False,
+        result_kind: ToolResultKind = "executed",
+        only_if_placeholder: bool = False,
+        placeholder_reason: str | None = None,
+        metadata: Mapping[str, Any] | None = None,
         scan_batch_size: int = 50,
         max_scan_rows: int = 500,
     ) -> bool | None:
-        """原地覆写匹配 call_id 的既有工具结果消息（有界倒序游标扫描防锁内全表）。"""
+        """原地覆写匹配 call_id 的既有工具结果消息（支持 `only_if_placeholder` 真结果保护与有界游标扫描）。"""
         msg_tbl = self._tables.require("message")
         async with self._conv_lock(conversation_uid):
             async def _op(conn: DbExecutor) -> bool:
@@ -600,6 +608,10 @@ class SqlAlchemyConversationStore:
                     name=name,
                     content=content,
                     is_error=is_error,
+                    result_kind=result_kind,
+                    only_if_placeholder=only_if_placeholder,
+                    placeholder_reason=placeholder_reason,
+                    metadata=metadata,
                     scan_batch_size=scan_batch_size,
                     max_scan_rows=max_scan_rows,
                 )
