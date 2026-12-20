@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from collections.abc import AsyncIterator
-from datetime import datetime, timezone
 from typing import Any
 
 import pytest
@@ -173,7 +172,6 @@ async def test_p2_3_user_resolver_error_boundary_and_p2_4_unknown_artifact_size(
                 mime_type="text/plain",
                 size_bytes=0,
                 storage_key="legacy/art_zero/legacy.txt",
-                created_at=datetime.now(timezone.utc),
             )
 
         async def open_stream(
@@ -235,6 +233,6 @@ async def test_r06_p2_6_prebuilt_handlers_rejects_port_kwargs() -> None:
             {"jobs": object()},
         ):
             with pytest.raises(ValueError, match="handlers"):
-                create_fastapi_router(coord, allow_anonymous=True, handlers=prebuilt, **bad_kw)  # type: ignore[arg-type]
+                create_fastapi_router(coord, allow_anonymous=True, handlers=prebuilt, **bad_kw)
     finally:
         await broker.shutdown()

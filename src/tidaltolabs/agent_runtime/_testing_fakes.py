@@ -39,7 +39,7 @@ def _is_entry_placeholder(meta: Mapping[str, Any], blk: ToolResultBlock, call_id
     """判断既有 `tool_result` 块是否处于占位未执行态（P1-4：存在 `placeholderCallIds` 时不连坐兄弟真块）。"""
     if "result_kind" in ToolResultBlock.model_fields:
         try:
-            blk_kind = blk.result_kind  # type: ignore[attr-defined]
+            blk_kind = blk.result_kind
         except AttributeError:
             blk_kind = None
         if isinstance(blk_kind, str) and blk_kind != "executed":

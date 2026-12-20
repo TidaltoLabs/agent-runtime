@@ -81,12 +81,14 @@ class _LegacyFourArgPairing:
         is_error: bool = False,
     ) -> bool | None:
         self.single_calls.append(call_id)
-        return await self._store.upsert_tool_result(
-            conversation_uid,
-            call_id=call_id,
-            name=name,
-            content=content,
-            is_error=is_error,
+        return bool(
+            await self._store.upsert_tool_result(
+                conversation_uid,
+                call_id=call_id,
+                name=name,
+                content=content,
+                is_error=is_error,
+            )
         )
 
 
@@ -97,9 +99,9 @@ def test_turn_runner_config_validation_and_locale_placeholder() -> None:
 
     for bad in (0, -1.0, float("nan"), float("inf"), True, False):
         with pytest.raises(ValueError, match="timeout_grace_seconds"):
-            TurnRunner(app=app, config=TurnRunnerConfig(timeout_grace_seconds=bad))  # type: ignore[arg-type]
+            TurnRunner(app=app, config=TurnRunnerConfig(timeout_grace_seconds=bad))
         with pytest.raises(ValueError, match="default_timeout_seconds"):
-            TurnRunner(app=app, config=TurnRunnerConfig(default_timeout_seconds=bad))  # type: ignore[arg-type]
+            TurnRunner(app=app, config=TurnRunnerConfig(default_timeout_seconds=bad))
 
     # 默认按 app.prompt_catalog.locale 派生英文/中文默认暂停占位文案，显式传入最高优先
     class _FakeCatalog:
@@ -185,7 +187,7 @@ async def test_legacy_four_arg_pairing_no_attribute_error_and_hitl_protection() 
     app.run_turn = _fake_turn  # type: ignore[method-assign]
     runner = TurnRunner(
         app=app,
-        ports=TurnPorts(history=ports.conversations, pairing_port=legacy),  # type: ignore[arg-type]
+        ports=TurnPorts(history=ports.conversations, pairing_port=legacy),
         config=TurnRunnerConfig(auto_compact_history=False),
     )
     assert runner._pairing_supports_batch is False
@@ -198,7 +200,7 @@ async def test_legacy_four_arg_pairing_no_attribute_error_and_hitl_protection() 
 
     # 直接测 default_upsert_tool_results 兼容旧 4 参签名
     res = await default_upsert_tool_results(
-        legacy,  # type: ignore[arg-type]
+        legacy,
         cid,
         [ToolResultUpsertItem(call_id="c_ok", name="read_op", content="v2", only_if_placeholder=True)],
     )
@@ -714,9 +716,14 @@ async def test_r06_p1_1_partial_batch_upsert_does_not_duplicate_succeeded_item()
 
     class _RecordHistory:
         async def get_recent_messages(
-            self, conversation_uid: str, *, limit: int = 40, before_seq: int | None = None
+            self,
+            conversation_uid: str,
+            *,
+            limit: int = 40,
+            before_seq: int | None = None,
+            user_id: str | int | None = None,
         ) -> list[CanonicalMessage]:
-            _ = (conversation_uid, limit, before_seq)
+            _ = (conversation_uid, limit, before_seq, user_id)
             return []
 
         async def append_messages(
@@ -725,10 +732,10 @@ async def test_r06_p1_1_partial_batch_upsert_does_not_duplicate_succeeded_item()
             messages: list[CanonicalMessage],
             *,
             user_id: str | int | None = None,
-        ) -> list[CanonicalMessage]:
+        ) -> int:
             _ = (conversation_uid, user_id)
             appended.extend(messages)
-            return messages
+            return len(appended)
 
     app = AgentRuntimeApp(llm=None)
     app.register_mode(ModeSpec(name="default", system_prompt="sys", model_slots={"main": "chat.main"}))
@@ -892,7 +899,7 @@ def test_r06_p2_1_extract_tool_result_meta_mapping_and_scoped_ids() -> None:
             LlmContentBlock(type="tool_result", call_id="real_1", name="r", content="ok", is_error=False),
             LlmContentBlock(type="tool_result", call_id="ph_1", name="p", content="paused", is_error=False),
         ),
-        metadata=MappingProxyType(
+        metadata=MappingProxyType(  # type: ignore[arg-type]
             {
                 "placeholder": True,
                 "placeholderReason": "hitl_paused_sibling",
@@ -938,7 +945,7 @@ async def test_r06_p2_2_soft_timeout_without_audits_preserves_outcome() -> None:
         yield SseEventFrame(
             event="step_end",
             seq=3,
-            payload=StepEndPayload(seq=3, step_id="s0", step_index=0, kind="llm_call", status="ok", latency_ms=1),
+            payload=StepEndPayload(seq=3, step_id="s0", status="ok", latency_ms=1),
         )
         try:
             await asyncio.sleep(5)

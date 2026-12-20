@@ -34,8 +34,8 @@ classifiers = [
   "Typing :: Typed",
 ]
 dependencies = [
-  "tidaltolabs-agent-protocol>=1.1.0,<2.0",
-  "tidaltolabs-agent-core>=1.1.0,<2.0",
+  "tidaltolabs-agent-protocol>=1.2.0rc1,<2.0",
+  "tidaltolabs-agent-core>=1.2.0rc1,<2.0",
 ]
 
 [project.optional-dependencies]
