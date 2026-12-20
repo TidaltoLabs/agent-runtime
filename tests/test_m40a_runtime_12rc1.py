@@ -619,6 +619,7 @@ async def test_p1_4_multi_block_placeholder_protection_and_p1_5_eval_proxy() -> 
     assert mid.blocks[0].content == "real-data"  # type: ignore[union-attr]
     assert mid.blocks[1].content == "real-1"  # type: ignore[union-attr]
     assert mid.metadata.get("placeholder") is True
+    assert mid.metadata.get("is_placeholder") is True
     assert mid.metadata.get("placeholderReason") == "hitl_paused_sibling"
     assert mid.metadata.get("placeholderCallIds") == ["c_ph2"]
     # 再覆写 c_ph2 后行级标志全部清除
@@ -627,6 +628,7 @@ async def test_p1_4_multi_block_placeholder_protection_and_p1_5_eval_proxy() -> 
     )
     done = (await ports.conversations.get_messages(cid))[0]
     assert "placeholder" not in done.metadata
+    assert "is_placeholder" not in done.metadata
     assert "placeholderReason" not in done.metadata
     assert "placeholderCallIds" not in done.metadata
 
@@ -922,7 +924,12 @@ def test_r06_p2_1_extract_tool_result_meta_mapping_and_scoped_ids() -> None:
     assert rk_ph == "hitl_sibling_skipped"
     assert only_ph is True
     assert reason_ph == "hitl_paused_sibling"
-    assert meta_ph == {"placeholder": True, "placeholderReason": "hitl_paused_sibling"}
+    assert meta_ph == {
+        "placeholder": True,
+        "is_placeholder": True,
+        "result_kind": "hitl_sibling_skipped",
+        "placeholderReason": "hitl_paused_sibling",
+    }
 
 
 @pytest.mark.asyncio
@@ -972,3 +979,220 @@ async def test_r06_p2_2_soft_timeout_without_audits_preserves_outcome() -> None:
     assert outcome.snapshot.usage.get("inputTokens") == 12
     assert len(outcome.snapshot.transitions) >= 1
     await ports.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_rc2_p1_1_dual_placeholder_metadata_and_agent_core_interop() -> None:
+    """rc.2 P1-1：双写/双认/双清 placeholder 与 is_placeholder，并与 agent-core 判定函数互通。"""
+    from tidaltolabs.agent_core.context import is_placeholder_tool_message
+
+    from tidaltolabs.agent_runtime.runner.session import RunnerExecutionSession
+
+    assert ToolResultUpsertItem(
+        call_id="c1", name="t", content="x", metadata={"is_placeholder": True}
+    ).is_placeholder is True
+
+    ports = InMemoryTurnPorts()
+    cid = "conv_rc2_dual"
+    await ports.conversations.append_messages(
+        cid,
+        [
+            CanonicalMessage(
+                id="asst_rc2",
+                role="assistant",
+                blocks=[
+                    ToolCallBlock(call_id="p_rc2", name="danger", arguments={}),
+                    ToolCallBlock(call_id="s_rc2", name="read", arguments={}),
+                ],
+            )
+        ],
+    )
+    assert await ports.pairing.repair_paused_siblings(cid, paused_call_id="p_rc2") == 1
+    ph_msg = next(m for m in await ports.conversations.get_messages(cid) if m.role == "tool")
+    assert ph_msg.metadata["placeholder"] is True
+    assert ph_msg.metadata["is_placeholder"] is True
+    assert ph_msg.metadata["result_kind"] == "hitl_sibling_skipped"
+    ph_lm = LlmMessage(
+        role="tool",
+        blocks=(LlmContentBlock(type="tool_result", call_id="s_rc2", name="read", content="ph"),),
+        metadata=dict(ph_msg.metadata),
+    )
+    assert is_placeholder_tool_message(ph_lm) is True
+
+    # 覆写真结果后两个布尔键均清除，且 agent-core 判定为 False
+    assert (
+        await ports.pairing.upsert_tool_result(
+            cid, call_id="s_rc2", name="read", content="real-answer", only_if_placeholder=True
+        )
+        is True
+    )
+    real_msg = next(m for m in await ports.conversations.get_messages(cid) if m.role == "tool")
+    assert "placeholder" not in real_msg.metadata
+    assert "is_placeholder" not in real_msg.metadata
+    assert real_msg.metadata.get("result_kind") == "executed"
+    real_lm = LlmMessage(
+        role="tool",
+        blocks=(LlmContentBlock(type="tool_result", call_id="s_rc2", name="read", content="real-answer"),),
+        metadata=dict(real_msg.metadata),
+    )
+    assert is_placeholder_tool_message(real_lm) is False
+
+    # upsert_tool_result 写入占位态时也双写两键与 result_kind
+    await ports.pairing.upsert_tool_result(
+        cid,
+        call_id="s_rc2",
+        name="read",
+        content="cancelled-ph",
+        result_kind="cancelled",
+        metadata={"is_placeholder": True},
+    )
+    ph2_msg = next(m for m in await ports.conversations.get_messages(cid) if m.role == "tool")
+    assert ph2_msg.metadata["placeholder"] is True
+    assert ph2_msg.metadata["is_placeholder"] is True
+    assert ph2_msg.metadata["result_kind"] == "cancelled"
+    ph2_lm = LlmMessage(
+        role="tool",
+        blocks=(LlmContentBlock(type="tool_result", call_id="s_rc2", name="read", content="cancelled-ph"),),
+        metadata=dict(ph2_msg.metadata),
+    )
+    assert is_placeholder_tool_message(ph2_lm) is True
+
+    # 仅带 {"is_placeholder": True} 的旧/跨包消息也必须允许被 only_if_placeholder=True 覆写
+    cid_only = "conv_rc2_only_is_ph"
+    await ports.conversations.append_messages(
+        cid_only,
+        [
+            CanonicalMessage(
+                id="m_is_ph",
+                role="tool",
+                blocks=[ToolResultBlock(call_id="only_1", name="r", content="old-ph")],
+                metadata={"is_placeholder": True},
+            )
+        ],
+    )
+    assert (
+        await ports.pairing.upsert_tool_result(
+            cid_only, call_id="only_1", name="r", content="new-real", only_if_placeholder=True
+        )
+        is True
+    )
+    after_only = (await ports.conversations.get_messages(cid_only))[0]
+    assert after_only.blocks[0].content == "new-real"  # type: ignore[union-attr]
+    assert "placeholder" not in after_only.metadata
+    assert "is_placeholder" not in after_only.metadata
+
+    # _extract_tool_result_meta 识别 is_placeholder 且多块 placeholderCallIds 不连坐真实块
+    mixed_lm = LlmMessage(
+        role="tool",
+        blocks=(
+            LlmContentBlock(type="tool_result", call_id="keep_real", name="r", content="ok"),
+            LlmContentBlock(type="tool_result", call_id="ph_x", name="p", content="wait"),
+        ),
+        metadata={"is_placeholder": True, "placeholderCallIds": ["ph_x"]},
+    )
+    rk_r, _, _, meta_r = RunnerExecutionSession._extract_tool_result_meta(
+        mixed_lm, mixed_lm.blocks[0], is_hitl_resume=False
+    )
+    assert rk_r == "executed" and meta_r == {}
+    rk_p, _, _, meta_p = RunnerExecutionSession._extract_tool_result_meta(
+        mixed_lm, mixed_lm.blocks[1], is_hitl_resume=False
+    )
+    assert rk_p == "executed"
+    assert meta_p == {"placeholder": True, "is_placeholder": True, "result_kind": "executed"}
+    await ports.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_rc2_p1_2_default_check_placeholder_protection_false_and_legacy_compat() -> None:
+    """rc.2 P1-2：1.1.0 风格未实现 only_if_placeholder 的适配器默认通过，显式开启严检抛 AssertionError。"""
+    from tidaltolabs.agent_runtime import testing as rt_testing
+
+    class _Legacy110Pairing:
+        def __init__(self) -> None:
+            self._msgs: dict[str, list[CanonicalMessage]] = {}
+
+        async def get_recent_messages(
+            self,
+            conversation_uid: str,
+            *,
+            limit: int = 40,
+            before_seq: int | None = None,
+            user_id: str | int | None = None,
+        ) -> list[CanonicalMessage]:
+            _ = (before_seq, user_id)
+            return list(self._msgs.get(conversation_uid, []))[-limit:]
+
+        async def append_messages(
+            self,
+            conversation_uid: str,
+            messages: list[CanonicalMessage],
+            *,
+            user_id: str | int | None = None,
+        ) -> int:
+            _ = user_id
+            buf = self._msgs.setdefault(conversation_uid, [])
+            buf.extend(messages)
+            return len(buf)
+
+        async def repair_paused_siblings(
+            self,
+            conversation_uid: str,
+            *,
+            paused_call_id: str | None = None,
+            placeholder_content: str = "",
+        ) -> int:
+            msgs = self._msgs.get(conversation_uid, [])
+            asst = next(m for m in reversed(msgs) if m.role == "assistant")
+            missing = [
+                b for b in asst.blocks if isinstance(b, ToolCallBlock) and b.call_id != paused_call_id
+            ]
+            for call in missing:
+                msgs.append(
+                    CanonicalMessage(
+                        id=f"ph_{call.call_id}",
+                        role="tool",
+                        blocks=[ToolResultBlock(call_id=call.call_id, name=call.name, content=placeholder_content)],
+                    )
+                )
+            return len(missing)
+
+        async def upsert_tool_result(
+            self,
+            conversation_uid: str,
+            *,
+            call_id: str,
+            name: str,
+            content: str,
+            is_error: bool = False,
+        ) -> bool:
+            msgs = self._msgs.get(conversation_uid, [])
+            for idx, m in enumerate(msgs):
+                if m.role == "tool" and any(isinstance(b, ToolResultBlock) and b.call_id == call_id for b in m.blocks):
+                    msgs[idx] = m.model_copy(
+                        update={
+                            "blocks": [
+                                ToolResultBlock(call_id=call_id, name=name, content=content, is_error=is_error)
+                            ]
+                        }
+                    )
+                    return True
+            return False
+
+    legacy = _Legacy110Pairing()
+    # 默认 check_placeholder_protection=False：1.1.0 旧适配器直接升级零红灯
+    await verify_tool_result_pairing_contract(legacy, legacy)
+    await rt_testing.assert_tool_result_pairing_port_contract(legacy, legacy)
+
+    # 显式开启严检：因未实现 only_if_placeholder 覆写了已执行真结果，按预期抛 AssertionError
+    with pytest.raises(AssertionError, match="only_if_placeholder"):
+        await verify_tool_result_pairing_contract(legacy, legacy, check_placeholder_protection=True)
+
+
+def test_rc2_p2_3_testing_exports_in_memory_conversation_store() -> None:
+    """rc.2 P2-3：testing 模块重导出 InMemoryConversationStore 并包含在 __all__ 中。"""
+    from tidaltolabs.agent_runtime import InMemoryConversationStore as RootStore
+    from tidaltolabs.agent_runtime import testing as rt_testing
+    from tidaltolabs.agent_runtime.testing import InMemoryConversationStore as TestingStore
+
+    assert TestingStore is RootStore
+    assert "InMemoryConversationStore" in rt_testing.__all__

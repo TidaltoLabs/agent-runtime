@@ -326,6 +326,7 @@ async def test_sqlalchemy_pairing_placeholder_protection_contract() -> None:
         msgs = await suite.conversations.get_messages(cid2)
         ph_msg = next(m for m in msgs if m.role == "tool")
         assert ph_msg.metadata["placeholder"] is True
+        assert ph_msg.metadata["is_placeholder"] is True
         assert ph_msg.metadata["placeholderReason"] == "hitl_paused_sibling"
         assert ph_msg.metadata["placeholderCallIds"] == ["s1"]
         assert ph_msg.metadata["result_kind"] == "hitl_sibling_skipped"
@@ -367,6 +368,7 @@ async def test_sqlalchemy_pairing_placeholder_protection_contract() -> None:
         assert m_mid.blocks[0].content == "real-val"  # type: ignore[union-attr]
         assert m_mid.blocks[1].content == "ok-1"  # type: ignore[union-attr]
         assert m_mid.metadata.get("placeholder") is True
+        assert m_mid.metadata.get("is_placeholder") is True
         assert m_mid.metadata.get("placeholderReason") == "hitl_paused_sibling"
         assert m_mid.metadata.get("placeholderCallIds") == ["sa_ph2"]
         await suite.conversations.upsert_tool_result(
@@ -374,6 +376,7 @@ async def test_sqlalchemy_pairing_placeholder_protection_contract() -> None:
         )
         m_done = (await suite.conversations.get_messages(cid3))[0]
         assert "placeholder" not in m_done.metadata
+        assert "is_placeholder" not in m_done.metadata
         assert "placeholderReason" not in m_done.metadata
         assert "placeholderCallIds" not in m_done.metadata
     finally:
@@ -585,3 +588,269 @@ async def test_r06_p2_3b_purge_expired_skips_concurrently_renewed_object() -> No
         assert await base_store.get_ref("art_renew") is not None
     finally:
         await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_rc2_p1_1_sqlalchemy_dual_placeholder_and_agent_core_interop() -> None:
+    """rc.2 P1-1：SqlAlchemyConversationStore 双写/双认/双清 placeholder 与 is_placeholder。"""
+    from tidaltolabs.agent_core.context import is_placeholder_tool_message
+    from tidaltolabs.agent_llm import LlmContentBlock, LlmMessage
+
+    engine = create_async_engine("sqlite+aiosqlite:///:memory:")
+    suite = SqlAlchemyStoreSuite.from_engine(engine)
+    await suite.upgrade_schema()
+    try:
+        cid = "conv_sa_rc2_dual"
+        await suite.conversations.create_conversation(cid, user_id="u1")
+        await suite.conversations.append_messages(
+            cid,
+            [
+                CanonicalMessage(
+                    id="asst_sa_rc2",
+                    role="assistant",
+                    blocks=[
+                        ToolCallBlock(call_id="sa_p", name="danger", arguments={}),
+                        ToolCallBlock(call_id="sa_s", name="read", arguments={}),
+                    ],
+                )
+            ],
+            user_id="u1",
+        )
+        assert await suite.conversations.repair_paused_siblings(cid, paused_call_id="sa_p") == 1
+        ph_msg = next(m for m in await suite.conversations.get_messages(cid) if m.role == "tool")
+        assert ph_msg.metadata["placeholder"] is True
+        assert ph_msg.metadata["is_placeholder"] is True
+        assert ph_msg.metadata["result_kind"] == "hitl_sibling_skipped"
+        ph_lm = LlmMessage(
+            role="tool",
+            blocks=(LlmContentBlock(type="tool_result", call_id="sa_s", name="read", content="ph"),),
+            metadata=dict(ph_msg.metadata),
+        )
+        assert is_placeholder_tool_message(ph_lm) is True
+
+        # 覆写真实结果后两个布尔键均清除，转 LlmMessage 后判定为 False
+        assert (
+            await suite.conversations.upsert_tool_result(
+                cid, call_id="sa_s", name="read", content="real-sa", only_if_placeholder=True
+            )
+            is True
+        )
+        real_msg = next(m for m in await suite.conversations.get_messages(cid) if m.role == "tool")
+        assert "placeholder" not in real_msg.metadata
+        assert "is_placeholder" not in real_msg.metadata
+        assert real_msg.metadata.get("result_kind") == "executed"
+        real_lm = LlmMessage(
+            role="tool",
+            blocks=(LlmContentBlock(type="tool_result", call_id="sa_s", name="read", content="real-sa"),),
+            metadata=dict(real_msg.metadata),
+        )
+        assert is_placeholder_tool_message(real_lm) is False
+
+        # upsert_tool_result 写入占位态时也双写两键与 result_kind
+        await suite.conversations.upsert_tool_result(
+            cid,
+            call_id="sa_s",
+            name="read",
+            content="aborted-ph",
+            result_kind="aborted",
+            metadata={"is_placeholder": True},
+        )
+        ph2_msg = next(m for m in await suite.conversations.get_messages(cid) if m.role == "tool")
+        assert ph2_msg.metadata["placeholder"] is True
+        assert ph2_msg.metadata["is_placeholder"] is True
+        assert ph2_msg.metadata["result_kind"] == "aborted"
+        ph2_lm = LlmMessage(
+            role="tool",
+            blocks=(LlmContentBlock(type="tool_result", call_id="sa_s", name="read", content="aborted-ph"),),
+            metadata=dict(ph2_msg.metadata),
+        )
+        assert is_placeholder_tool_message(ph2_lm) is True
+
+        # 仅带 {"is_placeholder": True} 的占位消息必须允许被 only_if_placeholder=True 覆写
+        cid2 = "conv_sa_only_is_ph"
+        await suite.conversations.create_conversation(cid2, user_id="u1")
+        await suite.conversations.append_messages(
+            cid2,
+            [
+                CanonicalMessage(
+                    id="m_sa_is_ph",
+                    role="tool",
+                    blocks=[ToolResultBlock(call_id="only_sa", name="r", content="old-ph")],
+                    metadata={"is_placeholder": True},
+                )
+            ],
+            user_id="u1",
+        )
+        assert (
+            await suite.conversations.upsert_tool_result(
+                cid2, call_id="only_sa", name="r", content="new-sa", only_if_placeholder=True
+            )
+            is True
+        )
+        done2 = (await suite.conversations.get_messages(cid2))[0]
+        assert done2.blocks[0].content == "new-sa"  # type: ignore[union-attr]
+        assert "placeholder" not in done2.metadata
+        assert "is_placeholder" not in done2.metadata
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_rc2_p1_3_artifact_store_owner_codec_fixed_values_and_int_str_interop(tmp_path: Path) -> None:
+    """rc.2 P1-3：ObjectStorageSqlArtifactStore 落地 owner_codec、fixed_values、UPDATE 排除与 int/str 互通。"""
+    import re
+    from collections.abc import Mapping
+
+    from sqlalchemy import event
+    from sqlalchemy import update as sa_update
+    from tidaltolabs.agent_runtime import ArtifactSecurityError, ArtifactStore
+
+    meta = MetaData()
+    legacy_tbl = Table(
+        "legacy_artifacts",
+        meta,
+        Column("artifact_uid", String(128), primary_key=True),
+        Column("storage_key", String(255), nullable=False, unique=True),
+        Column("filename", String(255), nullable=False),
+        Column("mime_type", String(128), nullable=False),
+        Column("size_bytes", Integer, nullable=False),
+        Column("owner_id", Integer, nullable=True),
+        Column("tenant_code", String(64), nullable=False),
+        Column("source_app", String(64), nullable=False),
+        Column("expires_at", DateTime(timezone=True), nullable=True),
+        Column("created_at", DateTime(timezone=True), nullable=False),
+        Column("metadata", JSON, nullable=False),
+    )
+    engine = create_async_engine("sqlite+aiosqlite:///:memory:")
+    async with engine.begin() as conn:
+        await conn.run_sync(meta.create_all)
+
+    captured_inserts: list[tuple[str, Any]] = []
+    captured_updates: list[str] = []
+
+    def _on_before_execute(
+        _conn: Any,
+        _cursor: Any,
+        statement: str,
+        parameters: Any,
+        _context: Any,
+        _executemany: bool,
+    ) -> None:
+        upper = statement.lstrip().upper()
+        if upper.startswith("INSERT INTO LEGACY_ARTIFACTS"):
+            captured_inserts.append((statement, parameters))
+        elif upper.startswith("UPDATE LEGACY_ARTIFACTS"):
+            captured_updates.append(statement)
+
+    event.listen(engine.sync_engine, "before_cursor_execute", _on_before_execute)
+    try:
+        backend = InMemoryObjectStorageBackend()
+        spec = TableMappingSpec(
+            table=legacy_tbl,
+            owner_codec=int,
+            fixed_values={"tenant_code": "t_prod", "source_app": "agent"},
+        )
+        store = ObjectStorageSqlArtifactStore(engine, spec, backend)
+        # 静态协议逆变兼容性断言（mypy --strict）
+        as_protocol: ArtifactStore = store
+        assert as_protocol is store
+
+        def _extract_owner_param(stmt: str, params: Any) -> Any:
+            if isinstance(params, Mapping):
+                return params["owner_id"]
+            m = re.search(r"INSERT INTO\s+\w+\s*\(([^)]+)\)", stmt, flags=re.IGNORECASE)
+            assert m is not None, f"无法解析 INSERT 列名: {stmt}"
+            cols = [c.strip().strip('"').strip("`") for c in m.group(1).split(",")]
+            return params[cols.index("owner_id")]
+
+        # 1. 字符串属主 "42" 经 owner_codec=int 必须作为原生 Python int 绑定写入
+        ref = await store.save("art_int", "r.txt", "text/plain", b"hello-int", owner_id="42")
+        assert len(captured_inserts) == 1
+        bound_owner = _extract_owner_param(*captured_inserts[-1])
+        assert isinstance(bound_owner, int) and not isinstance(bound_owner, bool) and bound_owner == 42
+
+        # 2. 验证 int(42) 与 str("42") 读写/流/跨属主隔离互通
+        _, b1 = await store.read_bytes(ref.storage_key, expected_owner_id=42)
+        _, b2 = await store.read_bytes(ref.storage_key, expected_owner_id="42")
+        assert b1 == b2 == b"hello-int"
+        _, st = await store.open_stream(ref.storage_key, expected_owner_id=42, chunk_size=4)
+        assert b"".join([c async for c in st]) == b"hello-int"
+        for bad_owner in (99, "99"):
+            with pytest.raises(ArtifactSecurityError):
+                await store.read_bytes(ref.storage_key, expected_owner_id=bad_owner)
+            with pytest.raises(ArtifactSecurityError):
+                await store.delete(ref.storage_key, expected_owner_id=bad_owner)
+
+        # 3. 覆写触发 UPDATE：不得覆盖 created_at 或创建期 fixed_values 键
+        async with engine.begin() as conn:
+            await conn.execute(
+                sa_update(legacy_tbl)
+                .where(legacy_tbl.c.storage_key == ref.storage_key)
+                .values(tenant_code="t_custom", source_app="custom_app")
+            )
+        captured_updates.clear()
+        await store.save("art_int", "r.txt", "text/plain", b"hello-v2", owner_id=42)
+        assert len(captured_updates) == 1
+        set_clause = captured_updates[0].split("WHERE")[0]
+        assert "created_at" not in set_clause
+        assert "tenant_code" not in set_clause
+        assert "source_app" not in set_clause
+
+        from sqlalchemy import select as sa_select
+
+        async with engine.connect() as conn:
+            row = (
+                await conn.execute(sa_select(legacy_tbl).where(legacy_tbl.c.storage_key == ref.storage_key))
+            ).mappings().one()
+        assert row["tenant_code"] == "t_custom"
+        assert row["source_app"] == "custom_app"
+        assert row["size_bytes"] == len(b"hello-v2")
+
+        # 4. 边界属主 owner_id=0 同样必须正确编码为 int(0) 并通过读写删
+        ref0 = await store.save("art_zero", "z.txt", "text/plain", b"zero", owner_id=0)
+        bound_zero = _extract_owner_param(*captured_inserts[-1])
+        assert isinstance(bound_zero, int) and not isinstance(bound_zero, bool) and bound_zero == 0
+        _, data0 = await store.read_bytes(ref0.storage_key, expected_owner_id="0")
+        assert data0 == b"zero"
+        assert await store.delete(ref0.storage_key, expected_owner_id=0) is True
+
+        # 5. save_file 与完整契约套件（传入可转为 int 的数字属主字符串）
+        src = tmp_path / "fixed_file.txt"
+        src.write_bytes(b"file-content")
+        ref_f = await store.save_file("art_file", "fixed_file.txt", "text/plain", src, owner_id="7")
+        _, data_f = await store.read_bytes(ref_f.storage_key, expected_owner_id=7)
+        assert data_f == b"file-content"
+        await verify_artifact_store_contract(store, owner_id="1001", other_owner_id="1002")
+    finally:
+        event.remove(engine.sync_engine, "before_cursor_execute", _on_before_execute)
+        await engine.dispose()
+
+
+def test_rc2_p2_3_session_provider_dialect_alias_and_conflict() -> None:
+    """rc.2 P2-3：SessionFactoryProvider / BoundSessionProvider 支持 dialect 别名并拒绝冲突配置。"""
+    sf_alias = SessionFactoryProvider(lambda: None, dialect="PG")
+    assert sf_alias.dialect_name == "postgresql"
+
+    sf_same = SessionFactoryProvider(lambda: None, dialect_name="pg", dialect="postgres")
+    assert sf_same.dialect_name == "postgresql"
+
+    sf_blank = SessionFactoryProvider(lambda: None, dialect_name="   ", dialect="SQLite")
+    assert sf_blank.dialect_name == "sqlite"
+
+    with pytest.raises(ValueError, match="冲突"):
+        SessionFactoryProvider(lambda: None, dialect_name="sqlite", dialect="postgresql")
+
+    class _DummySession:
+        pass
+
+    bsp_alias = BoundSessionProvider(_DummySession(), dialect="postgres")  # type: ignore[arg-type]
+    assert bsp_alias.dialect_name == "postgresql"
+
+    bsp_same = BoundSessionProvider(_DummySession(), dialect_name="pg", dialect="PostgreSQL")  # type: ignore[arg-type]
+    assert bsp_same.dialect_name == "postgresql"
+
+    bsp_blank = BoundSessionProvider(_DummySession(), dialect_name="", dialect="mysql")  # type: ignore[arg-type]
+    assert bsp_blank.dialect_name == "mysql"
+
+    with pytest.raises(ValueError, match="冲突"):
+        BoundSessionProvider(_DummySession(), dialect_name="pg", dialect="sqlite")  # type: ignore[arg-type]

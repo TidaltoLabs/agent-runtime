@@ -150,8 +150,12 @@ class ToolResultUpsertItem:
 
     @property
     def is_placeholder(self) -> bool:
-        """只读派生属性：语义类型非 `executed` 或元数据显式标示占位时返回 `True`。"""
-        return self.result_kind != "executed" or bool(self.metadata.get(TOOL_RESULT_PLACEHOLDER_META_KEY))
+        """只读派生属性：语义类型非 `executed` 或元数据显式标示占位（兼容双键）时返回 `True`。"""
+        return (
+            self.result_kind != "executed"
+            or bool(self.metadata.get(TOOL_RESULT_PLACEHOLDER_META_KEY))
+            or bool(self.metadata.get("is_placeholder"))
+        )
 
 
 @runtime_checkable

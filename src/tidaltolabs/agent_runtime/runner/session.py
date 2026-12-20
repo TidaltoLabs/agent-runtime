@@ -187,8 +187,10 @@ class RunnerExecutionSession:
             is_ph_flag = bool(src_meta.get(TOOL_RESULT_PLACEHOLDER_META_KEY) or src_meta.get("is_placeholder"))
 
         item_meta: dict[str, Any] = {}
-        if is_ph_flag:
+        if is_ph_flag or result_kind != "executed":
             item_meta[TOOL_RESULT_PLACEHOLDER_META_KEY] = True
+            item_meta["is_placeholder"] = True
+            item_meta["result_kind"] = result_kind
         if placeholder_reason is not None:
             item_meta[TOOL_RESULT_PLACEHOLDER_REASON_KEY] = placeholder_reason
 

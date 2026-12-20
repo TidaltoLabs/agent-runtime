@@ -47,7 +47,7 @@ def _is_entry_placeholder(meta: Mapping[str, Any], blk: ToolResultBlock, call_id
     raw_call_ids = meta.get(TOOL_RESULT_PLACEHOLDER_CALL_IDS_KEY)
     if isinstance(raw_call_ids, (list, tuple, set, frozenset)) and len(raw_call_ids) > 0:
         return call_id in {str(x) for x in raw_call_ids}
-    if bool(meta.get(TOOL_RESULT_PLACEHOLDER_META_KEY)):
+    if bool(meta.get(TOOL_RESULT_PLACEHOLDER_META_KEY)) or bool(meta.get("is_placeholder")):
         return True
     raw_kind = meta.get("result_kind") or meta.get("resultKind")
     if isinstance(raw_kind, str) and raw_kind != "executed":
@@ -133,6 +133,7 @@ class InMemoryToolResultPairingPort:
                     metadata={
                         "seq": seq,
                         TOOL_RESULT_PLACEHOLDER_META_KEY: True,
+                        "is_placeholder": True,
                         TOOL_RESULT_PLACEHOLDER_REASON_KEY: "hitl_paused_sibling",
                         TOOL_RESULT_PLACEHOLDER_CALL_IDS_KEY: [call.call_id],
                         "result_kind": "hitl_sibling_skipped",
@@ -191,9 +192,11 @@ class InMemoryToolResultPairingPort:
                     cur_meta.update(dict(metadata))
                 is_new_placeholder = result_kind != "executed" or bool(
                     (metadata or {}).get(TOOL_RESULT_PLACEHOLDER_META_KEY)
+                    or (metadata or {}).get("is_placeholder")
                 )
                 if is_new_placeholder:
                     cur_meta[TOOL_RESULT_PLACEHOLDER_META_KEY] = True
+                    cur_meta["is_placeholder"] = True
                     cur_meta["result_kind"] = result_kind
                     if placeholder_reason is not None:
                         cur_meta[TOOL_RESULT_PLACEHOLDER_REASON_KEY] = placeholder_reason
@@ -207,16 +210,20 @@ class InMemoryToolResultPairingPort:
                     if isinstance(raw_ids, list):
                         rem = [str(x) for x in raw_ids if str(x) != call_id]
                         if rem:
-                            # 同消息仍有其他兄弟占位块未覆写，保留行级占位标记
+                            # 同消息仍有其他兄弟占位块未覆写，保留并同步双写行级占位标记
                             cur_meta[TOOL_RESULT_PLACEHOLDER_CALL_IDS_KEY] = rem
+                            cur_meta[TOOL_RESULT_PLACEHOLDER_META_KEY] = True
+                            cur_meta["is_placeholder"] = True
                         else:
                             cur_meta.pop(TOOL_RESULT_PLACEHOLDER_CALL_IDS_KEY, None)
                             cur_meta.pop(TOOL_RESULT_PLACEHOLDER_META_KEY, None)
+                            cur_meta.pop("is_placeholder", None)
                             cur_meta.pop(TOOL_RESULT_PLACEHOLDER_REASON_KEY, None)
                             cur_meta.pop("resultKind", None)
                             cur_meta["result_kind"] = "executed"
                     else:
                         cur_meta.pop(TOOL_RESULT_PLACEHOLDER_META_KEY, None)
+                        cur_meta.pop("is_placeholder", None)
                         cur_meta.pop(TOOL_RESULT_PLACEHOLDER_REASON_KEY, None)
                         cur_meta.pop("resultKind", None)
                         cur_meta["result_kind"] = "executed"

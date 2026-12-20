@@ -207,7 +207,9 @@ async def test_bound_session_savepoint_and_conversation_contracts() -> None:
     assert isinstance(suite.conversations, SummaryPort)
     assert isinstance(suite.conversations, TurnHistoryPort)
     await verify_conversation_store_contract(suite.conversations, user_id="u_alice", other_user_id="u_bob")
-    await verify_tool_result_pairing_contract(suite.conversations, suite.conversations)
+    await verify_tool_result_pairing_contract(
+        suite.conversations, suite.conversations, check_placeholder_protection=True
+    )
     await assert_tool_result_pairing_port_batch_contract(suite.conversations, suite.conversations)
 
     # 外层事务内执行多路冲突写入，验证 SAVEPOINT 回滚后外层写入仍可正常提交

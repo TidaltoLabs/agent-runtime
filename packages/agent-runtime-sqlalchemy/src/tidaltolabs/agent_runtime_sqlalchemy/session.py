@@ -29,6 +29,23 @@ _SQLITE_WRITE_LOCKS: weakref.WeakKeyDictionary[AsyncEngine, asyncio.Lock] = weak
 _WriteResT = TypeVar("_WriteResT")
 
 
+def _resolve_explicit_dialect(
+    dialect_name: str | None,
+    dialect: str | None,
+    *,
+    cls_name: str,
+) -> str | None:
+    """合并并校验 `dialect_name` 与别名参数 `dialect`；均非空且归一化不一致时 Fail-Fast 抛 ValueError。"""
+    norm_name = normalize_dialect_name(dialect_name)
+    norm_alias = normalize_dialect_name(dialect)
+    if norm_name is not None and norm_alias is not None and norm_name != norm_alias:
+        raise ValueError(
+            f"{cls_name} 接收到冲突的方言参数: dialect_name={dialect_name!r} ({norm_name}) "
+            f"与 dialect={dialect!r} ({norm_alias}) 不一致。"
+        )
+    return norm_name if norm_name is not None else norm_alias
+
+
 def normalize_dialect_name(raw: str | None) -> str | None:
     """规范化数据库方言名称（小写去空白，并将 `pg` / `postgres` 统一为 `postgresql`）。"""
     if raw is None or not isinstance(raw, str):
@@ -227,6 +244,7 @@ class SessionFactoryProvider:
         session_factory: Callable[[], Any],
         *,
         dialect_name: str | None = None,
+        dialect: str | None = None,
         commit_on_write: bool = True,
         allow_uncommitted_write: bool = False,
     ) -> None:
@@ -238,7 +256,11 @@ class SessionFactoryProvider:
         self._factory = session_factory
         self._commit_on_write = commit_on_write
         self._dialect_warned = False
-        norm_explicit = normalize_dialect_name(dialect_name)
+        norm_explicit = _resolve_explicit_dialect(
+            dialect_name,
+            dialect,
+            cls_name="SessionFactoryProvider",
+        )
         if norm_explicit is not None:
             self._dialect_name = norm_explicit
             self._dialect_resolved = True
@@ -307,6 +329,7 @@ class BoundSessionProvider:
         session: AsyncSession,
         *,
         dialect_name: str | None = None,
+        dialect: str | None = None,
         use_savepoint: bool = True,
     ) -> None:
         self._session = session
@@ -318,7 +341,11 @@ class BoundSessionProvider:
             f"bound_session_lock_{id(self)}", default=False
         )
         self._closed = False
-        norm_explicit = normalize_dialect_name(dialect_name)
+        norm_explicit = _resolve_explicit_dialect(
+            dialect_name,
+            dialect,
+            cls_name="BoundSessionProvider",
+        )
         if norm_explicit is not None:
             self._dialect_name = norm_explicit
         else:

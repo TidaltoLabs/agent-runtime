@@ -40,7 +40,7 @@ from tidaltolabs.agent_runtime.ports import (
     TurnLoadRequest,
     default_upsert_tool_results,
 )
-from tidaltolabs.agent_runtime.stores import ConversationStore
+from tidaltolabs.agent_runtime.stores import ConversationStore, InMemoryConversationStore
 
 
 async def verify_history_port_contract(
@@ -255,9 +255,13 @@ async def verify_tool_result_pairing_contract(
     pairing: ToolResultPairingPort,
     *,
     conversation_uid: str | None = None,
-    check_placeholder_protection: bool = True,
+    check_placeholder_protection: bool = False,
 ) -> None:
-    """校验 C7 HITL 暂停兄弟占位补齐、恢复原地覆写与占位保护契约。"""
+    """校验 C7 HITL 暂停兄弟占位补齐、恢复原地覆写与可选占位保护契约。
+
+    默认 `check_placeholder_protection=False` 以保证 `1.1.0` 旧适配器直接升级零红灯；
+    完成 `only_if_placeholder` 改造后请显式传入 `check_placeholder_protection=True` 开启严检。
+    """
     cid = conversation_uid or f"conv_pair_{uuid.uuid4().hex[:8]}"
     asst_msg = CanonicalMessage(
         id=f"asst_{uuid.uuid4().hex[:6]}",
@@ -367,6 +371,7 @@ async def verify_tool_result_pairing_contract(
         ]
         assert len(ph_matches) == 1 and ph_matches[0][1].content == "占位已替换为真结果"
         assert not bool(ph_matches[0][0].metadata.get(TOOL_RESULT_PLACEHOLDER_META_KEY)), "覆写真结果后必须清除占位标记"
+        assert not bool(ph_matches[0][0].metadata.get("is_placeholder")), "覆写真结果后必须清除 is_placeholder 占位标记"
 
         # 3. 未知 call_id 必须返回 False（允许上层按需追加新工具结果）
         miss_res = await pairing.upsert_tool_result(
@@ -609,6 +614,7 @@ assert_empty_reply_fallback_port_contract = verify_empty_reply_fallback_contract
 
 
 __all__ = [
+    "InMemoryConversationStore",
     "InMemoryEmptyReplyFallbackPort",
     "InMemoryObjectStorageBackend",
     "InMemoryToolResultPairingPort",

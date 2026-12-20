@@ -2,6 +2,27 @@
 
 所有重要变更都将记录在本文件中。格式遵循 Keep a Changelog。
 
+## [1.2.0-rc.2] - 2026-12-20
+
+### 修复与兼容增强
+- **跨包占位 metadata 双写/双认/双清（`P1-1`）**：
+  - 保持 `TOOL_RESULT_PLACEHOLDER_META_KEY = "placeholder"` 常量值不变（保障 `1.x` 向后兼容）。
+  - `ports.py`：`ToolResultUpsertItem.is_placeholder` 同时识别 `"placeholder"` 与 `"is_placeholder"`。
+  - `_testing_fakes.py`（`InMemoryToolResultPairingPort`）、`runner/session.py`（`_extract_tool_result_meta`）、`stores/_conversation_pairing.py`（`repair_paused_siblings_in_tx` / `upsert_tool_result_in_tx`）：写入占位态时同步双写 `"placeholder": True`、`"is_placeholder": True` 与 `"result_kind"`；覆写真实结果清除占位态时同步清除两个布尔键；读取判定双认两键（同时保持 `placeholderCallIds` 多块精确隔离不连坐真实兄弟块）。
+  - `testing.py`：`verify_tool_result_pairing_contract` 覆写真结果后同时断言 `"placeholder"` 与 `"is_placeholder"` 均已清除。
+- **`1.x` minor 向后兼容默认值回退（`P1-2`）**：
+  - `testing.py`：`verify_tool_result_pairing_contract` 的 `check_placeholder_protection` 默认值改回 `False`（保证 `1.1.0` 旧适配器直接升级零红灯；完成 `only_if_placeholder` 改造后显式传 `check_placeholder_protection=True` 开启严检）。
+- **`ObjectStorageSqlArtifactStore` 落地 `owner_codec`、`fixed_values` 与属主归一化（`P1-3`）**：
+  - `adapters/artifact.py`：`save` / `save_file` / `read_bytes` / `open_stream` / `delete` 参数兼容 `str | int | None`（不破坏 `ArtifactStore` 协议 `mypy --strict` 兼容）。
+  - `_upsert_metadata()` 中 `owner_id` 经 `self._spec.encode_owner(owner_id)` 编码（`None` 保持 `None`）；`INSERT` 先复制 `dict(self._spec.fixed_values)` 作为底表再合入显式业务列（业务列优先）；`UPDATE` 排除 `created_at` 与创建期非重叠 `fixed_values` 键。
+  - `_load_checked()` 与 `delete()` 属主比对统一归一化为字符串（Fail-Closed 抛 `ArtifactSecurityError`）。
+- **测试导出与方言参数别名统一（`P2-3`）**：
+  - `testing.py` 补重导出 `InMemoryConversationStore` 并加入 `__all__`。
+  - `session.py` 为 `SessionFactoryProvider.__init__` 与 `BoundSessionProvider.__init__` 新增可选关键字参数 `dialect: str | None = None`（与 `dialect_name` 均非空且归一化不一致时 Fail-Fast 抛 `ValueError`）。
+
+### 版本
+- 全 3 包（主包、`sqlalchemy`、`fastapi`）锁步升版至 `1.2.0rc2`，单仓内部互引对齐为 `>=1.2.0rc2,<2.0`；外部上游 `tidaltolabs-agent-protocol` / `tidaltolabs-agent-core` 暂保持 `>=1.2.0rc1,<2.0`。
+
 ## [1.2.0-rc.1] - 2026-12-20
 
 ### 新增

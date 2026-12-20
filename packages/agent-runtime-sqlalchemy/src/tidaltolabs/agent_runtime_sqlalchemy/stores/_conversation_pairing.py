@@ -47,7 +47,7 @@ def _is_row_or_block_placeholder(row_meta: Mapping[str, Any], blk: Mapping[str, 
     raw_ids = row_meta.get(TOOL_RESULT_PLACEHOLDER_CALL_IDS_KEY)
     if isinstance(raw_ids, (list, tuple, set, frozenset)) and len(raw_ids) > 0:
         return call_id in {str(x) for x in raw_ids}
-    if bool(row_meta.get(TOOL_RESULT_PLACEHOLDER_META_KEY)):
+    if bool(row_meta.get(TOOL_RESULT_PLACEHOLDER_META_KEY)) or bool(row_meta.get("is_placeholder")):
         return True
     meta_kind = row_meta.get("result_kind") or row_meta.get("resultKind")
     if isinstance(meta_kind, str) and meta_kind != "executed":
@@ -138,6 +138,7 @@ async def repair_paused_siblings_in_tx(
             blocks=[ToolResultBlock(**tr_kwargs)],
             metadata={
                 TOOL_RESULT_PLACEHOLDER_META_KEY: True,
+                "is_placeholder": True,
                 TOOL_RESULT_PLACEHOLDER_REASON_KEY: "hitl_paused_sibling",
                 TOOL_RESULT_PLACEHOLDER_CALL_IDS_KEY: [call.call_id],
                 "result_kind": "hitl_sibling_skipped",
@@ -250,9 +251,11 @@ async def upsert_tool_result_in_tx(
                     row_meta.update(dict(metadata))
                 is_new_placeholder = result_kind != "executed" or bool(
                     (metadata or {}).get(TOOL_RESULT_PLACEHOLDER_META_KEY)
+                    or (metadata or {}).get("is_placeholder")
                 )
                 if is_new_placeholder:
                     row_meta[TOOL_RESULT_PLACEHOLDER_META_KEY] = True
+                    row_meta["is_placeholder"] = True
                     row_meta["result_kind"] = result_kind
                     if placeholder_reason is not None:
                         row_meta[TOOL_RESULT_PLACEHOLDER_REASON_KEY] = placeholder_reason
@@ -266,16 +269,20 @@ async def upsert_tool_result_in_tx(
                     if isinstance(raw_ids, list):
                         rem = [str(x) for x in raw_ids if str(x) != call_id]
                         if rem:
-                            # 同消息仍有其他占位块未替换，保留行级 placeholder 与 placeholderReason 标记
+                            # 同消息仍有其他占位块未替换，保留并同步双写行级占位双键与 placeholderReason 标记
                             row_meta[TOOL_RESULT_PLACEHOLDER_CALL_IDS_KEY] = rem
+                            row_meta[TOOL_RESULT_PLACEHOLDER_META_KEY] = True
+                            row_meta["is_placeholder"] = True
                         else:
                             row_meta.pop(TOOL_RESULT_PLACEHOLDER_CALL_IDS_KEY, None)
                             row_meta.pop(TOOL_RESULT_PLACEHOLDER_META_KEY, None)
+                            row_meta.pop("is_placeholder", None)
                             row_meta.pop(TOOL_RESULT_PLACEHOLDER_REASON_KEY, None)
                             row_meta.pop("resultKind", None)
                             row_meta["result_kind"] = "executed"
                     else:
                         row_meta.pop(TOOL_RESULT_PLACEHOLDER_META_KEY, None)
+                        row_meta.pop("is_placeholder", None)
                         row_meta.pop(TOOL_RESULT_PLACEHOLDER_REASON_KEY, None)
                         row_meta.pop("resultKind", None)
                         row_meta["result_kind"] = "executed"
