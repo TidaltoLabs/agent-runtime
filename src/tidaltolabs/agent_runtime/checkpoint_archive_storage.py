@@ -126,6 +126,16 @@ def _extract_tar_member_bytes(
     raise CheckpointNotFoundError(f"归档包中不存在成员 {norm_target!r}。")
 
 
+def _validate_stream_max_bytes(max_bytes: int | None) -> int | None:
+    """校验可选的流式字节上限 `max_bytes`（非 `None` 时必须为非负整数）。"""
+    if max_bytes is None:
+        return None
+    limit = int(max_bytes)
+    if limit < 0:
+        raise CheckpointArchiveError(f"归档读取上限 max_bytes 必须 >= 0，实际为 {limit}。")
+    return limit
+
+
 @runtime_checkable
 class CheckpointArchiveStorage(Protocol):
     """零 ORM 耦合的 Checkpoint 归档包持久化与安全读取窄端口。"""
@@ -146,8 +156,9 @@ class CheckpointArchiveStorage(Protocol):
         *,
         chunk_size: int = 65536,
         expected_sha256: str | None = None,
+        max_bytes: int | None = None,
     ) -> AsyncIterator[bytes]:
-        """流式读取归档包字节块，并在结束时可选校验 SHA-256。"""
+        """流式读取归档包字节块，并在超限或结束时可选校验 `max_bytes` 与 SHA-256。"""
         ...
 
     async def read_archive_bytes(
@@ -184,11 +195,21 @@ async def resolve_archive_bytes_and_verify(
     expected_sha256: str | None = None,
 ) -> tuple[bytes, str]:
     """通过存储端口流式读取归档字节并计算/校验 SHA-256，返回 `(data, sha256)`。"""
+    limit = _validate_stream_max_bytes(max_bytes)
+    sig_params = inspect.signature(storage.open_archive_stream).parameters
+    supports_max_bytes = "max_bytes" in sig_params or any(
+        p.kind is inspect.Parameter.VAR_KEYWORD for p in sig_params.values()
+    )
+    stream_iter = (
+        storage.open_archive_stream(uri_or_key, chunk_size=65536, max_bytes=limit)
+        if supports_max_bytes
+        else storage.open_archive_stream(uri_or_key, chunk_size=65536)
+    )
     buf = bytearray()
     hasher = hashlib.sha256()
-    async for chunk in storage.open_archive_stream(uri_or_key, chunk_size=65536):
-        if len(buf) + len(chunk) > max_bytes:
-            raise CheckpointArchiveError(f"归档包体积超过读取上限 ({max_bytes})。")
+    async for chunk in stream_iter:
+        if limit is not None and len(buf) + len(chunk) > limit:
+            raise CheckpointArchiveError(f"归档包体积超过读取上限 ({limit})。")
         buf.extend(chunk)
         hasher.update(chunk)
     digest = hasher.hexdigest()
@@ -292,17 +313,24 @@ class LocalFsCheckpointArchiveStorage:
         *,
         chunk_size: int = 65536,
         expected_sha256: str | None = None,
+        max_bytes: int | None = None,
     ) -> AsyncIterator[bytes]:
+        limit = _validate_stream_max_bytes(max_bytes)
         target = self._resolve_target(uri_or_key)
         if not target.is_file():
             raise CheckpointNotFoundError(f"Checkpoint 归档包文件不存在: {target.name}")
         step = max(1024, int(chunk_size))
         hasher = hashlib.sha256()
+        total_read = 0
         with target.open("rb") as fh:
             while True:
-                chunk = await asyncio.to_thread(fh.read, step)
+                read_size = step if limit is None else min(step, max(1, limit - total_read + 1))
+                chunk = await asyncio.to_thread(fh.read, read_size)
                 if not chunk:
                     break
+                total_read += len(chunk)
+                if limit is not None and total_read > limit:
+                    raise CheckpointArchiveError(f"归档包体积超过读取上限 ({limit})。")
                 hasher.update(chunk)
                 yield chunk
         verify_archive_sha256(hasher.hexdigest(), expected_sha256, label=uri_or_key)
@@ -503,10 +531,13 @@ class ObjectStorageCheckpointArchiveAdapter:
         *,
         chunk_size: int = 65536,
         expected_sha256: str | None = None,
+        max_bytes: int | None = None,
     ) -> AsyncIterator[bytes]:
+        limit = _validate_stream_max_bytes(max_bytes)
         storage_key = self._resolve_key(uri_or_key)
         step = max(1024, int(chunk_size))
         hasher = hashlib.sha256()
+        total_read = 0
 
         stream_fn = _try_method(self._backend, "open_stream") or _try_method(self._backend, "get_stream")
         if stream_fn is not None and callable(stream_fn):
@@ -522,6 +553,9 @@ class ObjectStorageCheckpointArchiveAdapter:
                     stream_obj = await stream_obj
                 async for chunk in stream_obj:
                     raw = bytes(chunk)
+                    total_read += len(raw)
+                    if limit is not None and total_read > limit:
+                        raise CheckpointArchiveError(f"归档包体积超过读取上限 ({limit})。")
                     hasher.update(raw)
                     yield raw
             except (FileNotFoundError, KeyError) as exc:
@@ -530,6 +564,8 @@ class ObjectStorageCheckpointArchiveAdapter:
             return
 
         payload = await self._raw_get_bytes(storage_key)
+        if limit is not None and len(payload) > limit:
+            raise CheckpointArchiveError(f"归档包体积超过读取上限 ({limit})。")
         for offset in range(0, len(payload), step):
             chunk = payload[offset : offset + step]
             hasher.update(chunk)

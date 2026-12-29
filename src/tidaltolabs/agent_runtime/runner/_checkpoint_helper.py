@@ -87,10 +87,11 @@ async def _verify_pinned_ref(
     ref: PinnedCheckpointRef,
     *,
     tenant_scope: str,
+    resolver: CheckpointResolver | None = None,
 ) -> PinnedCheckpointRef:
     """校验非 `builtin_fallback` 锁定引用在存储中仍存在且 SHA-256 一致（严禁吞错或静默降级）。"""
     is_fb = ref.is_fallback or ref.checkpoint_id == BUILTIN_FALLBACK_CHECKPOINT_ID
-    if is_fb or store is None:
+    if is_fb or (store is None and resolver is None):
         if is_fb == ref.is_fallback and ref.tenant_scope == tenant_scope:
             return ref
         return PinnedCheckpointRef(
@@ -102,25 +103,57 @@ async def _verify_pinned_ref(
             record=ref.record,
             is_fallback=is_fb,
         )
-    rec = await store.get(ref.runtime_key, ref.checkpoint_id, tenant_scope=tenant_scope)
+    target_ref = (
+        ref
+        if ref.tenant_scope == tenant_scope and not ref.is_fallback
+        else PinnedCheckpointRef(
+            runtime_key=ref.runtime_key,
+            checkpoint_id=ref.checkpoint_id,
+            checkpoint_sha=ref.checkpoint_sha,
+            tenant_scope=tenant_scope,
+            source=ref.source,
+            record=ref.record,
+            is_fallback=False,
+        )
+    )
+    verify_fn: Any = None
+    if resolver is not None:
+        try:
+            verify_fn = resolver.verify_pinned_checkpoint
+        except AttributeError:
+            verify_fn = None
+    if callable(verify_fn):
+        rec = await verify_fn(target_ref)
+        return PinnedCheckpointRef(
+            runtime_key=target_ref.runtime_key,
+            checkpoint_id=target_ref.checkpoint_id,
+            checkpoint_sha=target_ref.checkpoint_sha,
+            tenant_scope=tenant_scope,
+            source=target_ref.source,
+            record=rec,
+            is_fallback=False,
+        )
+    if store is None:
+        return target_ref
+    rec = await store.get(target_ref.runtime_key, target_ref.checkpoint_id, tenant_scope=tenant_scope)
     if rec is None:
         raise CheckpointNotFoundError(
-            f"HITL 暂停轮次锁定的 Checkpoint {ref.checkpoint_id} 不存在。",
-            runtime_key=ref.runtime_key,
-            checkpoint_id=ref.checkpoint_id,
+            f"HITL 暂停轮次锁定的 Checkpoint {target_ref.checkpoint_id} 不存在。",
+            runtime_key=target_ref.runtime_key,
+            checkpoint_id=target_ref.checkpoint_id,
         )
-    if rec.content_sha256 != ref.checkpoint_sha:
+    if rec.content_sha256 != target_ref.checkpoint_sha:
         raise CheckpointIntegrityError(
-            f"HITL 暂停轮次锁定的 Checkpoint {ref.checkpoint_id} SHA-256 校验不一致。",
-            runtime_key=ref.runtime_key,
-            checkpoint_id=ref.checkpoint_id,
+            f"HITL 暂停轮次锁定的 Checkpoint {target_ref.checkpoint_id} SHA-256 校验不一致。",
+            runtime_key=target_ref.runtime_key,
+            checkpoint_id=target_ref.checkpoint_id,
         )
     return PinnedCheckpointRef(
-        runtime_key=ref.runtime_key,
-        checkpoint_id=ref.checkpoint_id,
-        checkpoint_sha=ref.checkpoint_sha,
+        runtime_key=target_ref.runtime_key,
+        checkpoint_id=target_ref.checkpoint_id,
+        checkpoint_sha=target_ref.checkpoint_sha,
         tenant_scope=tenant_scope,
-        source=ref.source,
+        source=target_ref.source,
         record=rec,
         is_fallback=False,
     )
@@ -156,7 +189,12 @@ async def find_paused_checkpoint_pin(
     if request_id:
         cached_pin = hitl_pins.get((conversation_uid, request_id))
         if cached_pin is not None:
-            return await _verify_pinned_ref(store, cached_pin, tenant_scope=cached_pin.tenant_scope)
+            return await _verify_pinned_ref(
+                store,
+                cached_pin,
+                tenant_scope=cached_pin.tenant_scope,
+                resolver=resolver,
+            )
     if not recent:
         return None
 
@@ -212,7 +250,7 @@ async def find_paused_checkpoint_pin(
                 record=None,
                 is_fallback=norm_cid == BUILTIN_FALLBACK_CHECKPOINT_ID,
             )
-            return await _verify_pinned_ref(store, ref, tenant_scope=tenant_scope)
+            return await _verify_pinned_ref(store, ref, tenant_scope=tenant_scope, resolver=resolver)
     return None
 
 

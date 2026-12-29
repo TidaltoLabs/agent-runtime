@@ -89,6 +89,63 @@ def _extract_actor_name(actor: Any) -> str | None:
     return str(actor)
 
 
+_DISPLAY_NAME_KEYS: tuple[str, ...] = ("display_name", "displayName", "full_name", "fullName", "name")
+
+
+def _extract_actor_display_name(actor: Any) -> str | None:
+    """从管理员主体对象或映射中安全提取显示名（严守零 getattr）。"""
+    if actor is None or isinstance(actor, str):
+        return None
+    if isinstance(actor, Mapping):
+        for key in _DISPLAY_NAME_KEYS:
+            val = actor.get(key)
+            if val is not None and str(val).strip():
+                return str(val).strip()
+        return None
+    for attr in _DISPLAY_NAME_KEYS:
+        if attr == "display_name":
+            try:
+                val = actor.display_name
+            except AttributeError:
+                val = None
+        elif attr == "displayName":
+            try:
+                val = actor.displayName
+            except AttributeError:
+                val = None
+        elif attr == "full_name":
+            try:
+                val = actor.full_name
+            except AttributeError:
+                val = None
+        elif attr == "fullName":
+            try:
+                val = actor.fullName
+            except AttributeError:
+                val = None
+        else:
+            try:
+                val = actor.name
+            except AttributeError:
+                val = None
+        if val is not None and str(val).strip():
+            return str(val).strip()
+    return None
+
+
+def _attach_pagination_headers(
+    target_response: Response,
+    wrapped: Any,
+    total: int,
+    has_more: bool,
+) -> Any:
+    """将分页响应头写入实际返回对象（兼容 `response_wrapper` 直接返回 `Response`/`JSONResponse`）。"""
+    header_target = wrapped if isinstance(wrapped, Response) else target_response
+    header_target.headers["X-Total-Count"] = str(total)
+    header_target.headers["X-Has-More"] = "true" if has_more else "false"
+    return wrapped
+
+
 _MAX_METADATA_JSON_BYTES = 1_048_576
 
 
@@ -135,11 +192,13 @@ def create_evolve_admin_router(
     trigger_evolve_run: Callable[..., Any] | None = None,
     cancel_evolve_run: Callable[..., Any] | None = None,
     leak_markers: tuple[str, ...] = (),
+    admin_display_name_extractor: Callable[[Any], str | None] | None = None,
     response_wrapper: Callable[[Any], Any] | None = None,
     prefix: str = "",
 ) -> APIRouter:
     """创建独立于 `TurnLifecycleCoordinator` 的 Checkpoint / Evolve 管理端 APIRouter。"""
     admin_dep = _coerce_depends(admin_auth_dependency, name="admin_auth_dependency")
+    display_name_fn = admin_display_name_extractor or _extract_actor_display_name
     handlers = EvolveAdminHandlers(
         checkpoint_store=checkpoint_store,
         evolve_run_store=evolve_run_store,
@@ -173,9 +232,8 @@ def create_evolve_admin_router(
             limit=limit,
             offset=offset,
         )
-        response.headers["X-Total-Count"] = str(total)
-        response.headers["X-Has-More"] = "true" if has_more else "false"
-        return await _wrap(items)
+        wrapped = await _wrap(items)
+        return _attach_pagination_headers(response, wrapped, total, has_more)
 
     @router.get("/checkpoints/{checkpoint_id}", response_model=_rm(CheckpointDetailResponse))
     async def get_checkpoint_endpoint(
@@ -229,7 +287,12 @@ def create_evolve_admin_router(
         body: CheckpointReviewBody,
         admin: Any = admin_dep,
     ) -> Any:
-        res = await handlers.review_checkpoint(checkpoint_id, body, admin_actor=_extract_actor_name(admin))
+        res = await handlers.review_checkpoint(
+            checkpoint_id,
+            body,
+            admin_actor=_extract_actor_name(admin),
+            admin_display_name=display_name_fn(admin),
+        )
         return await _wrap(res)
 
     @router.get("/routing", response_model=_rm(RuntimeRoutingPolicy))
@@ -266,9 +329,8 @@ def create_evolve_admin_router(
             limit=limit,
             offset=offset,
         )
-        response.headers["X-Total-Count"] = str(total)
-        response.headers["X-Has-More"] = "true" if has_more else "false"
-        return await _wrap(items)
+        wrapped = await _wrap(items)
+        return _attach_pagination_headers(response, wrapped, total, has_more)
 
     @router.post("/evolve/runs")
     async def trigger_evolve_run_endpoint(

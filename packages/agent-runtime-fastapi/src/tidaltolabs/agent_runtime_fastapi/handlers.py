@@ -656,6 +656,19 @@ class AgentRuntimeHandlers:
             store = self._require_checkpoint_store()
             rk = self._default_runtime_key(runtime_key)
             ts = validate_tenant_scope(tenant_scope)
+            sig_params = inspect.signature(store.list_checkpoints).parameters
+            supports_app_version = "app_version" in sig_params or any(
+                p.kind is inspect.Parameter.VAR_KEYWORD for p in sig_params.values()
+            )
+            if supports_app_version:
+                return await store.list_checkpoints(
+                    rk,
+                    tenant_scope=ts,
+                    status=status,
+                    app_version=app_version,
+                    limit=limit,
+                    offset=offset,
+                )
             items = await store.list_checkpoints(
                 rk,
                 tenant_scope=ts,

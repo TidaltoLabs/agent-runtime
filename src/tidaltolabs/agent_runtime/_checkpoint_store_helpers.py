@@ -29,39 +29,41 @@ def _check_admin_principal_obj(principal: Any) -> bool:
     return False
 
 
+def _check_admin_mapping(mapping: Mapping[str, Any]) -> bool:
+    """检查 Mapping 上的显式超管标记或角色字段（零 getattr）。"""
+    if mapping.get("is_superadmin") is True or mapping.get("isSuperadmin") is True:
+        return True
+    if str(mapping.get("role") or "").strip().lower() in SUPERADMIN_ROLES:
+        return True
+    roles = mapping.get("roles")
+    if isinstance(roles, (list, tuple, set, frozenset)):
+        return any(str(r).strip().lower() in SUPERADMIN_ROLES for r in roles)
+    return False
+
+
 def default_is_superadmin(ctx: Any) -> bool:
     """默认超管判定（Fail-Closed）：仅显式标记 `is_superadmin=True` 或角色为 superadmin/super_admin 时放行。"""
     if ctx is None:
         return False
     if isinstance(ctx, Mapping):
-        if ctx.get("is_superadmin") is True or ctx.get("isSuperadmin") is True:
+        if _check_admin_mapping(ctx):
             return True
         principal: Any = ctx.get("principal")
     else:
-        try:
-            if ctx.is_superadmin is True:
-                return True
-        except AttributeError:
-            pass
+        if _check_admin_principal_obj(ctx):
+            return True
         try:
             principal = ctx.principal
         except AttributeError:
-            principal = ctx
+            return False
 
-    if isinstance(principal, Mapping):
-        if principal.get("is_superadmin") is True or principal.get("isSuperadmin") is True:
-            return True
-        if str(principal.get("role") or "").strip().lower() in SUPERADMIN_ROLES:
-            return True
-        roles = principal.get("roles")
-        if isinstance(roles, (list, tuple, set, frozenset)):
-            return any(str(r).strip().lower() in SUPERADMIN_ROLES for r in roles)
+    if principal is None or principal is ctx:
         return False
+    if isinstance(principal, Mapping):
+        return _check_admin_mapping(principal)
     if isinstance(principal, str):
         return principal.strip().lower() in SUPERADMIN_ROLES
-    if principal is not None:
-        return _check_admin_principal_obj(principal)
-    return False
+    return _check_admin_principal_obj(principal)
 
 
 def extract_user_id(ctx: Any) -> str:

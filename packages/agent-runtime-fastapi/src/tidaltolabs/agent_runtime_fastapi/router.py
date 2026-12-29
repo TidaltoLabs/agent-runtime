@@ -89,6 +89,7 @@ def create_fastapi_router(
     trigger_evolve_run: Callable[..., Any] | None = None,
     cancel_evolve_run: Callable[..., Any] | None = None,
     leak_markers: tuple[str, ...] = (),
+    admin_display_name_extractor: Callable[[Any], str | None] | None = None,
     include_runs: bool | None = None,
     include_capabilities: bool = True,
     include_conversations: bool | None = None,
@@ -341,6 +342,7 @@ def create_fastapi_router(
             trigger_evolve_run=trigger_evolve_run,
             cancel_evolve_run=cancel_evolve_run,
             leak_markers=leak_markers,
+            admin_display_name_extractor=admin_display_name_extractor,
             response_wrapper=response_wrapper,
         )
         router.include_router(admin_router)

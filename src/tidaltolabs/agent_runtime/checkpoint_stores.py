@@ -9,7 +9,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from pathlib import Path, PurePosixPath
 from typing import Any, Literal
 
@@ -541,12 +541,14 @@ class DefaultCheckpointResolver:
         store: CheckpointStore,
         *,
         is_superadmin: Callable[[Any], bool] | None = None,
+        role_extractor: Callable[[Any], Iterable[str]] | None = None,
         cache: CheckpointLeaseCache[CheckpointRecord] | None = None,
         fallback_checkpoint_id: str = BUILTIN_FALLBACK_CHECKPOINT_ID,
         fallback_sha256: str = BUILTIN_FALLBACK_SHA256,
     ) -> None:
         self.store = store
         self._is_superadmin = is_superadmin or default_is_superadmin
+        self._role_extractor = role_extractor
         self.cache: CheckpointLeaseCache[CheckpointRecord] = cache or CheckpointLeaseCache()
         self.fallback_checkpoint_id = validate_checkpoint_id(fallback_checkpoint_id)
         self.fallback_sha256 = fallback_sha256
@@ -626,7 +628,17 @@ class DefaultCheckpointResolver:
             target_id = policy.active_checkpoint_id
             source: Literal["canary", "active"] = "active"
             user_id = extract_user_id(ctx)
-            user_roles = extract_user_roles(ctx)
+            if self._role_extractor is not None:
+                raw_roles = self._role_extractor(ctx)
+                user_roles = (
+                    frozenset(
+                        str(r).strip().lower() for r in raw_roles if r is not None and str(r).strip()
+                    )
+                    if raw_roles is not None
+                    else extract_user_roles(ctx)
+                )
+            else:
+                user_roles = extract_user_roles(ctx)
             user_attrs = extract_user_attributes(ctx)
             for rule in policy.canary_rules:
                 if match_canary_rule(

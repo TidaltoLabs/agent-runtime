@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import difflib
 import gzip
 import inspect
 import io
@@ -35,6 +34,20 @@ from tidaltolabs.agent_runtime import (
     verify_archive_sha256,
 )
 
+from tidaltolabs.agent_runtime_fastapi._evolve_inspection_helpers import (
+    _ALL_SECTIONS,
+    _SECTION_ALIASES,
+    DEFAULT_INSPECTION_MAX_BYTES,
+    HARD_INSPECTION_MAX_BYTES,
+    _build_surface_diff,
+    _consume_json_budget,
+    _count_bundle_assets,
+    _extract_bundle_surface_map,
+    _gate_failed,
+    _parse_sections,
+    _scan_leak_markers,
+    _truncate_text,
+)
 from tidaltolabs.agent_runtime_fastapi._helpers import domain_error_boundary, http_error
 from tidaltolabs.agent_runtime_fastapi.evolve_schemas import (
     CancelEvolveRunResponse,
@@ -46,149 +59,7 @@ from tidaltolabs.agent_runtime_fastapi.evolve_schemas import (
     UpdateRoutingBody,
 )
 
-DEFAULT_INSPECTION_MAX_BYTES = 524_288
-HARD_INSPECTION_MAX_BYTES = 2_097_152
-_ALL_SECTIONS = frozenset({"manifest", "evidence", "eval_report", "patches", "surface_diff"})
-_SECTION_ALIASES: dict[str, str] = {
-    "manifest": "manifest",
-    "evidence": "evidence",
-    "eval_report": "eval_report",
-    "evalreport": "eval_report",
-    "patches": "patches",
-    "surface_diff": "surface_diff",
-    "surfacediff": "surface_diff",
-    "surface": "surface_diff",
-}
-
-
-def _parse_sections(raw: str | None) -> set[str]:
-    if not raw or not raw.strip():
-        return set(_ALL_SECTIONS)
-    selected: set[str] = set()
-    for part in raw.split(","):
-        norm = _SECTION_ALIASES.get(part.strip().lower())
-        if norm is not None:
-            selected.add(norm)
-    return selected or set(_ALL_SECTIONS)
-
-
-def _extract_bundle_surface_map(bundle: Mapping[str, Any]) -> dict[str, str]:
-    """从声明式 bundle 提取纯文本表面文件映射用于差异预览。"""
-    out: dict[str, str] = {}
-    for key in ("system_prompts", "systemPrompts", "prompts", "surface"):
-        raw = bundle.get(key)
-        if isinstance(raw, Mapping):
-            for k, v in sorted(raw.items()):
-                if isinstance(v, str):
-                    out[f"{key}/{k}"] = v
-                elif isinstance(v, (dict, list, int, float, bool)):
-                    out[f"{key}/{k}"] = json.dumps(v, ensure_ascii=False, sort_keys=True, indent=2)
-    return out
-
-
-def _count_bundle_assets(bundle: Mapping[str, Any]) -> tuple[int, int]:
-    surface_count = len(_extract_bundle_surface_map(bundle))
-    raw_patches = bundle.get("patches")
-    patch_count = len(raw_patches) if isinstance(raw_patches, (list, dict)) else 0
-    return surface_count, patch_count
-
-
-def _build_surface_diff(
-    cur_bundle: Mapping[str, Any],
-    parent_bundle: Mapping[str, Any] | None,
-) -> dict[str, Any]:
-    cur_map = _extract_bundle_surface_map(cur_bundle)
-    if parent_bundle is None:
-        return {
-            "hasParent": False,
-            "added": sorted(cur_map.keys()),
-            "removed": [],
-            "changed": [],
-            "unifiedDiff": "",
-        }
-    par_map = _extract_bundle_surface_map(parent_bundle)
-    added = sorted(set(cur_map) - set(par_map))
-    removed = sorted(set(par_map) - set(cur_map))
-    changed = sorted(k for k in set(cur_map) & set(par_map) if cur_map[k] != par_map[k])
-    diff_chunks: list[str] = []
-    for k in added + removed + changed:
-        old_lines = par_map.get(k, "").splitlines()
-        new_lines = cur_map.get(k, "").splitlines()
-        diff_lines = list(
-            difflib.unified_diff(
-                old_lines,
-                new_lines,
-                fromfile=f"parent/{k}",
-                tofile=f"current/{k}",
-                lineterm="",
-            )
-        )
-        if diff_lines:
-            diff_chunks.append("\n".join(diff_lines))
-    return {
-        "hasParent": True,
-        "added": added,
-        "removed": removed,
-        "changed": changed,
-        "unifiedDiff": "\n\n".join(diff_chunks),
-    }
-
-
-def _gate_failed(eval_summary: Mapping[str, Any] | None) -> bool:
-    if not isinstance(eval_summary, Mapping):
-        return False
-    if eval_summary.get("gatePassed") is False or eval_summary.get("gate_passed") is False:
-        return True
-    for key in ("gate_verdict", "gateVerdict"):
-        verdict = eval_summary.get(key)
-        if isinstance(verdict, Mapping) and verdict.get("passed") is False:
-            return True
-    return False
-
-
 _ROUTABLE_CHECKPOINT_STATUSES: frozenset[str] = frozenset({"approved", "canary", "active"})
-
-
-def _scan_leak_markers(text: str, markers: tuple[str, ...], *, label: str) -> None:
-    if not markers:
-        return
-    lower_text = text.lower()
-    for marker in markers:
-        if marker and marker.lower() in lower_text:
-            raise CheckpointArchiveError(f"检视内容 {label!r} 命中敏感防泄密标记词，已拦截。")
-
-
-def _consume_json_budget(
-    payload: dict[str, Any],
-    *,
-    budget: int,
-    label: str,
-    reasons: list[str],
-) -> tuple[bool, int, bool]:
-    """将 JSON 对象的 UTF-8 序列化字节数计入 maxBytes 预算，超限时标记省略。"""
-    encoded_len = len(json.dumps(payload, ensure_ascii=False).encode("utf-8"))
-    if encoded_len <= budget:
-        return True, budget - encoded_len, False
-    reasons.append(f"{label} 超出 maxBytes 预算已省略")
-    return False, 0, True
-
-
-def _truncate_text(
-    text: str,
-    *,
-    budget: int,
-    label: str,
-    reasons: list[str],
-) -> tuple[str, int, bool]:
-    encoded = text.encode("utf-8")
-    if len(encoded) <= budget:
-        return text, budget - len(encoded), False
-    if budget <= 0:
-        reasons.append(f"{label} 超出 maxBytes 预算已省略")
-        return "", 0, True
-    clipped = encoded[:budget].decode("utf-8", errors="ignore")
-    reasons.append(f"{label} 超出 maxBytes 预算已截断")
-    return clipped, 0, True
 
 
 class EvolveAdminHandlers:
@@ -577,6 +448,7 @@ class EvolveAdminHandlers:
         body: CheckpointReviewBody,
         *,
         admin_actor: str | None = None,
+        admin_display_name: str | None = None,
     ) -> CheckpointReviewResponse:
         """提交 Checkpoint 人工审阅结论（默认 `approve -> approved`，门禁失败需 `forceOverride + reason`）。"""
         async with domain_error_boundary():
@@ -604,13 +476,18 @@ class EvolveAdminHandlers:
                 next_status = "rejected"
 
             reviewer = admin_actor.strip() if (admin_actor and admin_actor.strip()) else body.reviewed_by
+            reviewer_name = (
+                admin_display_name.strip()
+                if (isinstance(admin_display_name, str) and admin_display_name.strip())
+                else body.reviewed_by_name
+            )
             updated = await store.update_review(
                 rk,
                 cid,
                 status=next_status,
                 review_note=body.reason,
                 reviewed_by=reviewer,
-                reviewed_by_name=body.reviewed_by_name,
+                reviewed_by_name=reviewer_name,
                 tenant_scope=ts,
             )
             if updated is None:
@@ -785,4 +662,14 @@ __all__ = [
     "DEFAULT_INSPECTION_MAX_BYTES",
     "EvolveAdminHandlers",
     "HARD_INSPECTION_MAX_BYTES",
+    "_ALL_SECTIONS",
+    "_SECTION_ALIASES",
+    "_build_surface_diff",
+    "_consume_json_budget",
+    "_count_bundle_assets",
+    "_extract_bundle_surface_map",
+    "_gate_failed",
+    "_parse_sections",
+    "_scan_leak_markers",
+    "_truncate_text",
 ]
