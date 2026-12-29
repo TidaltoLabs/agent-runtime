@@ -572,8 +572,8 @@ def test_release_check_exact_version_boundary_and_init_version(tmp_path: pathlib
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
 
-    # 校验当前 3 个 __init__.py 与 1.3.0rc1 一致
-    assert mod._verify_versions("1.3.0rc1") == []
+    # 校验当前 3 个 __init__.py 与 1.3.0rc2 一致
+    assert mod._verify_versions("1.3.0rc2") == []
 
     # 构造仅包含 1.2.0-rc.2 的临时仓库，校验 v1.2.0 必须失败（不得误匹配）
     for rel in (

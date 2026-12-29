@@ -628,3 +628,87 @@ async def test_r09_p1_and_p2_fastapi_security_and_contract_regressions(tmp_path:
         headers={**wrk, "Content-Type": "application/json"},
     )
     assert r_huge.status_code == 413
+
+
+async def test_evolve_router_actor_extraction_and_body_guards(tmp_path: Path) -> None:
+    """补齐 _extract_actor_name、_read_bounded_body 与 multipart/JSON 校验边界测试。"""
+    from types import SimpleNamespace
+
+    from starlette.requests import Request
+
+    from tidaltolabs.agent_runtime_fastapi.evolve_routers import (
+        _coerce_depends,
+        _extract_actor_name,
+        _read_bounded_body,
+    )
+
+    assert _extract_actor_name(None) is None
+    assert _extract_actor_name("  alice  ") == "alice"
+    assert _extract_actor_name("   ") is None
+    assert _extract_actor_name({"sub": "u_sub"}) == "u_sub"
+    assert _extract_actor_name({"unknown": ""}) is None
+    assert _extract_actor_name(SimpleNamespace(sub="s_1")) == "s_1"
+    assert _extract_actor_name(SimpleNamespace(user_id="uid_1")) == "uid_1"
+    assert _extract_actor_name(SimpleNamespace(id="id_1")) == "id_1"
+    assert isinstance(_extract_actor_name(SimpleNamespace()), str)
+
+    with pytest.raises(ValueError, match="fail-closed"):
+        _coerce_depends(None, name="admin_auth_dependency")
+
+    async def _recv_once(body: bytes) -> Any:
+        sent = False
+
+        async def _inner() -> dict[str, Any]:
+            nonlocal sent
+            if sent:
+                return {"type": "http.request", "body": b"", "more_body": False}
+            sent = True
+            return {"type": "http.request", "body": body, "more_body": False}
+
+        return _inner
+
+    req_bad_len = Request(
+        {
+            "type": "http",
+            "method": "POST",
+            "path": "/x",
+            "headers": [(b"content-length", b"not-a-number")],
+        },
+        receive=await _recv_once(b"{}"),
+    )
+    assert await _read_bounded_body(req_bad_len, max_bytes=16, label="测试载荷") == b"{}"
+
+    req_stream_over = Request(
+        {"type": "http", "method": "POST", "path": "/x", "headers": []},
+        receive=await _recv_once(b"x" * 32),
+    )
+    with pytest.raises(HTTPException) as exc_info:
+        await _read_bounded_body(req_stream_over, max_bytes=16, label="测试载荷")
+    assert exc_info.value.status_code == 413
+
+    # 验证 invalid JSON 返回 422
+    ckpt_store = InMemoryCheckpointStore()
+    run_store = InMemoryEvolveRunStore()
+    storage = LocalFsCheckpointArchiveStorage(tmp_path / "arch")
+    app = FastAPI()
+
+    async def _wrk_auth(x_worker_token: str | None = Header(default=None)) -> str:
+        if x_worker_token != "w":
+            raise HTTPException(status_code=401, detail="unauthorized")
+        return "worker"
+
+    app.include_router(
+        create_evolve_worker_router(
+            checkpoint_store=ckpt_store,
+            evolve_run_store=run_store,
+            archive_storage=storage,
+            worker_auth_dependency=_wrk_auth,
+        ),
+    )
+    client = TestClient(app)
+    r_bad_json = client.post(
+        "/internal/evolve/checkpoints",
+        content=b"{not-json",
+        headers={"x-worker-token": "w", "Content-Type": "application/json"},
+    )
+    assert r_bad_json.status_code == 422

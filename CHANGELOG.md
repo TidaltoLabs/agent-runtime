@@ -2,6 +2,21 @@
 
 所有重要变更都将记录在本文件中。格式遵循 Keep a Changelog。
 
+## [1.3.0-rc.2] - 2026-12-29
+
+### 新增
+- **Checkpoint 归档对象存储与 Pin 校验**：新增 `checkpoint_archive_storage.py`（`CheckpointArchiveStorage`、`LocalFsCheckpointArchiveStorage`、`ObjectStorageCheckpointArchiveAdapter`，流式 SHA-256 校验失配返 HTTP 409，严防路径穿越与 symlink）；新增公开模块 `checkpoint_pinning.py`，并在 `CheckpointResolver` / `DefaultCheckpointResolver` 实现 `verify_pinned_checkpoint`。
+- **独立 Evolve FastAPI 路由与处理器**：新增 `evolve_schemas.py`、`evolve_admin_handlers.py`（零 Coordinator 依赖）、`evolve_worker_handlers.py`（独立强鉴权）与 `evolve_routers.py`，提供独立 `create_evolve_admin_router` / `create_evolve_worker_router`，补齐详情/检视/审阅门禁/触发取消及 `X-Total-Count` / `X-Has-More` 分页响应头。
+- **SQLAlchemy 3 表适配器**：`agent-runtime-sqlalchemy` 新增独立 `MetaData` 的 3 张参考表（`checkpoint_tables.py`）及 `MappedSqlCheckpointStore` / `MappedSqlEvolveRunStore` 与默认薄封装；拆分 `_checkpoint_lease_cache.py` 与 `_checkpoint_store_helpers.py`。
+- **端口模型扩展与分页下推**：`CheckpointStatus` 扩展为 7 态（新增 `approved`），`CheckpointRecord` 增加 `reviewed_by_name`/`archive_sha256`，`CanaryRoutingRule` 增加 `allow_attributes`，`default_is_superadmin` 识别 `super_admin`；`CheckpointStore` / `EvolveRunStore` 下推 `runtime_key=None` 与 `app_version` 过滤并新增 `count_checkpoints` / `count_runs`。
+- **`overfit_suspected` / `eval_summary` / `timestamp` 持久化**：`EvolveRunRecord`、`agent_evolve_run` 与 `WorkerRunEventBody` 补齐 `overfit_suspected` 与 `eval_summary`（表列 `eval_summary_json`），兼容 `event_timestamp` 的 `timestamp` 别名并在 `ingest_run_event` 中保留已有值。
+
+### 安全与审计加固（R09）
+- **审批、路由与终态门禁**：`_gate_failed` 兼容顶层及嵌套 `gate_verdict.passed` / `gateVerdict.passed` 门禁拦截；`update_routing` 强制校验 `active_checkpoint_id` 与全部 `canary_rules` 目标状态属于 `approved`/`canary`/`active`（否则 HTTP 409）；`ingest_run_event` 增加跨运行时/租户归属校验（409）与终态完全不可变保护。
+- **防泄密扫描与请求边界加固**：`/inspection` 与 `CheckpointArchiver` 改为大小写不敏感泄密扫描，覆盖 `EVIDENCE.md`/`manifest.json`/`eval_report.json`、无归档回落分支及 `surfaceDiff`，`create_fastapi_router` 透传 `leak_markers`；补齐 json/multipart 请求体预检限长（413）、无载荷 `archive_uri` 校验（403）、完整 URI 的 prefix/bucket 校验、`_check_no_symlink_chain` 顺序修正、`manifest`/`eval_report` 计入 `maxBytes` 预算、dict actor 安全提取与强制 `admin_actor`、`validate_checkpoint_id` 拒绝末尾 `.` 与 `.lock`。
+- **分页与并发修复**：`EvolveWorkerHandlers.list_reviews` 改为分页遍历全部 Checkpoint 并以 UTC datetime 比较 `since`；`MappedSqlCheckpointStore.set_routing` 首次写入使用 `begin_nested()` 捕获 `IntegrityError` 并回退 `UPDATE`。
+- 全 3 包与内部/跨仓依赖锁步升版至 `1.3.0rc2`（`>=1.3.0rc2,<2.0`），严守 PEP 420 与零 `getattr` 门禁。
+
 ## [1.3.0-rc.1] - 2026-12-29
 
 ### 新增与安全加固
