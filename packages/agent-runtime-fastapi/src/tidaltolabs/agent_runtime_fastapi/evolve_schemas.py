@@ -5,7 +5,7 @@ from __future__ import annotations
 from datetime import datetime
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import AliasChoices, BaseModel, ConfigDict, Field, model_validator
 from pydantic.alias_generators import to_camel
 from tidaltolabs.agent_runtime import (
     CanaryRoutingRule,
@@ -108,12 +108,17 @@ class WorkerRunEventBody(_CamelModel):
     tool_error_rate: float | None = None
     avg_steps: float | None = None
     prompt_chars: int | None = None
+    overfit_suspected: bool | None = None
+    eval_summary: dict[str, Any] | None = None
     tokens_used: int = Field(default=0, ge=0)
     cost_usd: float = Field(default=0.0, ge=0.0)
     error_message: str | None = None
     started_at: datetime | None = None
     finished_at: datetime | None = None
-    event_timestamp: datetime | None = None
+    event_timestamp: datetime | None = Field(
+        default=None,
+        validation_alias=AliasChoices("eventTimestamp", "event_timestamp", "timestamp"),
+    )
 
 
 class WorkerCheckpointRegisterBody(_CamelModel):

@@ -6,6 +6,7 @@ from dataclasses import dataclass
 
 from sqlalchemy import (
     JSON,
+    Boolean,
     Column,
     DateTime,
     Float,
@@ -114,6 +115,8 @@ def build_checkpoint_tables(
         Column("tool_error_rate", Float, nullable=True),
         Column("avg_steps", Float, nullable=True),
         Column("prompt_chars", Integer, nullable=True),
+        Column("overfit_suspected", Boolean, nullable=True),
+        Column("eval_summary_json", JSON, nullable=True),
         Column("tokens_used", Integer, nullable=False, default=0),
         Column("cost_usd", Float, nullable=False, default=0.0),
         Column("error_message", Text, nullable=True),

@@ -213,13 +213,13 @@ class LocalFsCheckpointArchiveStorage:
         while True:
             if cur == self._base_dir or cur.parent == cur:
                 break
+            if cur.is_symlink():
+                raise CheckpointAccessError("禁止访问包含符号链接父目录的归档包。")
             try:
                 if cur.resolve() == self._base_dir:
                     break
             except OSError:
                 break
-            if cur.is_symlink():
-                raise CheckpointAccessError("禁止访问包含符号链接父目录的归档包。")
             cur = cur.parent
 
     def _resolve_target(self, uri_or_key: str, *, for_write: bool = False) -> Path:
@@ -442,9 +442,17 @@ class ObjectStorageCheckpointArchiveAdapter:
                     )
                 raw_key = unquote(parsed.path.lstrip("/"))
             else:
-                combined = f"{parsed.netloc}{parsed.path}".lstrip("/")
-                raw_key = unquote(combined)
-            return validate_archive_key(raw_key)
+                if parsed.netloc:
+                    raise CheckpointAccessError(
+                        f"对象存储适配器未配置 bucket，拒绝跨 bucket 完整 URI: {uri_or_key!r}"
+                    )
+                raw_key = unquote(parsed.path.lstrip("/"))
+            clean_key = validate_archive_key(raw_key)
+            if self._prefix and not clean_key.startswith(self._prefix):
+                raise CheckpointAccessError(
+                    f"归档 URI 键未命中受控前缀 {self._prefix!r}: {uri_or_key!r}"
+                )
+            return clean_key
 
         norm = validate_archive_key(uri_or_key)
         if for_write and self._prefix and not norm.startswith(self._prefix):

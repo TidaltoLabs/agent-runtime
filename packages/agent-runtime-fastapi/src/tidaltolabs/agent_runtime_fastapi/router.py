@@ -88,6 +88,7 @@ def create_fastapi_router(
     archive_base_dir: Path | str | None = None,
     trigger_evolve_run: Callable[..., Any] | None = None,
     cancel_evolve_run: Callable[..., Any] | None = None,
+    leak_markers: tuple[str, ...] = (),
     include_runs: bool | None = None,
     include_capabilities: bool = True,
     include_conversations: bool | None = None,
@@ -160,6 +161,9 @@ def create_fastapi_router(
             raise ValueError(f"传入预构建 handlers 时，子路由开关与 handlers 不一致: {mismatches}")
         h = handlers
     else:
+        eff_archiver = checkpoint_archiver or (
+            CheckpointArchiver(verdict_markers=leak_markers) if leak_markers else None
+        )
         h = AgentRuntimeHandlers(
             coordinator,
             conversations=conversations,
@@ -169,7 +173,7 @@ def create_fastapi_router(
             jobs=jobs,
             checkpoint_store=checkpoint_store,
             evolve_run_store=evolve_run_store,
-            checkpoint_archiver=checkpoint_archiver,
+            checkpoint_archiver=eff_archiver,
             archive_base_dir=archive_base_dir,
             include_runs=True if include_runs is None else include_runs,
             include_conversations=True if include_conversations is None else include_conversations,
@@ -336,6 +340,7 @@ def create_fastapi_router(
             checkpoint_archiver=h.checkpoint_archiver,
             trigger_evolve_run=trigger_evolve_run,
             cancel_evolve_run=cancel_evolve_run,
+            leak_markers=leak_markers,
             response_wrapper=response_wrapper,
         )
         router.include_router(admin_router)

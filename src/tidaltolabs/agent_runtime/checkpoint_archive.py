@@ -262,10 +262,13 @@ class CheckpointArchiver:
             return
         if _PRIVATE_KEY_RE.search(text):
             raise CheckpointArchiveError(f"归档成员 {rel_path!r} 疑似包含明文私钥，已拦截。")
-        if top == "surface" and self._verdict_markers:
+        if self._verdict_markers and (
+            top == "surface" or rel_path in {"EVIDENCE.md", "manifest.json", "eval_report.json"}
+        ):
+            lower_text = text.lower()
             for marker in self._verdict_markers:
-                if marker in text:
-                    raise CheckpointArchiveError(f"surface/ 资产 {rel_path!r} 命中禁止的评判标记词，已拦截。")
+                if marker.lower() in lower_text:
+                    raise CheckpointArchiveError(f"归档资产 {rel_path!r} 命中禁止的评判标记词，已拦截。")
 
     def _collect_source_files(self, source_dir: Path) -> tuple[list[str], dict[str, bytes]]:
         """校验源目录固定结构并安全读取全部常规文件（拒绝符号链接与硬链接异常）。"""

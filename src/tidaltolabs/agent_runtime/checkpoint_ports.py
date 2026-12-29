@@ -74,6 +74,8 @@ def validate_safe_identifier(value: str, *, field_name: str) -> str:
         raise ValueError(f"{field_name} 不能为空且不得包含首尾空白。")
     if ".." in value or "/" in value or "\\" in value or "\x00" in value:
         raise ValueError(f"{field_name} 包含非法路径字符: {value!r}")
+    if value.endswith(".") or value.lower().endswith(".lock"):
+        raise ValueError(f"{field_name} 不得以 '.' 或 '.lock' 结尾: {value!r}")
     if not _SAFE_ID_RE.fullmatch(value):
         raise ValueError(f"{field_name} 格式非法（仅允许字母、数字、点、下划线与连字符，最长 128 字符）: {value!r}")
     return value
@@ -391,6 +393,8 @@ class EvolveRunRecord(BaseModel):
     tool_error_rate: float | None = None
     avg_steps: float | None = None
     prompt_chars: int | None = None
+    overfit_suspected: bool | None = None
+    eval_summary: dict[str, Any] | None = None
     tokens_used: int = Field(default=0, ge=0)
     cost_usd: float = Field(default=0.0, ge=0.0)
     error_message: str | None = None

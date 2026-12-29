@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import inspect
 import json
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Annotated, Any
 
@@ -55,18 +55,59 @@ def _extract_actor_name(actor: Any) -> str | None:
     if actor is None:
         return None
     if isinstance(actor, str):
-        return actor
-    try:
-        if actor.username:
-            return str(actor.username)
-    except AttributeError:
-        pass
-    try:
-        if actor.user_id is not None:
-            return str(actor.user_id)
-    except AttributeError:
-        pass
+        cleaned = actor.strip()
+        return cleaned or None
+    if isinstance(actor, Mapping):
+        for key in ("username", "sub", "user_id", "userId", "id", "name"):
+            val = actor.get(key)
+            if val is not None and str(val).strip():
+                return str(val).strip()
+        return None
+    for attr in ("username", "sub", "user_id", "id"):
+        if attr == "username":
+            try:
+                val = actor.username
+            except AttributeError:
+                val = None
+        elif attr == "sub":
+            try:
+                val = actor.sub
+            except AttributeError:
+                val = None
+        elif attr == "user_id":
+            try:
+                val = actor.user_id
+            except AttributeError:
+                val = None
+        else:
+            try:
+                val = actor.id
+            except AttributeError:
+                val = None
+        if val is not None and str(val).strip():
+            return str(val).strip()
     return str(actor)
+
+
+_MAX_METADATA_JSON_BYTES = 1_048_576
+
+
+async def _read_bounded_body(request: Request, *, max_bytes: int, label: str) -> bytes:
+    """对请求体施加 Content-Length 预检与流式累计上限，防止超大载荷 DoS。"""
+    raw_len = request.headers.get("content-length")
+    if raw_len:
+        try:
+            declared = int(raw_len)
+        except ValueError:
+            declared = 0
+        if declared > max_bytes:
+            raise http_error(413, "ARCHIVE_TOO_LARGE", f"{label} 体积超过上限 {max_bytes} 字节。")
+    buf = bytearray()
+    async for chunk in request.stream():
+        if len(buf) + len(chunk) > max_bytes:
+            raise http_error(413, "ARCHIVE_TOO_LARGE", f"{label} 体积超过上限 {max_bytes} 字节。")
+        buf.extend(chunk)
+    return bytes(buf)
 
 
 def _make_wrapper(response_wrapper: Callable[[Any], Any] | None) -> tuple[Callable[[Any], Any], Callable[[Any], Any]]:
@@ -284,7 +325,16 @@ def create_evolve_worker_router(
     ) -> Any:
         ctype = (request.headers.get("content-type") or "").lower()
         archive_bytes: bytes | None = None
+        max_json_bytes = ((max_upload_bytes + 2) // 3) * 4 + _MAX_METADATA_JSON_BYTES
         if ctype.startswith("multipart/form-data"):
+            raw_len = request.headers.get("content-length")
+            if raw_len:
+                try:
+                    declared = int(raw_len)
+                except ValueError:
+                    declared = 0
+                if declared > max_upload_bytes + _MAX_METADATA_JSON_BYTES:
+                    raise http_error(413, "ARCHIVE_TOO_LARGE", "multipart 请求体超过允许上限。")
             try:
                 form = await request.form()
             except AssertionError as exc:
@@ -297,11 +347,15 @@ def create_evolve_worker_router(
             if raw_payload is None:
                 raise http_error(400, "MISSING_PAYLOAD", "multipart 请求必须包含 payload JSON 字段。")
             try:
-                raw_json = (
-                    json.loads(raw_payload)
-                    if isinstance(raw_payload, str)
-                    else json.loads((await raw_payload.read()).decode("utf-8"))
-                )
+                if isinstance(raw_payload, str):
+                    if len(raw_payload.encode("utf-8")) > _MAX_METADATA_JSON_BYTES:
+                        raise http_error(413, "ARCHIVE_TOO_LARGE", "payload 字段体积超过允许上限。")
+                    raw_json = json.loads(raw_payload)
+                else:
+                    payload_bytes = await raw_payload.read(_MAX_METADATA_JSON_BYTES + 1)
+                    if len(payload_bytes) > _MAX_METADATA_JSON_BYTES:
+                        raise http_error(413, "ARCHIVE_TOO_LARGE", "payload 字段体积超过允许上限。")
+                    raw_json = json.loads(payload_bytes.decode("utf-8"))
                 body = WorkerCheckpointRegisterBody.model_validate(raw_json)
             except (ValueError, ValidationError) as exc:
                 raise http_error(422, "INVALID_PAYLOAD", f"payload 校验失败: {exc}") from exc
@@ -309,8 +363,9 @@ def create_evolve_worker_router(
             if archive_part is not None and not isinstance(archive_part, str):
                 archive_bytes = await archive_part.read(max_upload_bytes + 1)
         else:
+            raw_body = await _read_bounded_body(request, max_bytes=max_json_bytes, label="请求体")
             try:
-                raw_json = await request.json()
+                raw_json = json.loads(raw_body.decode("utf-8"))
                 body = WorkerCheckpointRegisterBody.model_validate(raw_json)
             except (ValueError, ValidationError) as exc:
                 raise http_error(422, "INVALID_PAYLOAD", f"请求体校验失败: {exc}") from exc

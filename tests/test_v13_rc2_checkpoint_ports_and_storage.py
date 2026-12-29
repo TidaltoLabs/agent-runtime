@@ -338,3 +338,71 @@ def test_main_package_does_not_import_forbidden_deps() -> None:
     )
     res = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=False)
     assert res.returncode == 0, f"stderr={res.stderr}\nstdout={res.stdout}"
+
+
+@pytest.mark.asyncio
+async def test_r09_ports_archive_and_storage_regressions(tmp_path: Path) -> None:
+    """R09 回归：标识符后缀约束、EvolveRunRecord 新字段、归档多文件大小写净化与存储边界。"""
+    from tidaltolabs.agent_runtime import validate_checkpoint_id
+
+    # P2-10：拒绝末尾 '.' 与 '.lock'
+    for bad_id in ("ckpt.", "ckpt.lock", "ckpt.LOCK"):
+        with pytest.raises(ValueError):
+            validate_checkpoint_id(bad_id)
+
+    # P1-03：EvolveRunRecord 支持 overfit_suspected 与 eval_summary
+    rec = EvolveRunRecord(
+        evolve_run_id="ev_overfit",
+        runtime_key="rt-a",
+        stage="rejected",
+        overfit_suspected=True,
+        eval_summary={"gate_verdict": {"passed": False}},
+    )
+    assert rec.overfit_suspected is True
+    assert rec.eval_summary == {"gate_verdict": {"passed": False}}
+
+    # P1-09：CheckpointArchiver 对 EVIDENCE.md / manifest.json / eval_report.json 做大小写不敏感扫描
+    for target_file in ("EVIDENCE.md", "manifest.json", "eval_report.json"):
+        src = tmp_path / f"leak_{target_file}"
+        (src / "surface").mkdir(parents=True, exist_ok=True)
+        (src / "patches").mkdir(parents=True, exist_ok=True)
+        (src / "manifest.json").write_text(json.dumps({"id": "ok"}), encoding="utf-8")
+        (src / "surface" / "s.md").write_text("clean", encoding="utf-8")
+        (src / "eval_report.json").write_text(json.dumps({"ok": True}), encoding="utf-8")
+        (src / "EVIDENCE.md").write_text("clean evidence", encoding="utf-8")
+        if target_file.endswith(".json"):
+            (src / target_file).write_text(json.dumps({"note": "EXPECTED_ANSWER leak"}), encoding="utf-8")
+        else:
+            (src / target_file).write_text("contains Expected_Answer token", encoding="utf-8")
+        with pytest.raises(CheckpointArchiveError):
+            CheckpointArchiver(verdict_markers=("expected_answer",)).pack(src, tmp_path / f"{target_file}.tar.gz")
+
+    # P2-3：同 bucket 绕过 prefix 与空 bucket 跨 bucket 完整 URI 拦截
+    backend = _GenericObjectBackend()
+    prefixed = ObjectStorageCheckpointArchiveAdapter(
+        backend,
+        prefix="checkpoints/",
+        uri_scheme="s3://",
+        bucket="my-bucket",
+    )
+    with pytest.raises(CheckpointAccessError):
+        await prefixed.read_archive_bytes("s3://my-bucket/other-prefix/secret.tar.gz")
+    no_bucket = ObjectStorageCheckpointArchiveAdapter(
+        backend,
+        prefix="checkpoints/",
+        uri_scheme="s3://",
+        bucket="",
+    )
+    with pytest.raises(CheckpointAccessError):
+        await no_bucket.read_archive_bytes("s3://other-bucket/checkpoints/a.tar.gz")
+
+    # P2-4：self_link -> base_dir 符号链接父目录必须拦截
+    base = tmp_path / "self_link_base"
+    base.mkdir(parents=True)
+    archive_bytes, _ = _make_sample_archive(tmp_path, "self.tar.gz")
+    storage = LocalFsCheckpointArchiveStorage(base)
+    await storage.put_archive("real.tar.gz", archive_bytes)
+    self_link = base / "self_link"
+    self_link.symlink_to(base)
+    with pytest.raises(CheckpointAccessError):
+        await storage.read_archive_bytes(str(self_link / "real.tar.gz"))

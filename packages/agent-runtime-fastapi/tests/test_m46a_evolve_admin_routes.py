@@ -235,17 +235,24 @@ async def test_evolve_admin_routes_auth_download_review_and_routing(tmp_path: Pa
     after_c1 = await ckpt_store.get("demo-rt", "ckpt_1")
     assert after_c1 is not None and after_c1.content_sha256 == c1.content_sha256
 
-    # 6. 读取与切换路由（不存在目标返回 404）
+    # 6. 读取与切换路由（不存在目标返回 404；已驳回 Checkpoint 返回 409 拒绝激活）
     r_rt_get = client.get("/routing", params={"runtimeKey": "demo-rt"}, headers=admin_headers)
     assert r_rt_get.status_code == 200 and r_rt_get.json()["activeCheckpointId"] == "ckpt_2"
     r_rt_miss = client.put("/routing", json={"activeCheckpointId": "no_such"}, headers=admin_headers)
     assert r_rt_miss.status_code == 404
-    r_rt_put = client.put(
+    r_rt_rejected = client.put(
         "/routing",
         json={"runtimeKey": "demo-rt", "activeCheckpointId": "ckpt_1"},
         headers=admin_headers,
     )
-    assert r_rt_put.status_code == 200 and r_rt_put.json()["activeCheckpointId"] == "ckpt_1"
+    assert r_rt_rejected.status_code == 409
+    assert r_rt_rejected.json()["detail"]["code"] == "CHECKPOINT_NOT_ROUTABLE"
+    r_rt_put = client.put(
+        "/routing",
+        json={"runtimeKey": "demo-rt", "activeCheckpointId": "ckpt_2"},
+        headers=admin_headers,
+    )
+    assert r_rt_put.status_code == 200 and r_rt_put.json()["activeCheckpointId"] == "ckpt_2"
 
     # 7. 查询演进运行列表
     r_ev = client.get("/evolve/runs", params={"stage": "awaiting_review"}, headers=admin_headers)
@@ -425,3 +432,35 @@ async def test_r08_fastapi_security_and_canary_contracts(tmp_path: Path) -> None
         "/checkpoints/ckpt_sym/download", params={"runtimeKey": "demo-rt"}, headers=admin_headers
     )
     assert r_sym_parent.status_code == 403
+
+
+@pytest.mark.asyncio
+async def test_create_fastapi_router_forwards_leak_markers() -> None:
+    """P1-09：create_fastapi_router 透传 leak_markers 至管理端 /inspection。"""
+    ckpt_store = InMemoryCheckpointStore()
+    await ckpt_store.put(
+        CheckpointRecord(
+            runtime_key="demo-rt",
+            checkpoint_id="ckpt_leak_via_router",
+            bundle={"system_prompts": {"core": "CONTAINS EXPECTED_ANSWER"}},
+        )
+    )
+    coord = _build_coordinator(ckpt_store=ckpt_store)
+    app = FastAPI()
+    app.include_router(
+        create_fastapi_router(
+            coord,
+            auth_dependency=Depends(_user_dep),
+            checkpoint_store=ckpt_store,
+            admin_auth_dependency=Depends(_admin_dep),
+            include_evolve_admin=True,
+            leak_markers=("expected_answer",),
+        )
+    )
+    client = TestClient(app)
+    r = client.get(
+        "/checkpoints/ckpt_leak_via_router/inspection",
+        params={"runtimeKey": "demo-rt"},
+        headers={"X-Admin-Token": "valid-admin-token"},
+    )
+    assert r.status_code == 400

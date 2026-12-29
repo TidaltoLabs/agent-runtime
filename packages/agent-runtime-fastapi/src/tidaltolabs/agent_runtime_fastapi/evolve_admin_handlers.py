@@ -139,15 +139,38 @@ def _gate_failed(eval_summary: Mapping[str, Any] | None) -> bool:
         return False
     if eval_summary.get("gatePassed") is False or eval_summary.get("gate_passed") is False:
         return True
+    for key in ("gate_verdict", "gateVerdict"):
+        verdict = eval_summary.get(key)
+        if isinstance(verdict, Mapping) and verdict.get("passed") is False:
+            return True
     return False
+
+
+_ROUTABLE_CHECKPOINT_STATUSES: frozenset[str] = frozenset({"approved", "canary", "active"})
 
 
 def _scan_leak_markers(text: str, markers: tuple[str, ...], *, label: str) -> None:
     if not markers:
         return
+    lower_text = text.lower()
     for marker in markers:
-        if marker and marker in text:
+        if marker and marker.lower() in lower_text:
             raise CheckpointArchiveError(f"检视内容 {label!r} 命中敏感防泄密标记词，已拦截。")
+
+
+def _consume_json_budget(
+    payload: dict[str, Any],
+    *,
+    budget: int,
+    label: str,
+    reasons: list[str],
+) -> tuple[bool, int, bool]:
+    """将 JSON 对象的 UTF-8 序列化字节数计入 maxBytes 预算，超限时标记省略。"""
+    encoded_len = len(json.dumps(payload, ensure_ascii=False).encode("utf-8"))
+    if encoded_len <= budget:
+        return True, budget - encoded_len, False
+    reasons.append(f"{label} 超出 maxBytes 预算已省略")
+    return False, 0, True
 
 
 def _truncate_text(
@@ -385,9 +408,23 @@ class EvolveAdminHandlers:
                 entries = await asyncio.to_thread(self._read_archive_text_entries, archive_bytes)
 
                 if "manifest" in selected and "manifest.json" in entries:
-                    manifest = json.loads(entries["manifest.json"])
+                    parsed_manifest = json.loads(entries["manifest.json"])
+                    if isinstance(parsed_manifest, dict):
+                        ok_m, budget, was_cut = _consume_json_budget(
+                            parsed_manifest, budget=budget, label="manifest.json", reasons=reasons
+                        )
+                        truncated = truncated or was_cut
+                        if ok_m:
+                            manifest = parsed_manifest
                 if "eval_report" in selected and "eval_report.json" in entries:
-                    eval_report = json.loads(entries["eval_report.json"])
+                    parsed_eval = json.loads(entries["eval_report.json"])
+                    if isinstance(parsed_eval, dict):
+                        ok_e, budget, was_cut = _consume_json_budget(
+                            parsed_eval, budget=budget, label="eval_report.json", reasons=reasons
+                        )
+                        truncated = truncated or was_cut
+                        if ok_e:
+                            eval_report = parsed_eval
                 if "evidence" in selected and "EVIDENCE.md" in entries:
                     evidence_md, budget, was_cut = _truncate_text(
                         entries["EVIDENCE.md"], budget=budget, label="EVIDENCE.md", reasons=reasons
@@ -411,7 +448,7 @@ class EvolveAdminHandlers:
                         )
             else:
                 if "manifest" in selected:
-                    manifest = {
+                    fallback_manifest = {
                         "runtimeKey": rec.runtime_key,
                         "checkpointId": rec.checkpoint_id,
                         "tenantScope": rec.tenant_scope,
@@ -419,8 +456,30 @@ class EvolveAdminHandlers:
                         "contentSha256": rec.content_sha256,
                         "status": rec.status,
                     }
-                if "eval_report" in selected:
-                    eval_report = dict(rec.eval_summary) if rec.eval_summary is not None else None
+                    _scan_leak_markers(
+                        json.dumps(fallback_manifest, ensure_ascii=False),
+                        self._leak_markers,
+                        label="manifest",
+                    )
+                    ok_m, budget, was_cut = _consume_json_budget(
+                        fallback_manifest, budget=budget, label="manifest", reasons=reasons
+                    )
+                    truncated = truncated or was_cut
+                    if ok_m:
+                        manifest = fallback_manifest
+                if "eval_report" in selected and rec.eval_summary is not None:
+                    fallback_eval = dict(rec.eval_summary)
+                    _scan_leak_markers(
+                        json.dumps(fallback_eval, ensure_ascii=False),
+                        self._leak_markers,
+                        label="eval_report",
+                    )
+                    ok_e, budget, was_cut = _consume_json_budget(
+                        fallback_eval, budget=budget, label="eval_report", reasons=reasons
+                    )
+                    truncated = truncated or was_cut
+                    if ok_e:
+                        eval_report = fallback_eval
                 if "surface_diff" in selected:
                     for path_key, text_val in sorted(_extract_bundle_surface_map(rec.bundle).items()):
                         _scan_leak_markers(text_val, self._leak_markers, label=path_key)
@@ -437,6 +496,11 @@ class EvolveAdminHandlers:
                     if parent_rec is not None:
                         parent_bundle = parent_rec.bundle
                 diff_obj = _build_surface_diff(rec.bundle, parent_bundle)
+                _scan_leak_markers(
+                    json.dumps(diff_obj, ensure_ascii=False),
+                    self._leak_markers,
+                    label="surfaceDiff",
+                )
                 diff_text, budget, was_cut = _truncate_text(
                     str(diff_obj.get("unifiedDiff") or ""),
                     budget=budget,
@@ -539,7 +603,7 @@ class EvolveAdminHandlers:
             else:
                 next_status = "rejected"
 
-            reviewer = admin_actor or body.reviewed_by
+            reviewer = admin_actor.strip() if (admin_actor and admin_actor.strip()) else body.reviewed_by
             updated = await store.update_review(
                 rk,
                 cid,
@@ -594,12 +658,30 @@ class EvolveAdminHandlers:
             rec = await store.get(rk, cid, tenant_scope=ts)
             if rec is None:
                 raise http_error(404, "CHECKPOINT_NOT_FOUND", f"目标 Checkpoint {cid} 不存在。")
+            if rec.status not in _ROUTABLE_CHECKPOINT_STATUSES:
+                raise http_error(
+                    409,
+                    "CHECKPOINT_NOT_ROUTABLE",
+                    f"目标 Checkpoint {cid} 当前状态为 {rec.status!r}，仅允许激活 approved/canary/active 状态。",
+                )
+            for rule in body.canary_rules:
+                rule_cid = validate_checkpoint_id(rule.checkpoint_id)
+                rule_rec = rec if rule_cid == cid else await store.get(rk, rule_cid, tenant_scope=ts)
+                if rule_rec is None:
+                    raise http_error(404, "CHECKPOINT_NOT_FOUND", f"灰度目标 Checkpoint {rule_cid} 不存在。")
+                if rule_rec.status not in _ROUTABLE_CHECKPOINT_STATUSES:
+                    raise http_error(
+                        409,
+                        "CHECKPOINT_NOT_ROUTABLE",
+                        f"灰度目标 Checkpoint {rule_cid} 当前状态为 {rule_rec.status!r}，"
+                        "仅允许激活 approved/canary/active 状态。",
+                    )
             policy = RuntimeRoutingPolicy(
                 runtime_key=rk,
                 tenant_scope=ts,
                 active_checkpoint_id=cid,
                 canary_rules=list(body.canary_rules),
-                updated_by=admin_actor or body.updated_by,
+                updated_by=admin_actor.strip() if (admin_actor and admin_actor.strip()) else body.updated_by,
             )
             return await store.set_routing(policy)
 

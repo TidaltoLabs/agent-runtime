@@ -5,10 +5,14 @@ from __future__ import annotations
 import asyncio
 import base64
 import binascii
+import re
 import tempfile
 from datetime import datetime, timezone
+from pathlib import PurePosixPath
+from urllib.parse import unquote, urlsplit
 
 from tidaltolabs.agent_runtime import (
+    CheckpointAccessError,
     CheckpointArchiver,
     CheckpointArchiveStorage,
     CheckpointConflictError,
@@ -16,6 +20,7 @@ from tidaltolabs.agent_runtime import (
     CheckpointStore,
     EvolveRunRecord,
     EvolveRunStore,
+    validate_archive_key,
     validate_checkpoint_id,
     validate_runtime_key,
     validate_safe_identifier,
@@ -30,7 +35,9 @@ from tidaltolabs.agent_runtime_fastapi.evolve_schemas import (
     WorkerRunEventBody,
 )
 
-TERMINAL_EVOLVE_STAGES: frozenset[str] = frozenset({"promoted", "rejected", "budget_exceeded", "failed"})
+TERMINAL_EVOLVE_STAGES: frozenset[str] = frozenset(
+    {"promoted", "rejected", "budget_exceeded", "failed", "cancelled"}
+)
 _STAGE_ORDER: dict[str, int] = {
     "collecting": 1,
     "diagnosing": 2,
@@ -42,8 +49,36 @@ _STAGE_ORDER: dict[str, int] = {
     "rejected": 100,
     "budget_exceeded": 100,
     "failed": 100,
+    "cancelled": 100,
 }
 _REVIEWED_STATUSES: frozenset[str] = frozenset({"approved", "rejected", "canary", "active"})
+_ALLOWED_ARCHIVE_SCHEMES: frozenset[str] = frozenset({"file", "s3", "oss", "gs", "cos", "abs", "minio"})
+_ENCODED_TRAVERSAL_RE = re.compile(r"%(?:2e%2e|2f|5c|00)", re.IGNORECASE)
+
+
+def _validate_external_archive_uri(raw_uri: str) -> str:
+    """校验 Worker 未上传载荷时直接提交的 `archive_uri`（防路径穿越与非法 scheme）。"""
+    if not isinstance(raw_uri, str) or not raw_uri or raw_uri != raw_uri.strip():
+        raise CheckpointAccessError(f"非法归档 URI: {raw_uri!r}")
+    if "\x00" in raw_uri or "\\" in raw_uri:
+        raise CheckpointAccessError(f"归档 URI 包含非法字符: {raw_uri!r}")
+    if _ENCODED_TRAVERSAL_RE.search(raw_uri):
+        raise CheckpointAccessError(f"归档 URI 包含编码路径穿越片段: {raw_uri!r}")
+    parsed = urlsplit(raw_uri)
+    if parsed.scheme:
+        if parsed.scheme.lower() not in _ALLOWED_ARCHIVE_SCHEMES:
+            raise CheckpointAccessError(f"不支持的归档 URI scheme: {parsed.scheme!r}")
+        if parsed.scheme.lower() == "file" and parsed.netloc and parsed.netloc.lower() != "localhost":
+            raise CheckpointAccessError("禁止使用远程主机 file:// 归档 URI。")
+        decoded_path = unquote(parsed.path)
+        if "\x00" in decoded_path or "\\" in decoded_path:
+            raise CheckpointAccessError(f"归档 URI 路径包含非法字符: {raw_uri!r}")
+        for part in PurePosixPath(decoded_path).parts:
+            if part == "..":
+                raise CheckpointAccessError(f"归档 URI 禁止路径穿越段 '..': {raw_uri!r}")
+        return raw_uri
+    # 无 scheme 时必须为合法相对对象键
+    return validate_archive_key(raw_uri)
 
 
 def _as_utc(dt: datetime | None) -> datetime | None:
@@ -109,6 +144,8 @@ class EvolveWorkerHandlers:
                     tool_error_rate=body.tool_error_rate,
                     avg_steps=body.avg_steps,
                     prompt_chars=body.prompt_chars,
+                    overfit_suspected=body.overfit_suspected,
+                    eval_summary=dict(body.eval_summary) if body.eval_summary is not None else None,
                     tokens_used=body.tokens_used,
                     cost_usd=body.cost_usd,
                     error_message=body.error_message,
@@ -117,8 +154,15 @@ class EvolveWorkerHandlers:
                 )
                 return await self.evolve_run_store.create_run(rec)
 
-            # 终态单调保护：已进入终态的记录禁止被迟到的非终态事件回滚覆盖
-            if existing.stage in TERMINAL_EVOLVE_STAGES and not is_terminal:
+            # 归属校验：禁止跨运行时或跨租户覆盖同一 evolve_run_id
+            if existing.runtime_key != rk or existing.tenant_scope != ts:
+                raise CheckpointConflictError(
+                    f"演进运行 {eid} 归属不匹配，拒绝跨运行时/租户覆盖。",
+                    runtime_key=rk,
+                )
+
+            # 终态不可变保护：已进入终态后任何后到事件（含其他终态）均幂等返回已有记录
+            if existing.stage in TERMINAL_EVOLVE_STAGES:
                 return existing
 
             existing_order = _STAGE_ORDER.get(existing.stage, 0)
@@ -146,6 +190,14 @@ class EvolveWorkerHandlers:
                     ),
                     "avg_steps": body.avg_steps if body.avg_steps is not None else existing.avg_steps,
                     "prompt_chars": body.prompt_chars if body.prompt_chars is not None else existing.prompt_chars,
+                    "overfit_suspected": (
+                        body.overfit_suspected
+                        if body.overfit_suspected is not None
+                        else existing.overfit_suspected
+                    ),
+                    "eval_summary": (
+                        dict(body.eval_summary) if body.eval_summary is not None else existing.eval_summary
+                    ),
                     "tokens_used": max(existing.tokens_used, body.tokens_used),
                     "cost_usd": max(existing.cost_usd, body.cost_usd),
                     "error_message": body.error_message if body.error_message is not None else existing.error_message,
@@ -229,6 +281,8 @@ class EvolveWorkerHandlers:
                 )
                 final_archive_uri = stored_uri
                 final_archive_sha = verified_sha or stored_sha
+            elif final_archive_uri is not None:
+                final_archive_uri = _validate_external_archive_uri(final_archive_uri)
 
             record = CheckpointRecord(
                 runtime_key=rk,
@@ -264,36 +318,44 @@ class EvolveWorkerHandlers:
             ts = validate_tenant_scope(tenant_scope) if tenant_scope else None
             since_dt = _parse_iso_since(since)
             safe_limit = max(1, min(int(limit), 200))
-            candidates = await self.checkpoint_store.list_checkpoints(
-                rk,
-                tenant_scope=ts,
-                limit=max(safe_limit * 4, 200),
-                offset=0,
-            )
+            page_size = 200
+            offset = 0
             feedback: list[tuple[datetime, CheckpointReviewFeedbackItem]] = []
-            for rec in candidates:
-                if rec.status not in _REVIEWED_STATUSES or rec.reviewed_at is None:
-                    continue
-                rev_dt = _as_utc(rec.reviewed_at)
-                if rev_dt is None:
-                    continue
-                if since_dt is not None and rev_dt < since_dt:
-                    continue
-                feedback.append(
-                    (
-                        rev_dt,
-                        CheckpointReviewFeedbackItem(
-                            runtime_key=rec.runtime_key,
-                            tenant_scope=rec.tenant_scope,
-                            checkpoint_id=rec.checkpoint_id,
-                            status=rec.status,
-                            review_note=rec.review_note,
-                            reviewed_by=rec.reviewed_by,
-                            reviewed_by_name=rec.reviewed_by_name,
-                            reviewed_at=rev_dt.isoformat(),
-                        ),
-                    )
+            while True:
+                batch = await self.checkpoint_store.list_checkpoints(
+                    rk,
+                    tenant_scope=ts,
+                    limit=page_size,
+                    offset=offset,
                 )
+                if not batch:
+                    break
+                for rec in batch:
+                    if rec.status not in _REVIEWED_STATUSES or rec.reviewed_at is None:
+                        continue
+                    rev_dt = _as_utc(rec.reviewed_at)
+                    if rev_dt is None:
+                        continue
+                    if since_dt is not None and rev_dt < since_dt:
+                        continue
+                    feedback.append(
+                        (
+                            rev_dt,
+                            CheckpointReviewFeedbackItem(
+                                runtime_key=rec.runtime_key,
+                                tenant_scope=rec.tenant_scope,
+                                checkpoint_id=rec.checkpoint_id,
+                                status=rec.status,
+                                review_note=rec.review_note,
+                                reviewed_by=rec.reviewed_by,
+                                reviewed_by_name=rec.reviewed_by_name,
+                                reviewed_at=rev_dt.isoformat(),
+                            ),
+                        )
+                    )
+                if len(batch) < page_size:
+                    break
+                offset += len(batch)
             feedback.sort(key=lambda pair: (pair[0], pair[1].checkpoint_id))
             return [item for _, item in feedback[:safe_limit]]
 

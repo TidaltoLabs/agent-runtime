@@ -360,26 +360,30 @@ class MappedSqlCheckpointStore:
         ]
 
         async def _op(db: DbExecutor) -> RuntimeRoutingPolicy:
+            upd_values: dict[str, Any] = {
+                s.col_name("active_checkpoint_id"): updated.active_checkpoint_id,
+                s.col_name("canary_rules"): rules_json,
+            }
+            if s.has_col("updated_by"):
+                upd_values[s.col_name("updated_by")] = updated.updated_by
+            if s.has_col("updated_at"):
+                upd_values[s.col_name("updated_at")] = s.encode_datetime("updated_at", now)
             existing = (await db.execute(select(s.col("runtime_key")).where(and_(*conds)).limit(1))).first()
             if existing is not None:
-                upd_values: dict[str, Any] = {
-                    s.col_name("active_checkpoint_id"): updated.active_checkpoint_id,
-                    s.col_name("canary_rules"): rules_json,
-                }
-                if s.has_col("updated_by"):
-                    upd_values[s.col_name("updated_by")] = updated.updated_by
-                if s.has_col("updated_at"):
-                    upd_values[s.col_name("updated_at")] = s.encode_datetime("updated_at", now)
                 await db.execute(update(s.sa_table).where(and_(*conds)).values(**upd_values))
-            else:
-                ins_values: dict[str, Any] = dict(s.fixed_values)
-                ins_values[s.col_name("runtime_key")] = updated.runtime_key
-                ins_values[s.col_name("tenant_scope")] = updated.tenant_scope
-                ins_values[s.col_name("active_checkpoint_id")] = updated.active_checkpoint_id
-                ins_values[s.col_name("canary_rules")] = rules_json
-                s.put_optional(ins_values, "updated_by", updated.updated_by)
-                s.put_optional(ins_values, "updated_at", s.encode_datetime("updated_at", now))
-                await db.execute(insert(s.sa_table).values(**ins_values))
+                return updated
+            ins_values: dict[str, Any] = dict(s.fixed_values)
+            ins_values[s.col_name("runtime_key")] = updated.runtime_key
+            ins_values[s.col_name("tenant_scope")] = updated.tenant_scope
+            ins_values[s.col_name("active_checkpoint_id")] = updated.active_checkpoint_id
+            ins_values[s.col_name("canary_rules")] = rules_json
+            s.put_optional(ins_values, "updated_by", updated.updated_by)
+            s.put_optional(ins_values, "updated_at", s.encode_datetime("updated_at", now))
+            try:
+                async with db.begin_nested():
+                    await db.execute(insert(s.sa_table).values(**ins_values))
+            except IntegrityError:
+                await db.execute(update(s.sa_table).where(and_(*conds)).values(**upd_values))
             return updated
 
         return await self._sp.run_write(_op)
@@ -405,8 +409,20 @@ class MappedSqlEvolveRunStore:
             dialect=dialect,
         )
 
+    def _eval_summary_key(self) -> str:
+        """兼容默认列 `eval_summary_json` 与自定义映射逻辑键 `eval_summary`。"""
+        s = self._spec
+        if s.has_col("eval_summary_json"):
+            return "eval_summary_json"
+        if s.has_col("eval_summary"):
+            return "eval_summary"
+        return "eval_summary_json"
+
     def _row_to_run(self, row: RowMapping) -> EvolveRunRecord:
         s = self._spec
+        raw_overfit = s.get_val(row, "overfit_suspected")
+        raw_eval = s.get_val(row, self._eval_summary_key())
+        eval_summary = _decode_json_dict(raw_eval) if raw_eval is not None else None
         return EvolveRunRecord(
             evolve_run_id=str(s.get_val(row, "evolve_run_id")),
             runtime_key=str(s.get_val(row, "runtime_key")),
@@ -424,6 +440,8 @@ class MappedSqlEvolveRunStore:
             tool_error_rate=s.get_val(row, "tool_error_rate"),
             avg_steps=s.get_val(row, "avg_steps"),
             prompt_chars=s.get_val(row, "prompt_chars"),
+            overfit_suspected=bool(raw_overfit) if raw_overfit is not None else None,
+            eval_summary=eval_summary,
             tokens_used=int(s.get_val(row, "tokens_used") or 0),
             cost_usd=float(s.get_val(row, "cost_usd") or 0.0),
             error_message=s.opt_str(row, "error_message"),
@@ -451,6 +469,12 @@ class MappedSqlEvolveRunStore:
         s.put_optional(values, "tool_error_rate", record.tool_error_rate)
         s.put_optional(values, "avg_steps", record.avg_steps)
         s.put_optional(values, "prompt_chars", record.prompt_chars)
+        s.put_optional(values, "overfit_suspected", record.overfit_suspected)
+        s.put_optional(
+            values,
+            self._eval_summary_key(),
+            dict(record.eval_summary) if record.eval_summary is not None else None,
+        )
         s.put_optional(values, "tokens_used", record.tokens_used)
         s.put_optional(values, "cost_usd", record.cost_usd)
         s.put_optional(values, "error_message", record.error_message)

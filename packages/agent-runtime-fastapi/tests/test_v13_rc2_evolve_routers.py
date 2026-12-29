@@ -407,3 +407,224 @@ async def test_inspection_blocks_leak_marker_and_tarslip_and_callbacks_work(tmp_
     assert r_trig.status_code == 200 and r_trig.json()["triggered"] is True
     r_canc = client.post("/evolve/runs/ev_1/cancel", headers=adm)
     assert r_canc.status_code == 200 and r_canc.json()["cancelled"] is True
+
+
+@pytest.mark.asyncio
+async def test_r09_p1_and_p2_fastapi_security_and_contract_regressions(tmp_path: Path) -> None:
+    """R09 回归：P1-03..09 与 P2-1/2/5/6 全部精确断言。"""
+    from datetime import datetime, timedelta, timezone
+
+    ckpt_store = InMemoryCheckpointStore()
+    ev_store = InMemoryEvolveRunStore()
+    storage = LocalFsCheckpointArchiveStorage(tmp_path / "r09_store")
+
+    def _dict_admin(x_admin_token: str = Header(default="")) -> dict[str, Any]:
+        if x_admin_token != "adm-ok":
+            raise HTTPException(status_code=403, detail={"code": "ADMIN_FORBIDDEN", "message": "forbidden"})
+        return {"username": "dict_admin", "sub": "u-99"}
+
+    app = FastAPI()
+    app.include_router(
+        create_evolve_admin_router(
+            checkpoint_store=ckpt_store,
+            evolve_run_store=ev_store,
+            default_runtime_key="rt",
+            admin_auth_dependency=Depends(_dict_admin),
+            archive_storage=storage,
+            leak_markers=("expected_answer", "sk-secret"),
+        )
+    )
+    app.include_router(
+        create_evolve_worker_router(
+            checkpoint_store=ckpt_store,
+            evolve_run_store=ev_store,
+            worker_auth_dependency=Depends(_worker_dep),
+            archive_storage=storage,
+            max_upload_bytes=2048,
+        )
+    )
+    client = TestClient(app)
+    adm = {"X-Admin-Token": "adm-ok"}
+    wrk = {"X-Worker-Token": "wrk-ok"}
+
+    # P1-03：timestamp 别名 + overfit_suspected + eval_summary 入库与保留
+    r_ev1 = client.post(
+        "/internal/evolve/runs",
+        json={
+            "evolveRunId": "ev_r09",
+            "runtimeKey": "rt",
+            "tenantScope": "tenant_a",
+            "stage": "eval_gating",
+            "timestamp": "2020-01-01T00:00:00+00:00",
+            "overfit_suspected": True,
+            "eval_summary": {"gate_verdict": {"passed": False}},
+        },
+        headers=wrk,
+    )
+    assert r_ev1.status_code == 200
+    body1 = r_ev1.json()
+    assert body1["startedAt"].startswith("2020-01-01T00:00:00")
+    assert body1["overfitSuspected"] is True
+    assert body1["evalSummary"] == {"gate_verdict": {"passed": False}}
+
+    # P1-05：跨租户/运行时覆写返回 409；终态互覆被拦截保持 promoted
+    r_cross = client.post(
+        "/internal/evolve/runs",
+        json={"evolveRunId": "ev_r09", "runtimeKey": "rt_other", "tenantScope": "tenant_b", "stage": "failed"},
+        headers=wrk,
+    )
+    assert r_cross.status_code == 409
+
+    r_prom = client.post(
+        "/internal/evolve/runs",
+        json={"evolveRunId": "ev_r09", "runtimeKey": "rt", "tenantScope": "tenant_a", "stage": "promoted"},
+        headers=wrk,
+    )
+    assert r_prom.status_code == 200 and r_prom.json()["stage"] == "promoted"
+    assert r_prom.json()["overfitSuspected"] is True
+    assert r_prom.json()["evalSummary"] == {"gate_verdict": {"passed": False}}
+
+    r_late_fail = client.post(
+        "/internal/evolve/runs",
+        json={
+            "evolveRunId": "ev_r09",
+            "runtimeKey": "rt",
+            "tenantScope": "tenant_a",
+            "stage": "failed",
+            "errorMessage": "late failure",
+        },
+        headers=wrk,
+    )
+    assert r_late_fail.status_code == 200
+    assert r_late_fail.json()["stage"] == "promoted"
+    assert r_late_fail.json()["errorMessage"] is None
+
+    # P1-04：205 条较新 draft 不淹没旧 rejected 回执 + UTC since 真实时间比较
+    old_rev_dt = datetime(2025, 1, 1, 12, 0, 0, tzinfo=timezone.utc)
+    await ckpt_store.put(
+        CheckpointRecord(
+            runtime_key="rt",
+            checkpoint_id="ckpt_old_rev",
+            status="rejected",
+            review_note="overfit",
+            reviewed_by="adm",
+            reviewed_at=old_rev_dt,
+            created_at=old_rev_dt - timedelta(hours=1),
+            bundle={"v": 0},
+        )
+    )
+    for i in range(205):
+        await ckpt_store.put(
+            CheckpointRecord(
+                runtime_key="rt",
+                checkpoint_id=f"ckpt_draft_{i:03d}",
+                status="draft",
+                created_at=old_rev_dt + timedelta(minutes=i + 1),
+                bundle={"v": i + 1},
+            )
+        )
+    r_reviews = client.get("/internal/evolve/reviews", params={"runtimeKey": "rt"}, headers=wrk)
+    assert r_reviews.status_code == 200
+    assert [item["checkpointId"] for item in r_reviews.json()] == ["ckpt_old_rev"]
+    # +08:00 等价于 2025-01-01T11:30:00Z，早于 old_rev_dt，应返回
+    r_rev_tz = client.get(
+        "/internal/evolve/reviews",
+        params={"runtimeKey": "rt", "since": "2025-01-01T19:30:00+08:00"},
+        headers=wrk,
+    )
+    assert r_rev_tz.status_code == 200 and len(r_rev_tz.json()) == 1
+
+    # P1-07：嵌套 gate_verdict.passed=False / gateVerdict.passed=False 直接 approve 必须 409
+    for cid, summary in (
+        ("ckpt_nested_snake", {"diag": {"pass_rate": 0.1}, "gate_verdict": {"passed": False}}),
+        ("ckpt_nested_camel", {"gateVerdict": {"passed": False}}),
+    ):
+        await ckpt_store.put(CheckpointRecord(runtime_key="rt", checkpoint_id=cid, eval_summary=summary, bundle={}))
+        r_blk = client.post(f"/checkpoints/{cid}/review", json={"decision": "approve"}, headers=adm)
+        assert r_blk.status_code == 409 and r_blk.json()["detail"]["code"] == "CHECKPOINT_GATE_FAILED"
+
+    # P2-6：dict actor 提取 username 而非 str(dict)，且强制覆盖 body.reviewedBy
+    r_rev_dict = client.post(
+        "/checkpoints/ckpt_nested_snake/review",
+        json={"decision": "reject", "reason": "bad gate", "reviewedBy": "spoofed"},
+        headers=adm,
+    )
+    assert r_rev_dict.status_code == 200 and r_rev_dict.json()["reviewedBy"] == "dict_admin"
+
+    # P1-08：PUT /routing 拒绝激活 rejected/draft 主指针与灰度目标
+    await ckpt_store.put(CheckpointRecord(runtime_key="rt", checkpoint_id="ckpt_ok", status="approved", bundle={}))
+    for bad_target in ("ckpt_nested_snake", "ckpt_draft_001"):
+        r_bad_rt = client.put("/routing", json={"activeCheckpointId": bad_target}, headers=adm)
+        assert r_bad_rt.status_code == 409
+    r_bad_canary = client.put(
+        "/routing",
+        json={
+            "activeCheckpointId": "ckpt_ok",
+            "canaryRules": [{"checkpointId": "ckpt_nested_snake", "percentage": 10}],
+        },
+        headers=adm,
+    )
+    assert r_bad_canary.status_code == 409
+
+    # P1-09：/inspection 大小写不敏感拦截 + 无归档回落分支扫描 eval_report / surface_diff
+    leak_bytes, leak_sha = _pack_archive(tmp_path, "ckpt_upper_leak", prompt="contains EXPECTED_ANSWER here")
+    leak_uri, _ = await storage.put_archive("rt/ckpt_upper_leak.tar.gz", leak_bytes)
+    await ckpt_store.put(
+        CheckpointRecord(
+            runtime_key="rt",
+            checkpoint_id="ckpt_upper_leak",
+            bundle={"system_prompts": {"core": "clean"}},
+            archive_uri=leak_uri,
+            archive_sha256=leak_sha,
+        )
+    )
+    assert client.get("/checkpoints/ckpt_upper_leak/inspection", headers=adm).status_code == 400
+
+    await ckpt_store.put(
+        CheckpointRecord(
+            runtime_key="rt",
+            checkpoint_id="ckpt_fb_eval_leak",
+            eval_summary={"debug": "SK-SECRET-VALUE"},
+            bundle={"system_prompts": {"core": "clean"}},
+        )
+    )
+    assert client.get("/checkpoints/ckpt_fb_eval_leak/inspection", headers=adm).status_code == 400
+
+    # P2-5：无归档分支超大 eval_report 在 maxBytes=1024 下置 truncated=True 且省略 evalReport
+    await ckpt_store.put(
+        CheckpointRecord(
+            runtime_key="rt",
+            checkpoint_id="ckpt_big_eval",
+            eval_summary={"blob": "x" * 20_000},
+            bundle={"system_prompts": {"core": "ok"}},
+        )
+    )
+    r_big = client.get("/checkpoints/ckpt_big_eval/inspection", params={"maxBytes": 1024}, headers=adm)
+    assert r_big.status_code == 200
+    assert r_big.json()["truncated"] is True
+    assert r_big.json()["evalReport"] is None
+
+    # P2-2：无上传载荷时拒绝 ../../etc/passwd 与 http:// 归档 URI
+    for bad_uri in ("../../etc/passwd", "http://evil.example/a.tar.gz"):
+        bad_bundle = {"v": bad_uri}
+        r_uri = client.post(
+            "/internal/evolve/checkpoints",
+            json={
+                "runtimeKey": "rt",
+                "checkpointId": "ckpt_bad_uri",
+                "bundle": bad_bundle,
+                "contentSha256": compute_bundle_sha256(bad_bundle),
+                "archiveUri": bad_uri,
+            },
+            headers=wrk,
+        )
+        assert r_uri.status_code == 403
+
+    # P2-1：超大 JSON 请求体预检限长返回 413
+    oversized_body = json.dumps({"pad": "a" * (2 * 1024 * 1024)})
+    r_huge = client.post(
+        "/internal/evolve/checkpoints",
+        content=oversized_body,
+        headers={**wrk, "Content-Type": "application/json"},
+    )
+    assert r_huge.status_code == 413
