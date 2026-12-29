@@ -2,6 +2,14 @@
 
 所有重要变更都将记录在本文件中。格式遵循 Keep a Changelog。
 
+## [1.3.0-rc.1] - 2026-12-29
+
+### 新增与安全加固
+- **无表 Checkpoint 端口与存储套件**：新增 `checkpoint_ports.py`、`checkpoint_stores.py`（`CheckpointLeaseCache`、`StaticDirectoryCheckpointStore`、`InMemory*`、`DefaultCheckpointResolver`）与 `checkpoint_archive.py`（固定 6 项确定性 `.tar.gz` 归档与 TarSlip 防御）；全链路贯通 Pin-on-Ingress 与 `testing.py` 契约校验。
+- **可选 FastAPI 管理路由**：默认关闭（`include_evolve_admin=False`），开启时强制校验 `admin_auth_dependency` 并挂载 5 个 Checkpoint/Evolve 管理与下载端点。
+- **R08 红队加固**：禁止非超管通过 `body.runtimeKey` 越权切运行时（HTTP 403）；HITL 空正文暂停强制持久化 `pinnedCheckpoint` 并强校验 SHA-256（新增 `CheckpointIntegrityError` HTTP 409）；对齐 `CanaryRoutingRule` Pydantic 契约；剥离并强制覆盖 `body.metadata` 伪造溯源三键；`CheckpointArchiver` 加装 `_BoundedRawStream`、流式迭代、PAX 头上限、原子解包与硬链接拒收；管理端点优先取 `admin_actor`；`asyncio.to_thread` 卸荷 `verify()`。
+- 全 3 包与内部依赖锁步升版至 `1.3.0rc1`（`>=1.3.0rc1,<2.0`），严守零 `getattr` 门禁。
+
 ## [1.2.0] - 2026-12-21
 
 ### 正式版切正说明（GA）

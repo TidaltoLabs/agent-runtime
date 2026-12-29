@@ -26,7 +26,7 @@ from tidaltolabs.agent_runtime_fastapi.schemas import (
     UpdateRoutingBody,
 )
 
-__version__ = "1.2.0"
+__version__ = "1.3.0rc1"
 
 __all__ = [
     "__version__",

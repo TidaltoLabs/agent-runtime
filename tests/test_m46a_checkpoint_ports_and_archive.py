@@ -296,7 +296,7 @@ async def test_resolver_auth_canary_and_fallback() -> None:
         RuntimeRoutingPolicy(
             runtime_key="rt",
             active_checkpoint_id="c1",
-            canary_rules=[{"checkpointId": "c2", "userIds": ["vip"]}],
+            canary_rules=[CanaryRoutingRule.model_validate({"checkpointId": "c2", "userIds": ["vip"]})],
         )
     )
     resolver = DefaultCheckpointResolver(store)

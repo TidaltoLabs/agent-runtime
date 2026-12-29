@@ -308,11 +308,11 @@ def extract_snapshot_provenance(snap: TurnSnapshot, telem: Mapping[str, Any]) ->
         if attr_name in fields:
             try:
                 if attr_name == "runtime_key":
-                    val = snap.runtime_key  # type: ignore[attr-defined]
+                    val = snap.runtime_key
                 elif attr_name == "checkpoint_id":
-                    val = snap.checkpoint_id  # type: ignore[attr-defined]
+                    val = snap.checkpoint_id
                 else:
-                    val = snap.checkpoint_sha  # type: ignore[attr-defined]
+                    val = snap.checkpoint_sha
             except AttributeError:
                 val = None
         if val is None:
