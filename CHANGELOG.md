@@ -2,6 +2,23 @@
 
 所有重要变更都将记录在本文件中。格式遵循 Keep a Changelog。
 
+## [1.3.0] - 2026-12-29
+
+### 正式版切正说明（GA）
+- 基于 `v1.3.0-rc.2` 与 GA 前 R1–R6 六项零破坏修瑕（`feat/v1.3-ga-polish @ 33009f1`），全 3 包及内部/跨仓依赖锁步切正发布正式版 **`1.3.0`**（纯稳定版依赖 `>=1.3.0,<2.0`，无预发布引用）。
+
+### v1.3.0 核心能力与安全加固汇总
+- **无表 Checkpoint 套件与 Pin 校验**：提供 `checkpoint_ports.py`、`checkpoint_stores.py`（`CheckpointLeaseCache`、`StaticDirectoryCheckpointStore`、`InMemory*`、`DefaultCheckpointResolver`）、`checkpoint_archive.py`（确定性 6 项 `.tar.gz` 归档与 TarSlip 防御）及公开模块 `checkpoint_pinning.py`；全链路贯通 Pin-on-Ingress 与 `verify_pinned_checkpoint`（含 HITL 空正文恢复强校验与 HTTP 409）。
+- **`CheckpointArchiveStorage` 与对象存储适配**：新增 `checkpoint_archive_storage.py`（`LocalFsCheckpointArchiveStorage`、`ObjectStorageCheckpointArchiveAdapter`），流式 SHA-256 校验与防路径穿越/symlink 保护；R6 为 `open_archive_stream` 协议及双适配器补齐可选 `max_bytes` 流式前置字节上限并在 `resolve_archive_bytes_and_verify` 中透传且兼容无该参数自定义实现。
+- **独立管理与 Worker 路由**：`agent-runtime-fastapi` 提供零 Coordinator 依赖的 `evolve_admin_handlers.py`、强鉴权 `evolve_worker_handlers.py`、`evolve_schemas.py` 与 `create_evolve_admin_router` / `create_evolve_worker_router`（兼容主路由 `include_evolve_admin=False` 默认关闭）；保留审批/路由/终态门禁、大小写不敏感泄密扫描、请求体限长（413）及 `overfit_suspected` / `eval_summary` / `timestamp` 持久化。
+- **SQLAlchemy 3 表适配器**：`agent-runtime-sqlalchemy` 提供独立 `MetaData` 的 `checkpoint_tables.py`、`MappedSqlCheckpointStore`、`MappedSqlEvolveRunStore` 与默认薄封装；支持 `set_routing` 首次写入 `begin_nested()` + `IntegrityError` 并发回退。
+- **R1–R6 GA 前修瑕**：
+  - `evolve_routers` 新增 `_attach_pagination_headers`，确保 `response_wrapper` 返回 `Response`/`JSONResponse` 时仍保留 `X-Total-Count` 与 `X-Has-More` 分页响应头。
+  - 抽离 `_evolve_inspection_helpers.py`，扩展 `_extract_bundle_surface_map` 覆盖 `guardrails`、`skills`、`lexicon_overlay`、`hook_configs`、`safety_budgets`、`policy_overrides` 等全部声明式顶级段（含大小写变体）生成 `surfaceDiff`。
+  - 审阅人显示名服务端提取：新增零 `getattr` 的 `_extract_actor_display_name` 与 `admin_display_name_extractor`，`review_checkpoint` 优先采用服务端显示名（缺失回退 `body.reviewed_by_name`）。
+  - 旧 `handlers.py` 的 `list_checkpoints` 探测形参下推 `app_version`（无形参老 Store 回退内存过滤），`_verify_pinned_ref` 复用 `resolver.verify_pinned_checkpoint`。
+  - `default_is_superadmin` 补齐裸 `Mapping` 与对象顶层/`principal` 对称性；`DefaultCheckpointResolver` 新增可选 `role_extractor` 并归一化小写角色集合。
+
 ## [1.3.0-rc.2] - 2026-12-29
 
 ### 新增

@@ -239,7 +239,8 @@ async def test_r6_open_archive_stream_max_bytes_enforcement(tmp_path: Path) -> N
             del uri_or_key
             return True
 
-    data, _ = await resolve_archive_bytes_and_verify(_LegacyArchiveStorage(), "mem://a", max_bytes=16)
+    # 故意传入无 max_bytes 形参的旧实现以验证运行时平滑兜底
+    data, _ = await resolve_archive_bytes_and_verify(_LegacyArchiveStorage(), "mem://a", max_bytes=16)  # type: ignore[arg-type]
     assert data == b"hello"
     with pytest.raises(CheckpointArchiveError):
-        await resolve_archive_bytes_and_verify(_LegacyArchiveStorage(), "mem://a", max_bytes=4)
+        await resolve_archive_bytes_and_verify(_LegacyArchiveStorage(), "mem://a", max_bytes=4)  # type: ignore[arg-type]
