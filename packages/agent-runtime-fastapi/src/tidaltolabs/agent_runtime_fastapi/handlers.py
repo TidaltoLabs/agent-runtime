@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import inspect
 import uuid
 from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import Any
-from urllib.parse import quote
+from urllib.parse import quote, unquote, urlsplit
 
 from fastapi.responses import StreamingResponse
 from tidaltolabs.agent_core import ModeAccessError
@@ -51,7 +52,6 @@ from tidaltolabs.agent_runtime_fastapi._helpers import (
     validate_stateless_history_port,
 )
 from tidaltolabs.agent_runtime_fastapi.schemas import (
-    RESERVED_METADATA_KEYS_FOLDED,
     ActiveRunResponse,
     CancelResponse,
     CapabilitiesResponse,
@@ -67,6 +67,7 @@ from tidaltolabs.agent_runtime_fastapi.schemas import (
     StartTurnResponse,
     UpdateConversationBody,
     UpdateRoutingBody,
+    is_reserved_metadata_key,
 )
 
 
@@ -206,7 +207,7 @@ class AgentRuntimeHandlers:
         safe_metadata = {
             k: v
             for k, v in (body.metadata or {}).items()
-            if not (isinstance(k, str) and k.casefold() in RESERVED_METADATA_KEYS_FOLDED)
+            if not is_reserved_metadata_key(k)
         }
         return await coord.start_turn(
             conversation_uid=cid,
@@ -602,12 +603,34 @@ class AgentRuntimeHandlers:
         return validate_runtime_key(eff)
 
     def _resolve_safe_archive_path(self, archive_uri: str) -> Path:
-        raw = archive_uri[7:] if archive_uri.startswith("file://") else archive_uri
+        if not archive_uri or "\x00" in archive_uri:
+            raise http_error(400, "INVALID_ARCHIVE_URI", "归档包 URI 非法。")
+        parsed = urlsplit(archive_uri)
+        if parsed.scheme and parsed.scheme.lower() != "file":
+            raise CheckpointAccessError(f"不支持的归档 URI scheme: {parsed.scheme!r}")
+        if parsed.scheme.lower() == "file":
+            if parsed.netloc and parsed.netloc.lower() != "localhost":
+                raise CheckpointAccessError("禁止使用远程主机 file:// 归档 URI。")
+            raw = unquote(parsed.path)
+        else:
+            raw = archive_uri
         if not raw or "\x00" in raw:
             raise http_error(400, "INVALID_ARCHIVE_URI", "归档包 URI 非法。")
         candidate = Path(raw)
         if candidate.is_symlink():
             raise CheckpointAccessError("禁止下载符号链接归档包。")
+        cur = candidate.parent
+        while True:
+            if cur.parent == cur:
+                break
+            if self.archive_base_dir is not None:
+                if cur.resolve() == self.archive_base_dir:
+                    break
+                if cur.is_symlink():
+                    raise CheckpointAccessError("禁止下载包含符号链接父目录的归档包。")
+            elif len(cur.parts) > 2 and cur.is_symlink():
+                raise CheckpointAccessError("禁止下载包含符号链接父目录的归档包。")
+            cur = cur.parent
         resolved = candidate.resolve()
         if self.archive_base_dir is not None:
             try:
@@ -663,7 +686,7 @@ class AgentRuntimeHandlers:
             if not rec.archive_uri:
                 raise http_error(404, "ARCHIVE_NOT_FOUND", f"Checkpoint {cid} 未关联可下载归档包。")
             archive_path = self._resolve_safe_archive_path(rec.archive_uri)
-            verify_res = self.checkpoint_archiver.verify(archive_path)
+            verify_res = await asyncio.to_thread(self.checkpoint_archiver.verify, archive_path)
             filename = f"ckpt_{rk}_{cid}.tar.gz"
             encoded_name = quote(filename, safe="")
             file_size = archive_path.stat().st_size
@@ -701,7 +724,7 @@ class AgentRuntimeHandlers:
             rk = self._default_runtime_key(body.runtime_key)
             ts = validate_tenant_scope(body.tenant_scope)
             next_status: CheckpointStatus = "active" if body.decision == "approve" else "rejected"
-            reviewer = body.reviewed_by or admin_actor
+            reviewer = admin_actor or body.reviewed_by
             updated = await store.update_review(
                 rk,
                 cid,
@@ -757,7 +780,7 @@ class AgentRuntimeHandlers:
                 tenant_scope=ts,
                 active_checkpoint_id=cid,
                 canary_rules=list(body.canary_rules),
-                updated_by=body.updated_by or admin_actor,
+                updated_by=admin_actor or body.updated_by,
             )
             return await store.set_routing(policy)
 

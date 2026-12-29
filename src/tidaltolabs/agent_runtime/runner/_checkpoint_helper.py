@@ -5,7 +5,6 @@
 
 from __future__ import annotations
 
-import contextlib
 import logging
 from collections import OrderedDict
 from collections.abc import Mapping
@@ -19,12 +18,20 @@ from tidaltolabs.agent_protocol import (
 )
 
 from tidaltolabs.agent_runtime.checkpoint_ports import (
+    BUILTIN_FALLBACK_CHECKPOINT_ID,
     CheckpointResolver,
     PinnedCheckpointRef,
+    default_is_superadmin,
     validate_checkpoint_id,
     validate_runtime_key,
 )
 from tidaltolabs.agent_runtime.checkpoint_stores import CheckpointLeaseCache
+from tidaltolabs.agent_runtime.errors import (
+    CheckpointAccessError,
+    CheckpointIntegrityError,
+    CheckpointNotFoundError,
+    RuntimeErrorBase,
+)
 from tidaltolabs.agent_runtime.ports import TurnHistoryPort
 
 logger = logging.getLogger(__name__)
@@ -64,6 +71,61 @@ def extract_resolver_cache(resolver: CheckpointResolver | None) -> Any:
         return None
 
 
+def _is_superadmin_for_resolver(resolver: CheckpointResolver, ctx: Any) -> bool:
+    """优先使用解析器自定义 `_is_superadmin`，缺失时回落 `default_is_superadmin`（零 getattr）。"""
+    try:
+        check_fn = resolver._is_superadmin  # type: ignore[attr-defined]
+    except AttributeError:
+        return default_is_superadmin(ctx)
+    if callable(check_fn):
+        return bool(check_fn(ctx))
+    return default_is_superadmin(ctx)
+
+
+async def _verify_pinned_ref(
+    store: Any,
+    ref: PinnedCheckpointRef,
+    *,
+    tenant_scope: str,
+) -> PinnedCheckpointRef:
+    """校验非 `builtin_fallback` 锁定引用在存储中仍存在且 SHA-256 一致（严禁吞错或静默降级）。"""
+    is_fb = ref.is_fallback or ref.checkpoint_id == BUILTIN_FALLBACK_CHECKPOINT_ID
+    if is_fb or store is None:
+        if is_fb == ref.is_fallback and ref.tenant_scope == tenant_scope:
+            return ref
+        return PinnedCheckpointRef(
+            runtime_key=ref.runtime_key,
+            checkpoint_id=ref.checkpoint_id,
+            checkpoint_sha=ref.checkpoint_sha,
+            tenant_scope=tenant_scope,
+            source=ref.source,
+            record=ref.record,
+            is_fallback=is_fb,
+        )
+    rec = await store.get(ref.runtime_key, ref.checkpoint_id, tenant_scope=tenant_scope)
+    if rec is None:
+        raise CheckpointNotFoundError(
+            f"HITL 暂停轮次锁定的 Checkpoint {ref.checkpoint_id} 不存在。",
+            runtime_key=ref.runtime_key,
+            checkpoint_id=ref.checkpoint_id,
+        )
+    if rec.content_sha256 != ref.checkpoint_sha:
+        raise CheckpointIntegrityError(
+            f"HITL 暂停轮次锁定的 Checkpoint {ref.checkpoint_id} SHA-256 校验不一致。",
+            runtime_key=ref.runtime_key,
+            checkpoint_id=ref.checkpoint_id,
+        )
+    return PinnedCheckpointRef(
+        runtime_key=ref.runtime_key,
+        checkpoint_id=ref.checkpoint_id,
+        checkpoint_sha=ref.checkpoint_sha,
+        tenant_scope=tenant_scope,
+        source=ref.source,
+        record=rec,
+        is_fallback=False,
+    )
+
+
 async def find_paused_checkpoint_pin(
     *,
     history: TurnHistoryPort | None,
@@ -75,24 +137,29 @@ async def find_paused_checkpoint_pin(
     fallback_runtime_key: str,
     tenant_scope: str,
 ) -> PinnedCheckpointRef | None:
-    """HITL 恢复时优先查进程内 LRU 缓存与持久化助手消息，锁定原暂停轮次 Checkpoint。"""
+    """HITL 恢复时先执行属主校验，再查 LRU 缓存与持久化暂停消息并严格核验存在性与 SHA-256。"""
+    recent: list[Any] = []
+    if history is not None:
+        try:
+            recent = list(await history.get_recent_messages(conversation_uid, limit=20, user_id=user_id))
+        except (RuntimeErrorBase, PermissionError):
+            raise
+        except Exception:
+            logger.warning(
+                "HITL 恢复读取历史消息以锁定 Checkpoint 失败 conversation_uid=%s",
+                conversation_uid,
+                exc_info=True,
+            )
+            return None
+
+    store = extract_resolver_store(resolver)
     if request_id:
         cached_pin = hitl_pins.get((conversation_uid, request_id))
         if cached_pin is not None:
-            return cached_pin
-    if history is None:
-        return None
-    try:
-        recent = await history.get_recent_messages(conversation_uid, limit=20, user_id=user_id)
-    except Exception:
-        logger.warning(
-            "HITL 恢复读取历史消息以锁定 Checkpoint 失败 conversation_uid=%s",
-            conversation_uid,
-            exc_info=True,
-        )
+            return await _verify_pinned_ref(store, cached_pin, tenant_scope=cached_pin.tenant_scope)
+    if not recent:
         return None
 
-    store = extract_resolver_store(resolver)
     for msg in reversed(recent):
         if msg.role != "assistant":
             continue
@@ -106,11 +173,14 @@ async def find_paused_checkpoint_pin(
             and pending is not None
             and str(pending.get("requestId") or pending.get("request_id") or "") == request_id
         )
-        is_paused = (
-            matches_req
-            or str(snap.get("status") or "") == "awaiting_hitl"
-            or str(snap.get("phase") or "") == "parked_hitl"
-        )
+        if request_id:
+            is_paused = matches_req
+        else:
+            is_paused = (
+                str(snap.get("status") or "") == "awaiting_hitl"
+                or str(snap.get("phase") or "") == "parked_hitl"
+                or pending is not None
+            )
         if not is_paused:
             continue
         raw_pin = meta.get("pinnedCheckpoint")
@@ -121,21 +191,28 @@ async def find_paused_checkpoint_pin(
         cid = pin_meta.get("checkpointId") or snap.get("checkpointId") or telem.get("checkpointId")
         sha = pin_meta.get("checkpointSha") or snap.get("checkpointSha") or telem.get("checkpointSha")
         if isinstance(cid, str) and cid and isinstance(sha, str) and sha:
-            eff_rk = str(rk) if isinstance(rk, str) and rk else fallback_runtime_key
-            norm_cid = validate_checkpoint_id(cid)
-            rec = None
-            if store is not None:
-                with contextlib.suppress(Exception):
-                    rec = await store.get(eff_rk, norm_cid, tenant_scope=tenant_scope)
-            return PinnedCheckpointRef(
+            try:
+                eff_rk = (
+                    validate_runtime_key(rk)
+                    if isinstance(rk, str) and rk
+                    else validate_runtime_key(fallback_runtime_key)
+                )
+                norm_cid = validate_checkpoint_id(cid)
+            except ValueError as exc:
+                raise CheckpointIntegrityError(
+                    f"持久化 HITL Checkpoint 标识非法: {exc}",
+                    runtime_key=fallback_runtime_key,
+                ) from exc
+            ref = PinnedCheckpointRef(
                 runtime_key=eff_rk,
                 checkpoint_id=norm_cid,
                 checkpoint_sha=sha,
                 tenant_scope=tenant_scope,
                 source="pinned_resume",
-                record=rec,
-                is_fallback=norm_cid == "builtin_fallback",
+                record=None,
+                is_fallback=norm_cid == BUILTIN_FALLBACK_CHECKPOINT_ID,
             )
+            return await _verify_pinned_ref(store, ref, tenant_scope=tenant_scope)
     return None
 
 
@@ -268,7 +345,8 @@ async def resolve_checkpoint_for_turn(
         return pinned_checkpoint
     if resolver is None:
         return None
-    eff_rk = validate_runtime_key(runtime_key or default_runtime_key or mode)
+    base_rk = validate_runtime_key(default_runtime_key or mode)
+    eff_rk = validate_runtime_key(runtime_key) if runtime_key is not None else base_rk
     eff_ts = tenant_scope or default_tenant_scope
     ctx = {
         "user_id": user_id,
@@ -277,8 +355,12 @@ async def resolve_checkpoint_for_turn(
         "principal": principal,
         "conversation_uid": conversation_uid,
     }
-    if explicit_checkpoint_id is not None:
-        return await resolver.resolve(eff_rk, ctx, explicit_id=explicit_checkpoint_id, tenant_scope=eff_ts)
+    if runtime_key is not None and eff_rk != base_rk and not _is_superadmin_for_resolver(resolver, ctx):
+        raise CheckpointAccessError(
+            "普通用户禁止切换目标 runtime_key。",
+            runtime_key=eff_rk,
+        )
+    resumed_pin: PinnedCheckpointRef | None = None
     if hitl_resolution is not None:
         resumed_pin = await find_paused_checkpoint_pin(
             history=history,
@@ -290,8 +372,24 @@ async def resolve_checkpoint_for_turn(
             fallback_runtime_key=eff_rk,
             tenant_scope=eff_ts,
         )
+    if explicit_checkpoint_id is not None:
         if resumed_pin is not None:
+            if not _is_superadmin_for_resolver(resolver, ctx):
+                raise CheckpointAccessError(
+                    "普通用户禁止显式指定 checkpoint_id 覆盖运行时版本。",
+                    runtime_key=eff_rk,
+                )
+            norm_explicit = validate_checkpoint_id(explicit_checkpoint_id)
+            if norm_explicit != resumed_pin.checkpoint_id:
+                raise CheckpointAccessError(
+                    "HITL 恢复期间禁止切换 Checkpoint 版本。",
+                    runtime_key=eff_rk,
+                    checkpoint_id=norm_explicit,
+                )
             return resumed_pin
+        return await resolver.resolve(eff_rk, ctx, explicit_id=explicit_checkpoint_id, tenant_scope=eff_ts)
+    if resumed_pin is not None:
+        return resumed_pin
     return await resolver.resolve(eff_rk, ctx, explicit_id=None, tenant_scope=eff_ts)
 
 

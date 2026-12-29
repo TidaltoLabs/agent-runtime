@@ -8,7 +8,6 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import hashlib
 import json
 import logging
 import threading
@@ -31,6 +30,8 @@ from tidaltolabs.agent_runtime.checkpoint_ports import (
     EvolveStage,
     PinnedCheckpointRef,
     RuntimeRoutingPolicy,
+    extract_user_roles,
+    match_canary_rule,
     validate_checkpoint_id,
     validate_runtime_key,
     validate_safe_identifier,
@@ -638,19 +639,6 @@ def _extract_user_id(ctx: Any) -> str:
         return ""
 
 
-def _match_canary_rule(rule: Mapping[str, Any], *, user_id: str, is_superadmin: bool) -> bool:
-    if bool(rule.get("superadminOnly") or rule.get("superadmin_only")) and is_superadmin:
-        return True
-    raw_users = rule.get("userIds") if "userIds" in rule else rule.get("user_ids")
-    if isinstance(raw_users, (list, tuple, set, frozenset)) and user_id and user_id in {str(u) for u in raw_users}:
-        return True
-    raw_pct = rule.get("percent")
-    if isinstance(raw_pct, int) and not isinstance(raw_pct, bool) and raw_pct > 0 and user_id:
-        bucket = int(hashlib.sha256(user_id.encode("utf-8")).hexdigest()[:8], 16) % 100
-        return bucket < min(100, raw_pct)
-    return False
-
-
 class DefaultCheckpointResolver:
     """默认 `CheckpointResolver` 实现：支持超管显式覆盖鉴权、灰度分流、租约缓存与故障回落。"""
 
@@ -698,13 +686,12 @@ class DefaultCheckpointResolver:
         is_admin = bool(self._is_superadmin(ctx))
 
         if explicit_id is not None:
-            norm_explicit = validate_checkpoint_id(explicit_id)
             if not is_admin:
                 raise CheckpointAccessError(
                     "普通用户禁止显式指定 checkpoint_id 覆盖运行时版本。",
                     runtime_key=rk,
-                    checkpoint_id=norm_explicit,
                 )
+            norm_explicit = validate_checkpoint_id(explicit_id)
             try:
                 rec = await self.store.get(rk, norm_explicit, tenant_scope=ts)
             except CheckpointAccessError:
@@ -745,14 +732,10 @@ class DefaultCheckpointResolver:
             target_id = policy.active_checkpoint_id
             source: Literal["canary", "active"] = "active"
             user_id = _extract_user_id(ctx)
+            user_roles = extract_user_roles(ctx)
             for rule in policy.canary_rules:
-                if not isinstance(rule, Mapping):
-                    continue
-                cand_id = rule.get("checkpointId") or rule.get("checkpoint_id")
-                if not isinstance(cand_id, str) or not cand_id:
-                    continue
-                if _match_canary_rule(rule, user_id=user_id, is_superadmin=is_admin):
-                    target_id = validate_checkpoint_id(cand_id)
+                if match_canary_rule(rule, user_id=user_id, is_superadmin=is_admin, user_roles=user_roles):
+                    target_id = validate_checkpoint_id(rule.checkpoint_id)
                     source = "canary"
                     break
             rec = await self.store.get(rk, target_id, tenant_scope=ts)

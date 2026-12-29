@@ -270,3 +270,158 @@ async def test_evolve_admin_routes_auth_download_review_and_routing(tmp_path: Pa
     run_id = r_admin_override.json()["runId"]
     meta = await coord.get_run_meta(run_id)
     assert meta is not None and meta.metadata["checkpointId"] == "ckpt_2"
+
+
+@pytest.mark.asyncio
+async def test_r08_fastapi_security_and_canary_contracts(tmp_path: Path) -> None:
+    """R08 FastAPI 回归：跨 runtimeKey 403、元数据伪造拦截、操作人防伪造、scheme/软链拒收与灰度契约。"""
+    src = tmp_path / "ckpt_src"
+    (src / "surface").mkdir(parents=True)
+    (src / "patches").mkdir(parents=True)
+    (src / "manifest.json").write_text(json.dumps({"checkpointId": "ckpt_1"}), encoding="utf-8")
+    (src / "surface" / "prompt.md").write_text("prompt v1", encoding="utf-8")
+    (src / "eval_report.json").write_text(json.dumps({"diagScore": 0.9}), encoding="utf-8")
+    (src / "EVIDENCE.md").write_text("# evidence", encoding="utf-8")
+
+    archiver = CheckpointArchiver()
+    base_dir = tmp_path / "archives"
+    real_dir = base_dir / "real"
+    real_dir.mkdir(parents=True)
+    real_archive = real_dir / "a.tar.gz"
+    archiver.pack(src, real_archive)
+    symlink_parent = base_dir / "sym_parent"
+    symlink_parent.symlink_to(real_dir)
+
+    ckpt_store = InMemoryCheckpointStore()
+    c1 = CheckpointRecord(
+        runtime_key="demo-rt",
+        checkpoint_id="ckpt_1",
+        status="active",
+        bundle={"v": 1},
+        archive_uri="http://evil.example.com/a.tar.gz",
+    )
+    c_sym = CheckpointRecord(
+        runtime_key="demo-rt",
+        checkpoint_id="ckpt_sym",
+        status="active",
+        bundle={"v": 2},
+        archive_uri=str(symlink_parent / "a.tar.gz"),
+    )
+    c_other = CheckpointRecord(
+        runtime_key="other-rt",
+        checkpoint_id="ckpt_other",
+        status="active",
+        bundle={"v": 3},
+    )
+    await ckpt_store.put(c1)
+    await ckpt_store.put(c_sym)
+    await ckpt_store.put(c_other)
+    await ckpt_store.set_routing(RuntimeRoutingPolicy(runtime_key="demo-rt", active_checkpoint_id="ckpt_1"))
+    await ckpt_store.set_routing(RuntimeRoutingPolicy(runtime_key="other-rt", active_checkpoint_id="ckpt_other"))
+
+    coord = _build_coordinator(ckpt_store=ckpt_store)
+    app = FastAPI()
+    app.include_router(
+        create_fastapi_router(
+            coord,
+            auth_dependency=Depends(_user_dep),
+            checkpoint_store=ckpt_store,
+            checkpoint_archiver=archiver,
+            admin_auth_dependency=Depends(_admin_dep),
+            archive_base_dir=base_dir,
+            include_evolve_admin=True,
+        )
+    )
+    client = TestClient(app)
+    admin_headers = {"X-Admin-Token": "valid-admin-token"}
+
+    # P1-04：普通用户跨 runtimeKey 必须 403，超管放行
+    r_rk_user = client.post(
+        "/runs",
+        json={"message": "hi", "runtimeKey": "other-rt"},
+        headers={"X-User-Role": "user", "X-User-Id": "u1"},
+    )
+    assert r_rk_user.status_code == 403
+    assert r_rk_user.json()["detail"]["code"] == "CHECKPOINT_ACCESS_DENIED"
+
+    r_rk_admin = client.post(
+        "/runs",
+        json={"message": "hi", "runtimeKey": "other-rt"},
+        headers={"X-User-Role": "superadmin", "X-User-Id": "admin1"},
+    )
+    assert r_rk_admin.status_code == 200
+    other_meta = await coord.get_run_meta(r_rk_admin.json()["runId"])
+    assert other_meta is not None and other_meta.metadata["runtimeKey"] == "other-rt"
+
+    # P1-07：body.metadata 伪造溯源三元组被 HTTP 入口拒绝（422）
+    for bad_key in ("runtimeKey", "runtime_key", "checkpointId", "checkpoint_sha", "pinnedCheckpoint"):
+        r_meta = client.post(
+            "/runs",
+            json={"message": "hi", "metadata": {bad_key: "spoof"}},
+            headers={"X-User-Role": "user", "X-User-Id": "u1"},
+        )
+        assert r_meta.status_code == 422, f"metadata.{bad_key} 必须被拒绝"
+
+    # P2-1：审阅与路由切换强制以已鉴权 admin_actor 为准，忽略 body 中伪造操作人
+    r_rev = client.post(
+        "/checkpoints/ckpt_1/review",
+        json={"decision": "approve", "runtimeKey": "demo-rt", "reviewedBy": "fake_boss"},
+        headers=admin_headers,
+    )
+    assert r_rev.status_code == 200
+    assert r_rev.json()["reviewedBy"] == "superadmin"
+
+    # P1-06：CanaryRoutingRule 新旧字段契约 + P2-1 updatedBy 防伪造
+    r_rt_new = client.put(
+        "/routing",
+        json={
+            "runtimeKey": "demo-rt",
+            "activeCheckpointId": "ckpt_1",
+            "updatedBy": "fake_boss",
+            "canaryRules": [
+                {
+                    "checkpointId": "ckpt_1",
+                    "percentage": 20,
+                    "allowUsers": ["vip"],
+                    "allowRoles": ["beta"],
+                    "superadminOnly": True,
+                }
+            ],
+        },
+        headers=admin_headers,
+    )
+    assert r_rt_new.status_code == 200
+    assert r_rt_new.json()["updatedBy"] == "superadmin"
+    assert r_rt_new.json()["canaryRules"][0]["percentage"] == 20
+
+    r_rt_old = client.put(
+        "/routing",
+        json={
+            "runtimeKey": "demo-rt",
+            "activeCheckpointId": "ckpt_1",
+            "canaryRules": [{"checkpointId": "ckpt_1", "percent": 15, "userIds": ["old_vip"]}],
+        },
+        headers=admin_headers,
+    )
+    assert r_rt_old.status_code == 200
+    assert r_rt_old.json()["canaryRules"][0]["percentage"] == 15
+    assert r_rt_old.json()["canaryRules"][0]["allowUsers"] == ["old_vip"]
+
+    r_rt_bad = client.put(
+        "/routing",
+        json={
+            "runtimeKey": "demo-rt",
+            "activeCheckpointId": "ckpt_1",
+            "canaryRules": [{"checkpointId": "ckpt_1", "badKey": 1}],
+        },
+        headers=admin_headers,
+    )
+    assert r_rt_bad.status_code == 422
+
+    # P2-2：非 file:// scheme 与父目录 symlink 归档必须被拦截（403）
+    r_http_uri = client.get("/checkpoints/ckpt_1/download", params={"runtimeKey": "demo-rt"}, headers=admin_headers)
+    assert r_http_uri.status_code == 403
+    r_sym_parent = client.get(
+        "/checkpoints/ckpt_sym/download", params={"runtimeKey": "demo-rt"}, headers=admin_headers
+    )
+    assert r_sym_parent.status_code == 403

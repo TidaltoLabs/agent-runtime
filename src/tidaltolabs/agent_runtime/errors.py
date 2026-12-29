@@ -159,6 +159,21 @@ class CheckpointConflictError(RuntimeErrorBase):
         self.checkpoint_id = checkpoint_id
 
 
+class CheckpointIntegrityError(RuntimeErrorBase):
+    """持久化 Checkpoint 记录完整性校验失败（如 SHA-256 摘要不匹配或标识非法）。"""
+
+    def __init__(
+        self,
+        message: str = "Checkpoint 持久化完整性校验失败。",
+        *,
+        runtime_key: str | None = None,
+        checkpoint_id: str | None = None,
+    ) -> None:
+        super().__init__("CHECKPOINT_INTEGRITY_ERROR", message, status_code=409)
+        self.runtime_key = runtime_key
+        self.checkpoint_id = checkpoint_id
+
+
 class CheckpointArchiveError(RuntimeErrorBase, ValueError):
     """Checkpoint 归档包校验失败（如 TarSlip、符号链接、SHA-256 不一致或敏感内容泄露）。"""
 

@@ -516,9 +516,9 @@ class RunnerExecutionSession:
             or snap.error is not None
         )
         has_new_text = bool(final_text and not self._reused_fallback_reply)
+        has_hitl_pin = self._pinned_checkpoint is not None and (is_hitl_paused or snap.pending_hitl is not None)
         should_persist_empty = bool(
-            self._runner.persist_empty_deliverable_assistant
-            and has_non_text_deliverable
+            ((self._runner.persist_empty_deliverable_assistant and has_non_text_deliverable) or has_hitl_pin)
             and not has_new_text
         )
         should_persist = bool(
@@ -646,7 +646,7 @@ class RunnerExecutionSession:
             ctx.system_prefix_override = self._system_prefix_override
         if self._pinned_checkpoint is not None:
             for k, v in self._pinned_checkpoint.to_metadata_dict().items():
-                ctx.metadata.setdefault(k, v)
+                ctx.metadata[k] = v
         if self._user_on_context_created is not None:
             res = self._user_on_context_created(ctx)
             if inspect.isawaitable(res):

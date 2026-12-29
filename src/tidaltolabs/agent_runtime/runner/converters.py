@@ -231,12 +231,37 @@ async def aclosing_iter(it: Any) -> AsyncIterator[Any]:
                 await res
 
 
+RESERVED_METADATA_KEYS_FOLDED: frozenset[str] = frozenset(
+    {
+        "system_prefix_override",
+        "guard_system_prefix_append",
+        "systemprefixoverride",
+        "guardsystemprefixappend",
+        "runtimekey",
+        "runtime_key",
+        "checkpointid",
+        "checkpoint_id",
+        "checkpointsha",
+        "checkpoint_sha",
+        "pinnedcheckpoint",
+        "pinned_checkpoint",
+    }
+)
+
+
+def is_reserved_metadata_key(key: Any) -> bool:
+    """判断 metadata 键是否命中保留系统/溯源键（casefold 及去下划线归一化）。"""
+    if not isinstance(key, str):
+        return False
+    folded = key.casefold()
+    return folded in RESERVED_METADATA_KEYS_FOLDED or folded.replace("_", "") in RESERVED_METADATA_KEYS_FOLDED
+
+
 def strip_reserved_metadata_keys(raw: Mapping[str, Any] | None) -> dict[str, Any]:
-    """按 casefold 剥离非受信任外部 metadata 中的保留系统前缀键（防提示词劫持）。"""
+    """按 casefold 与去下划线归一化剥离非受信任外部 metadata 中的保留系统与溯源键（防劫持与伪造）。"""
     if not raw:
         return {}
-    folded = {"system_prefix_override", "guard_system_prefix_append"}
-    return {k: v for k, v in raw.items() if not (isinstance(k, str) and k.casefold() in folded)}
+    return {k: v for k, v in raw.items() if not is_reserved_metadata_key(k)}
 
 
 def filter_optional_kwargs(fn: Any, optional_kwargs: dict[str, Any]) -> dict[str, Any]:
@@ -258,10 +283,12 @@ def filter_optional_kwargs(fn: Any, optional_kwargs: dict[str, Any]) -> dict[str
 
 __all__ = [
     "AsyncClosable",
+    "RESERVED_METADATA_KEYS_FOLDED",
     "aclosing_iter",
     "canonical_to_history_dicts",
     "extract_paused_call_id",
     "filter_optional_kwargs",
+    "is_reserved_metadata_key",
     "llm_messages_to_canonical",
     "stringify_principal",
     "strip_reserved_metadata_keys",

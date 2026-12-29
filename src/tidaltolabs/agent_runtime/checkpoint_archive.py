@@ -18,8 +18,10 @@ import io
 import json
 import os
 import re
+import shutil
 import tarfile
 import tempfile
+import zlib
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
@@ -81,6 +83,58 @@ _DEFAULT_LEAK_GLOBS: tuple[str, ...] = (
 _PRIVATE_KEY_RE = re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----")
 _WINDOWS_DRIVE_RE = re.compile(r"^[A-Za-z]:")
 _CHECKSUM_LINE_RE = re.compile(r"^([0-9a-f]{64})  (.+)$")
+_MAX_PAX_HEADER_ENTRIES = 64
+_MAX_PAX_HEADER_BYTES = 16_384
+
+
+class _BoundedRawStream(io.RawIOBase):
+    """对累计解压字节数施加硬上限的流包装器，防御压缩炸弹 / PAX 头 / 尾部零块 DoS。"""
+
+    def __init__(self, inner: Any, *, max_bytes: int) -> None:
+        self._inner = inner
+        self._max_bytes = max_bytes
+        self._total_read = 0
+
+    def readable(self) -> bool:
+        return True
+
+    def read(self, size: int = -1) -> bytes:
+        remaining = self._max_bytes - self._total_read
+        if size is None or size < 0:
+            chunk = self._inner.read(remaining + 1)
+        elif size == 0:
+            return b""
+        else:
+            chunk = self._inner.read(min(size, remaining + 1))
+        if not chunk:
+            return b""
+        chunk_bytes = chunk if isinstance(chunk, bytes) else bytes(chunk)
+        self._total_read += len(chunk_bytes)
+        if self._total_read > self._max_bytes:
+            raise CheckpointArchiveError(f"归档解压流总字节数超过上限 ({self._max_bytes})，疑似压缩炸弹。")
+        return chunk_bytes
+
+    def readinto(self, b: Any) -> int:
+        data = self.read(len(b))
+        n = len(data)
+        b[:n] = data
+        return n
+
+
+def _validate_pax_headers(pax_headers: Mapping[str, Any] | None, *, label: str) -> None:
+    """校验单成员或全局 PAX 扩展头的条目数与总 UTF-8 字节数，防止超大 PAX 头绕过上限。"""
+    if not pax_headers:
+        return
+    if len(pax_headers) > _MAX_PAX_HEADER_ENTRIES:
+        raise CheckpointArchiveError(f"归档 PAX 扩展头条目数超过上限 ({_MAX_PAX_HEADER_ENTRIES}): {label!r}")
+    total_bytes = sum(len(str(k).encode("utf-8")) + len(str(v).encode("utf-8")) for k, v in pax_headers.items())
+    if total_bytes > _MAX_PAX_HEADER_BYTES:
+        raise CheckpointArchiveError(f"归档 PAX 扩展头总字节数超过上限 ({_MAX_PAX_HEADER_BYTES}): {label!r}")
+
+
+def _ancestor_prefixes(norm_path: str) -> list[str]:
+    parts = norm_path.split("/")
+    return ["/".join(parts[:i]) for i in range(1, len(parts))]
 
 
 def _sha256_bytes(data: bytes) -> str:
@@ -116,9 +170,11 @@ def _normalize_member_path(raw_name: str, *, allow_dir: bool) -> str:
 
 
 def _matches_any_glob(rel_path: str, patterns: Sequence[str]) -> str | None:
-    name = PurePosixPath(rel_path).name
+    rel_low = rel_path.lower()
+    name_low = PurePosixPath(rel_path).name.lower()
     for pat in patterns:
-        if fnmatch.fnmatch(rel_path, pat) or fnmatch.fnmatch(name, pat):
+        pat_low = pat.lower()
+        if fnmatch.fnmatchcase(rel_low, pat_low) or fnmatch.fnmatchcase(name_low, pat_low):
             return pat
     return None
 
@@ -246,6 +302,8 @@ class CheckpointArchiver:
                         f_full = cur_path / f_name
                         if f_full.is_symlink() or not f_full.is_file():
                             raise CheckpointArchiveError(f"禁止归档符号链接或特殊文件: {f_full.relative_to(root)}")
+                        if f_full.stat(follow_symlinks=False).st_nlink > 1:
+                            raise CheckpointArchiveError(f"禁止归档硬链接文件: {f_full.relative_to(root)}")
                         rel_f = _normalize_member_path(f_full.relative_to(root).as_posix(), allow_dir=False)
                         data = f_full.read_bytes()
                         total_bytes += len(data)
@@ -256,6 +314,8 @@ class CheckpointArchiver:
             else:
                 if not top_path.is_file():
                     raise CheckpointArchiveError(f"归档项 {top_name!r} 必须为常规文件。")
+                if top_path.stat(follow_symlinks=False).st_nlink > 1:
+                    raise CheckpointArchiveError(f"禁止归档硬链接文件: {top_name}")
                 data = top_path.read_bytes()
                 total_bytes += len(data)
                 if len(data) > self._max_member_bytes or total_bytes > self._max_total_bytes:
@@ -327,45 +387,67 @@ class CheckpointArchiver:
             raise CheckpointArchiveError(f"归档文件不存在或为符号链接: {archive_path}")
 
         seen_paths: set[str] = set()
+        file_paths: set[str] = set()
+        dir_paths: set[str] = set()
         top_levels: set[str] = set()
         dirs: list[str] = []
         file_bytes: dict[str, bytes] = {}
         total_bytes = 0
         member_count = 0
+        max_stream_bytes = self._max_total_bytes + self._max_members * 8192 + 1_048_576
 
         try:
-            with tarfile.open(archive_path, mode="r:gz") as tf:
-                for member in tf.getmembers():
-                    member_count += 1
-                    if member_count > self._max_members:
-                        raise CheckpointArchiveError("归档成员数量超过上限。")
-                    if member.issym() or member.islnk():
-                        raise CheckpointArchiveError(f"禁止符号链接或硬链接（TarSlip）: {member.name!r}")
-                    if member.ischr() or member.isblk() or member.isfifo() or member.isdev():
-                        raise CheckpointArchiveError(f"禁止设备或特殊文件: {member.name!r}")
-                    if not (member.isdir() or member.isfile()):
-                        raise CheckpointArchiveError(f"不支持的归档条目类型: {member.name!r}")
-                    norm = _normalize_member_path(member.name, allow_dir=member.isdir())
-                    if norm in seen_paths:
-                        raise CheckpointArchiveError(f"归档包含重复成员路径: {norm!r}")
-                    seen_paths.add(norm)
-                    top_levels.add(norm.split("/", 1)[0])
-                    if member.isdir():
-                        dirs.append(norm)
-                        continue
-                    if member.size < 0 or member.size > self._max_member_bytes:
-                        raise CheckpointArchiveError(f"归档单文件体积超过上限: {norm!r}")
-                    total_bytes += member.size
-                    if total_bytes > self._max_total_bytes:
-                        raise CheckpointArchiveError("归档解压总体积超过上限。")
-                    extracted = tf.extractfile(member)
-                    if extracted is None:
-                        raise CheckpointArchiveError(f"无法读取归档文件内容: {norm!r}")
-                    data = extracted.read(self._max_member_bytes + 1)
-                    if len(data) != member.size or len(data) > self._max_member_bytes:
-                        raise CheckpointArchiveError(f"归档文件长度异常: {norm!r}")
-                    file_bytes[norm] = data
-        except tarfile.TarError as exc:
+            with archive_path.open("rb") as raw_fh:
+                with gzip.GzipFile(fileobj=raw_fh, mode="rb") as gz_fh:
+                    bounded = _BoundedRawStream(gz_fh, max_bytes=max_stream_bytes)
+                    with tarfile.open(fileobj=bounded, mode="r|") as tf:
+                        _validate_pax_headers(tf.pax_headers, label="<global>")
+                        for member in tf:
+                            member_count += 1
+                            if member_count > self._max_members:
+                                raise CheckpointArchiveError("归档成员数量超过上限。")
+                            _validate_pax_headers(tf.pax_headers, label="<global>")
+                            _validate_pax_headers(member.pax_headers, label=member.name)
+                            if member.issym() or member.islnk():
+                                raise CheckpointArchiveError(f"禁止符号链接或硬链接（TarSlip）: {member.name!r}")
+                            if member.ischr() or member.isblk() or member.isfifo() or member.isdev():
+                                raise CheckpointArchiveError(f"禁止设备或特殊文件: {member.name!r}")
+                            if not (member.isdir() or member.isfile()):
+                                raise CheckpointArchiveError(f"不支持的归档条目类型: {member.name!r}")
+                            norm = _normalize_member_path(member.name, allow_dir=member.isdir())
+                            if norm in seen_paths:
+                                raise CheckpointArchiveError(f"归档包含重复成员路径: {norm!r}")
+                            ancestors = _ancestor_prefixes(norm)
+                            for anc in ancestors:
+                                if anc in file_paths:
+                                    raise CheckpointArchiveError(f"归档路径冲突（父路径为常规文件）: {norm!r}")
+                                dir_paths.add(anc)
+                            if member.isdir():
+                                if norm in file_paths:
+                                    raise CheckpointArchiveError(f"归档路径冲突（文件与目录同名并存）: {norm!r}")
+                                dir_paths.add(norm)
+                                seen_paths.add(norm)
+                                top_levels.add(norm.split("/", 1)[0])
+                                dirs.append(norm)
+                                continue
+                            if norm in dir_paths or norm in REQUIRED_ARCHIVE_DIRS:
+                                raise CheckpointArchiveError(f"归档路径冲突（文件与目录同名并存）: {norm!r}")
+                            seen_paths.add(norm)
+                            file_paths.add(norm)
+                            top_levels.add(norm.split("/", 1)[0])
+                            if member.size < 0 or member.size > self._max_member_bytes:
+                                raise CheckpointArchiveError(f"归档单文件体积超过上限: {norm!r}")
+                            total_bytes += member.size
+                            if total_bytes > self._max_total_bytes:
+                                raise CheckpointArchiveError("归档解压总体积超过上限。")
+                            extracted = tf.extractfile(member)
+                            if extracted is None:
+                                raise CheckpointArchiveError(f"无法读取归档文件内容: {norm!r}")
+                            data = extracted.read(self._max_member_bytes + 1)
+                            if len(data) != member.size or len(data) > self._max_member_bytes:
+                                raise CheckpointArchiveError(f"归档文件长度异常: {norm!r}")
+                            file_bytes[norm] = data
+        except (tarfile.TarError, EOFError, zlib.error) as exc:
             raise CheckpointArchiveError(f"无效的 tar.gz 归档文件: {exc}") from exc
         except OSError as exc:
             raise CheckpointArchiveError(f"读取归档文件失败: {exc}") from exc
@@ -430,29 +512,63 @@ class CheckpointArchiver:
         )
 
     def extract(self, archive_path: Path | str, dest_dir: Path | str) -> ArchiveVerifyResult:
-        """先全量校验归档安全性，再严格限域解包至 `dest_dir`。"""
+        """先全量校验归档安全性，再解包至同级临时目录并原子替换至 `dest_dir`（失败零残留）。"""
         path = Path(archive_path)
         file_bytes, dirs, manifest = self._inspect_tar(path)
-        dest_root = Path(dest_dir).resolve()
-        dest_root.mkdir(parents=True, exist_ok=True)
-        for d_rel in dirs:
-            target_dir = (dest_root / d_rel).resolve()
-            try:
-                target_dir.relative_to(dest_root)
-            except ValueError as exc:
-                raise CheckpointArchiveError(f"解包目录逃逸目标根路径: {d_rel!r}") from exc
-            target_dir.mkdir(parents=True, exist_ok=True)
-        for f_rel, data in sorted(file_bytes.items()):
-            target_file = (dest_root / f_rel).resolve()
-            try:
-                target_file.relative_to(dest_root)
-            except ValueError as exc:
-                raise CheckpointArchiveError(f"解包文件逃逸目标根路径: {f_rel!r}") from exc
-            target_file.parent.mkdir(parents=True, exist_ok=True)
-            target_file.write_bytes(data)
+        dest_raw = Path(dest_dir)
+        if dest_raw.is_symlink():
+            raise CheckpointArchiveError(f"禁止解包至符号链接目标目录: {dest_dir}")
+        dest_root = dest_raw.resolve()
+        resolved_archive = path.resolve()
+        try:
+            resolved_archive.relative_to(dest_root)
+        except ValueError:
+            pass
+        else:
+            raise CheckpointArchiveError("解包目标目录不得包含源归档文件。")
+        archive_sha = _sha256_file(path)
+        dest_root.parent.mkdir(parents=True, exist_ok=True)
+        stage_dir = Path(tempfile.mkdtemp(prefix=".ckpt_extract_", dir=str(dest_root.parent)))
+        stage_root = stage_dir.resolve()
+        backup_dir: Path | None = None
+        try:
+            for d_rel in dirs:
+                target_dir = (stage_root / d_rel).resolve()
+                try:
+                    target_dir.relative_to(stage_root)
+                except ValueError as exc:
+                    raise CheckpointArchiveError(f"解包目录逃逸目标根路径: {d_rel!r}") from exc
+                target_dir.mkdir(parents=True, exist_ok=True)
+            for f_rel, data in sorted(file_bytes.items()):
+                target_file = (stage_root / f_rel).resolve()
+                try:
+                    target_file.relative_to(stage_root)
+                except ValueError as exc:
+                    raise CheckpointArchiveError(f"解包文件逃逸目标根路径: {f_rel!r}") from exc
+                target_file.parent.mkdir(parents=True, exist_ok=True)
+                target_file.write_bytes(data)
+            if dest_root.exists():
+                if not dest_root.is_dir():
+                    raise CheckpointArchiveError(f"解包目标路径已存在且非目录: {dest_dir}")
+                backup_dir = Path(tempfile.mkdtemp(prefix=".ckpt_bak_", dir=str(dest_root.parent)))
+                backup_dir.rmdir()
+                os.replace(dest_root, backup_dir)
+                try:
+                    os.replace(stage_root, dest_root)
+                except BaseException:
+                    os.replace(backup_dir, dest_root)
+                    backup_dir = None
+                    raise
+                shutil.rmtree(backup_dir, ignore_errors=True)
+            else:
+                os.replace(stage_root, dest_root)
+        except BaseException:
+            if stage_root.exists():
+                shutil.rmtree(stage_root, ignore_errors=True)
+            raise
         return ArchiveVerifyResult(
             ok=True,
-            sha256=_sha256_file(path),
+            sha256=archive_sha,
             manifest=manifest,
             file_count=len(file_bytes),
             entries=tuple(sorted(file_bytes)),

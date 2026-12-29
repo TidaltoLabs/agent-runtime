@@ -26,6 +26,7 @@ from tidaltolabs.agent_runtime._testing_fakes import (
 from tidaltolabs.agent_runtime.artifacts import ArtifactStore
 from tidaltolabs.agent_runtime.audit import AuditStore
 from tidaltolabs.agent_runtime.checkpoint_ports import (
+    CanaryRoutingRule,
     CheckpointRecord,
     CheckpointStore,
     EvolveRunRecord,
@@ -695,7 +696,7 @@ async def verify_checkpoint_store_contract(
         runtime_key=runtime_key,
         tenant_scope=tenant_scope,
         active_checkpoint_id=cid_b,
-        canary_rules=[{"checkpointId": cid_a, "superadminOnly": True}],
+        canary_rules=[CanaryRoutingRule(checkpoint_id=cid_a, superadmin_only=True)],
         updated_by="contract_reviewer",
     )
     await store.set_routing(policy)

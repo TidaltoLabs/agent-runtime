@@ -22,6 +22,7 @@ from tidaltolabs.agent_runtime._time import utc_now
 from tidaltolabs.agent_runtime.errors import (
     CheckpointAccessError,
     CheckpointConflictError,
+    CheckpointIntegrityError,
     CheckpointNotFoundError,
 )
 
@@ -183,6 +184,113 @@ class CheckpointRecord(BaseModel):
         return self
 
 
+class CanaryRoutingRule(BaseModel):
+    """运行时灰度路由规则（对齐 `@tidaltolabs/agent-client` 契约并兼容旧字段别名）。"""
+
+    model_config = ConfigDict(alias_generator=to_camel, populate_by_name=True, frozen=True, extra="forbid")
+
+    checkpoint_id: str
+    percentage: int | None = Field(default=None, ge=0, le=100)
+    allow_users: list[str] = Field(default_factory=list)
+    allow_roles: list[str] = Field(default_factory=list)
+    superadmin_only: bool = False
+
+    @model_validator(mode="before")
+    @classmethod
+    def _normalize_legacy_aliases(cls, data: Any) -> Any:
+        """兼容旧字段别名（percent / userIds / user_ids），统一收敛为标准字段。"""
+        if not isinstance(data, Mapping):
+            return data
+        out = dict(data)
+        if "percent" in out:
+            if "percentage" not in out:
+                out["percentage"] = out.pop("percent")
+            else:
+                out.pop("percent")
+        if "userIds" in out:
+            if "allowUsers" not in out and "allow_users" not in out:
+                out["allowUsers"] = out.pop("userIds")
+            else:
+                out.pop("userIds")
+        if "user_ids" in out:
+            if "allowUsers" not in out and "allow_users" not in out:
+                out["allow_users"] = out.pop("user_ids")
+            else:
+                out.pop("user_ids")
+        return out
+
+    @field_validator("checkpoint_id")
+    @classmethod
+    def _check_checkpoint_id(cls, value: str) -> str:
+        return validate_checkpoint_id(value)
+
+
+def extract_user_roles(ctx: Any) -> frozenset[str]:
+    """从 ctx 或 principal 安全提取归一化小写角色集合（零 getattr）。"""
+    roles_out: set[str] = set()
+    candidates: list[Any] = []
+    if isinstance(ctx, Mapping):
+        candidates.append(ctx)
+        if ctx.get("principal") is not None:
+            candidates.append(ctx.get("principal"))
+    elif ctx is not None:
+        candidates.append(ctx)
+        try:
+            principal = ctx.principal
+        except AttributeError:
+            principal = None
+        if principal is not None:
+            candidates.append(principal)
+    for obj in candidates:
+        if isinstance(obj, str):
+            val = obj.strip().lower()
+            if val:
+                roles_out.add(val)
+            continue
+        if isinstance(obj, Mapping):
+            raw_role = obj.get("role")
+            raw_roles = obj.get("roles")
+        else:
+            try:
+                raw_role = obj.role
+            except AttributeError:
+                raw_role = None
+            try:
+                raw_roles = obj.roles
+            except AttributeError:
+                raw_roles = None
+        if isinstance(raw_role, str) and raw_role.strip():
+            roles_out.add(raw_role.strip().lower())
+        if isinstance(raw_roles, (list, tuple, set, frozenset)):
+            for r in raw_roles:
+                if isinstance(r, str) and r.strip():
+                    roles_out.add(r.strip().lower())
+    return frozenset(roles_out)
+
+
+def match_canary_rule(
+    rule: CanaryRoutingRule | Mapping[str, Any],
+    *,
+    user_id: str,
+    is_superadmin: bool,
+    user_roles: frozenset[str] = frozenset(),
+) -> bool:
+    """评估单条灰度路由规则是否命中当前请求主体（支持超管/用户/角色/百分比）。"""
+    parsed = rule if isinstance(rule, CanaryRoutingRule) else CanaryRoutingRule.model_validate(rule)
+    if parsed.superadmin_only and is_superadmin:
+        return True
+    if parsed.allow_users and user_id and user_id in {str(u) for u in parsed.allow_users}:
+        return True
+    if parsed.allow_roles and user_roles:
+        allowed = {str(r).strip().lower() for r in parsed.allow_roles if str(r).strip()}
+        if allowed & user_roles:
+            return True
+    if parsed.percentage is not None and parsed.percentage > 0 and user_id:
+        bucket = int(hashlib.sha256(user_id.encode("utf-8")).hexdigest()[:8], 16) % 100
+        return bucket < min(100, parsed.percentage)
+    return False
+
+
 class RuntimeRoutingPolicy(BaseModel):
     """运行时路由与灰度策略（对齐 A12 §四 `agent_runtime_routing_policy` 契约）。"""
 
@@ -191,7 +299,7 @@ class RuntimeRoutingPolicy(BaseModel):
     runtime_key: str
     tenant_scope: str = "global"
     active_checkpoint_id: str
-    canary_rules: list[dict[str, Any]] = Field(default_factory=list)
+    canary_rules: list[CanaryRoutingRule] = Field(default_factory=list)
     updated_by: str | None = None
     updated_at: datetime = Field(default_factory=utc_now)
 
@@ -369,8 +477,10 @@ from tidaltolabs.agent_runtime.checkpoint_stores import (  # noqa: E402
 __all__ = [
     "BUILTIN_FALLBACK_CHECKPOINT_ID",
     "BUILTIN_FALLBACK_SHA256",
+    "CanaryRoutingRule",
     "CheckpointAccessError",
     "CheckpointConflictError",
+    "CheckpointIntegrityError",
     "CheckpointLeaseCache",
     "CheckpointNotFoundError",
     "CheckpointOrigin",
@@ -392,6 +502,8 @@ __all__ = [
     "canonical_bundle_json",
     "compute_bundle_sha256",
     "default_is_superadmin",
+    "extract_user_roles",
+    "match_canary_rule",
     "validate_checkpoint_id",
     "validate_runtime_key",
     "validate_safe_identifier",

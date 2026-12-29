@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import asyncio
+import gzip
 import io
 import json
+import os
 import subprocess
 import sys
 import tarfile
@@ -28,13 +30,16 @@ from tidaltolabs.agent_protocol import (
 from tidaltolabs.agent_runtime import (
     BUILTIN_FALLBACK_CHECKPOINT_ID,
     BUILTIN_FALLBACK_SHA256,
+    CanaryRoutingRule,
     CheckpointAccessError,
     CheckpointArchiveError,
     CheckpointArchiver,
     CheckpointConflictError,
+    CheckpointIntegrityError,
     CheckpointLeaseCache,
     CheckpointNotFoundError,
     CheckpointRecord,
+    ConversationAccessError,
     DefaultCheckpointResolver,
     EventToFrameMapper,
     EvolveRunRecord,
@@ -665,3 +670,438 @@ def test_evolve_run_record_and_snapshot_compat() -> None:
     # 确认 CanonicalMessage 正常实例化
     msg = CanonicalMessage(id="m1", role="user", blocks=[TextBlock(text="hi")])
     assert msg.role == "user"
+
+
+async def test_r08_p1_04_non_superadmin_runtime_key_switch_denied() -> None:
+    """R08 P1-04：非超管禁止通过 runtime_key 切换目标运行时 Checkpoint（403）。"""
+    store = InMemoryCheckpointStore()
+    c_default = CheckpointRecord(runtime_key="demo-rt", checkpoint_id="c_def", status="active", bundle={"v": 1})
+    c_secret = CheckpointRecord(runtime_key="secret-rt", checkpoint_id="c_sec", status="active", bundle={"v": 2})
+    await store.put(c_default)
+    await store.put(c_secret)
+    await store.set_routing(RuntimeRoutingPolicy(runtime_key="demo-rt", active_checkpoint_id="c_def"))
+    await store.set_routing(RuntimeRoutingPolicy(runtime_key="secret-rt", active_checkpoint_id="c_sec"))
+    resolver = DefaultCheckpointResolver(store)
+
+    async def _script(turn_input: TurnInput, conv_uid: str, run_id: str, ctx: Any) -> AsyncIterator[Any]:
+        mapper = EventToFrameMapper(run_id)
+        yield mapper.run_started(conversation_uid=conv_uid, mode=turn_input.mode)
+        yield mapper.done(finish_reason="stop")
+
+    runner = TurnRunner(
+        app=_ScriptedApp(_script),  # type: ignore[arg-type]
+        ports=TurnPorts(history=InMemoryConversationStore(), checkpoint_resolver=resolver),
+        config=TurnRunnerConfig(runtime_key="demo-rt"),
+    )
+    # 普通用户显式传同名 runtime_key 允许
+    same_pin = await runner.resolve_checkpoint_for_request(
+        conversation_uid="c1",
+        user_id="u1",
+        principal={"role": "user"},
+        runtime_key="demo-rt",
+    )
+    assert same_pin is not None and same_pin.runtime_key == "demo-rt"
+
+    # 普通用户跨 runtime_key 必须抛 403 CheckpointAccessError
+    with pytest.raises(CheckpointAccessError) as exc_info:
+        await runner.resolve_checkpoint_for_request(
+            conversation_uid="c2",
+            user_id="u1",
+            principal={"role": "user"},
+            runtime_key="secret-rt",
+        )
+    assert exc_info.value.status_code == 403
+
+    # 超管跨 runtime_key 允许
+    admin_pin = await runner.resolve_checkpoint_for_request(
+        conversation_uid="c3",
+        user_id="admin1",
+        principal={"role": "superadmin"},
+        runtime_key="secret-rt",
+    )
+    assert admin_pin is not None and admin_pin.runtime_key == "secret-rt" and admin_pin.checkpoint_id == "c_sec"
+
+
+async def test_r08_p1_05_and_p2_4_hitl_empty_persist_sha_and_strict_match() -> None:
+    """R08 P1-05 & P2-4：空正文 HITL 持久化、SHA 篡改/缺失拒收、严格 request_id 与属主校验前置。"""
+    store = InMemoryCheckpointStore()
+    c1 = CheckpointRecord(runtime_key="demo-rt", checkpoint_id="ckpt_v1", status="active", bundle={"v": 1})
+    c2 = CheckpointRecord(runtime_key="demo-rt", checkpoint_id="ckpt_v2", status="active", bundle={"v": 2})
+    await store.put(c1)
+    await store.put(c2)
+    await store.set_routing(RuntimeRoutingPolicy(runtime_key="demo-rt", active_checkpoint_id="ckpt_v1"))
+    resolver = DefaultCheckpointResolver(store)
+
+    async def _script(turn_input: TurnInput, conv_uid: str, run_id: str, ctx: Any) -> AsyncIterator[Any]:
+        mapper = EventToFrameMapper(run_id)
+        yield mapper.run_started(conversation_uid=conv_uid, mode=turn_input.mode)
+        if turn_input.message == "pause_empty":
+            # 空正文 HITL 暂停（persist_empty_deliverable_assistant=False）
+            yield mapper.hitl_request(request_id="req_empty_1", kind="approval", prompt="审批?")
+            yield mapper.done(finish_reason="hitl_paused")
+        elif turn_input.message == "pause_second":
+            yield mapper.hitl_request(request_id="req_second_2", kind="approval", prompt="审批2?")
+            yield mapper.done(finish_reason="hitl_paused")
+        else:
+            yield mapper.content_delta("resumed")
+            yield mapper.done(finish_reason="stop")
+
+    conv = InMemoryConversationStore()
+    await conv.create_conversation("c_empty", user_id="u1", mode="default", title="test")
+    runner = TurnRunner(
+        app=_ScriptedApp(_script),  # type: ignore[arg-type]
+        ports=TurnPorts(history=conv, checkpoint_resolver=resolver),
+        config=TurnRunnerConfig(runtime_key="demo-rt", persist_empty_deliverable_assistant=False),
+    )
+    await runner.run_turn(TurnLoadRequest(conversation_uid="c_empty", message="pause_empty", user_id="u1"))
+
+    # P2-4d：其他用户 u2 尝试恢复时必须在查 hitl_pins 之前被属主校验拦截
+    with pytest.raises(ConversationAccessError):
+        await runner.resolve_checkpoint_for_request(
+            conversation_uid="c_empty",
+            user_id="u2",
+            hitl_resolution=HitlResolution(request_id="req_empty_1", approved=True, action="confirm"),
+        )
+
+    # P2-4c：HITL 恢复期间即使超管也不允许通过 explicit_checkpoint_id 换版
+    with pytest.raises(CheckpointAccessError):
+        await runner.resolve_checkpoint_for_request(
+            conversation_uid="c_empty",
+            user_id="u1",
+            principal={"role": "superadmin"},
+            explicit_checkpoint_id="ckpt_v2",
+            hitl_resolution=HitlResolution(request_id="req_empty_1", approved=True, action="confirm"),
+        )
+
+    # 切到 ckpt_v2 并再暂停一条 req_second_2，然后清空进程内 LRU 模拟重启
+    await store.set_routing(RuntimeRoutingPolicy(runtime_key="demo-rt", active_checkpoint_id="ckpt_v2"))
+    await runner.run_turn(TurnLoadRequest(conversation_uid="c_empty", message="pause_second", user_id="u1"))
+    runner._hitl_pins.clear()
+
+    # P1-05 + P2-4a：恢复 req_empty_1 必须严格匹配并锁定 ckpt_v1（而非较新的 ckpt_v2）
+    pin_first = await runner.resolve_checkpoint_for_request(
+        conversation_uid="c_empty",
+        user_id="u1",
+        hitl_resolution=HitlResolution(request_id="req_empty_1", approved=True, action="confirm"),
+    )
+    assert pin_first is not None and pin_first.checkpoint_id == "ckpt_v1"
+
+    # P2-4a：不存在的 request_id 不得误绑最近暂停消息
+    pin_unknown = await runner.resolve_checkpoint_for_request(
+        conversation_uid="c_empty",
+        user_id="u1",
+        hitl_resolution=HitlResolution(request_id="req_unknown_99", approved=True, action="confirm"),
+    )
+    assert pin_unknown is not None and pin_unknown.checkpoint_id == "ckpt_v2" and pin_unknown.source == "active"
+
+    # P1-05：SHA 被篡改时必须抛 CheckpointIntegrityError (409)（含持久化与缓存两条路径）
+    tampered_c1 = c1.model_copy(update={"content_sha256": "a" * 64})
+    store._records[("demo-rt", "global", "ckpt_v1")] = tampered_c1
+    with pytest.raises(CheckpointIntegrityError) as int_exc:
+        await runner.resolve_checkpoint_for_request(
+            conversation_uid="c_empty",
+            user_id="u1",
+            hitl_resolution=HitlResolution(request_id="req_empty_1", approved=True, action="confirm"),
+        )
+    assert int_exc.value.status_code == 409
+
+    # 缓存命中同样校验 SHA
+    runner._hitl_pins[("c_empty", "req_empty_1")] = pin_first
+    with pytest.raises(CheckpointIntegrityError):
+        await runner.resolve_checkpoint_for_request(
+            conversation_uid="c_empty",
+            user_id="u1",
+            hitl_resolution=HitlResolution(request_id="req_empty_1", approved=True, action="confirm"),
+        )
+    runner._hitl_pins.clear()
+
+    # P1-05：原 Checkpoint 被删除时必须抛 CheckpointNotFoundError (404)，严禁静默冒充
+    del store._records[("demo-rt", "global", "ckpt_v1")]
+    with pytest.raises(CheckpointNotFoundError):
+        await runner.resolve_checkpoint_for_request(
+            conversation_uid="c_empty",
+            user_id="u1",
+            hitl_resolution=HitlResolution(request_id="req_empty_1", approved=True, action="confirm"),
+        )
+
+    # P1-05：store.get 异常严禁吞掉
+    class _ExplodingGetStore(InMemoryCheckpointStore):
+        async def get(self, runtime_key: str, checkpoint_id: str, *, tenant_scope: str = "global") -> Any:
+            raise RuntimeError("store boom")
+
+    exploding_runner = TurnRunner(
+        app=_ScriptedApp(_script),  # type: ignore[arg-type]
+        ports=TurnPorts(history=conv, checkpoint_resolver=DefaultCheckpointResolver(_ExplodingGetStore())),
+        config=TurnRunnerConfig(runtime_key="demo-rt"),
+    )
+    with pytest.raises(RuntimeError, match="store boom"):
+        await exploding_runner.resolve_checkpoint_for_request(
+            conversation_uid="c_empty",
+            user_id="u1",
+            hitl_resolution=HitlResolution(request_id="req_empty_1", approved=True, action="confirm"),
+        )
+
+    # P2-4b：持久化脏 checkpointId 必须抛 CheckpointIntegrityError 而非裸 ValueError
+    conv_dirty = InMemoryConversationStore()
+    await conv_dirty.create_conversation("c_dirty", user_id="u1", mode="default", title="dirty")
+    await conv_dirty.append_messages(
+        "c_dirty",
+        [
+            CanonicalMessage(
+                id="m_dirty",
+                role="assistant",
+                blocks=[],
+                metadata={
+                    "pinnedCheckpoint": {"runtimeKey": "demo-rt", "checkpointId": "../evil", "checkpointSha": "b" * 64},
+                    "turnSnapshot": {"status": "awaiting_hitl", "pendingHitl": {"requestId": "req_dirty"}},
+                },
+            )
+        ],
+        user_id="u1",
+    )
+    dirty_runner = TurnRunner(
+        app=_ScriptedApp(_script),  # type: ignore[arg-type]
+        ports=TurnPorts(history=conv_dirty, checkpoint_resolver=resolver),
+        config=TurnRunnerConfig(runtime_key="demo-rt"),
+    )
+    with pytest.raises(CheckpointIntegrityError):
+        await dirty_runner.resolve_checkpoint_for_request(
+            conversation_uid="c_dirty",
+            user_id="u1",
+            hitl_resolution=HitlResolution(request_id="req_dirty", approved=True, action="confirm"),
+        )
+
+
+async def test_r08_p1_06_and_p2_3_canary_rule_and_auth_order() -> None:
+    """R08 P1-06 & P2-3：CanaryRoutingRule 新旧字段契约、extra 拦截与非超管非法 ID 必 403。"""
+    # 新标准字段
+    r_new = CanaryRoutingRule.model_validate(
+        {
+            "checkpointId": "c2",
+            "percentage": 100,
+            "allowUsers": ["u_vip"],
+            "allowRoles": ["Beta"],
+            "superadminOnly": True,
+        }
+    )
+    assert r_new.percentage == 100
+    assert r_new.allow_users == ["u_vip"]
+    assert r_new.allow_roles == ["Beta"]
+    assert r_new.superadmin_only is True
+
+    # 旧别名兼容
+    r_old = CanaryRoutingRule.model_validate({"checkpointId": "c2", "percent": 50, "userIds": ["u_old"]})
+    assert r_old.percentage == 50
+    assert r_old.allow_users == ["u_old"]
+
+    # 拒绝未知字段与越界百分比
+    with pytest.raises(ValueError):
+        CanaryRoutingRule.model_validate({"checkpointId": "c2", "unknownField": 1})
+    with pytest.raises(ValueError):
+        CanaryRoutingRule.model_validate({"checkpointId": "c2", "percentage": 120})
+
+    store = InMemoryCheckpointStore()
+    c1 = CheckpointRecord(runtime_key="rt", checkpoint_id="c1", status="active", bundle={"v": 1})
+    c2 = CheckpointRecord(runtime_key="rt", checkpoint_id="c2", status="canary", bundle={"v": 2})
+    await store.put(c1)
+    await store.put(c2)
+    await store.set_routing(
+        RuntimeRoutingPolicy(
+            runtime_key="rt",
+            active_checkpoint_id="c1",
+            canary_rules=[
+                CanaryRoutingRule(checkpoint_id="c2", allow_roles=["beta"]),
+                CanaryRoutingRule(checkpoint_id="c2", allow_users=["vip_1"]),
+            ],
+        )
+    )
+    resolver = DefaultCheckpointResolver(store)
+
+    # P2-3：非超管传非法 explicit_id 必须抛 403 CheckpointAccessError 而非 400 ValueError
+    with pytest.raises(CheckpointAccessError):
+        await resolver.resolve("rt", {"user_id": "u1", "principal": {"role": "user"}}, explicit_id="../evil")
+
+    # allowRoles 命中
+    role_ref = await resolver.resolve("rt", {"user_id": "u_role", "principal": {"roles": ["Beta"]}})
+    assert role_ref.checkpoint_id == "c2" and role_ref.source == "canary"
+
+    # allowUsers 命中
+    user_ref = await resolver.resolve("rt", {"user_id": "vip_1", "principal": {"role": "user"}})
+    assert user_ref.checkpoint_id == "c2" and user_ref.source == "canary"
+
+    # 普通用户回落 active
+    plain_ref = await resolver.resolve("rt", {"user_id": "u_plain", "principal": {"role": "user"}})
+    assert plain_ref.checkpoint_id == "c1" and plain_ref.source == "active"
+
+    # percentage=100 命中
+    await store.set_routing(
+        RuntimeRoutingPolicy(
+            runtime_key="rt",
+            active_checkpoint_id="c1",
+            canary_rules=[CanaryRoutingRule(checkpoint_id="c2", percentage=100)],
+        )
+    )
+    pct_ref = await resolver.resolve("rt", {"user_id": "u_anyone", "principal": {"role": "user"}})
+    assert pct_ref.checkpoint_id == "c2" and pct_ref.source == "canary"
+
+
+async def test_r08_p1_07_metadata_spoof_stripped_and_overwritten() -> None:
+    """R08 P1-07：剥离外部伪造溯源 metadata 并在 _capture_context 强制覆盖。"""
+    from tidaltolabs.agent_runtime.runner.converters import strip_reserved_metadata_keys
+
+    cleaned = strip_reserved_metadata_keys(
+        {
+            "runtimeKey": "fake",
+            "runtime_key": "fake",
+            "RUNTIME__KEY": "fake",
+            "checkpointId": "fake",
+            "checkpoint_id": "fake",
+            "checkpointSha": "fake",
+            "checkpoint_sha": "fake",
+            "pinnedCheckpoint": {"checkpointId": "fake"},
+            "pinned_checkpoint": {"checkpointId": "fake"},
+            "traceId": "ok-123",
+        }
+    )
+    assert cleaned == {"traceId": "ok-123"}
+
+    store = InMemoryCheckpointStore()
+    c1 = CheckpointRecord(runtime_key="demo-rt", checkpoint_id="ckpt_real", status="active", bundle={"v": 1})
+    await store.put(c1)
+    await store.set_routing(RuntimeRoutingPolicy(runtime_key="demo-rt", active_checkpoint_id="ckpt_real"))
+
+    async def _script(turn_input: TurnInput, conv_uid: str, run_id: str, ctx: Any) -> AsyncIterator[Any]:
+        mapper = EventToFrameMapper(run_id)
+        yield mapper.run_started(conversation_uid=conv_uid, mode=turn_input.mode)
+        yield mapper.done(finish_reason="stop")
+
+    class _PoisoningApp(_ScriptedApp):
+        async def run_turn(
+            self,
+            turn_input: TurnInput,
+            *,
+            user_id: str | int,
+            username: str = "anonymous",
+            principal: Any = None,
+            conversation_uid: str = "",
+            run_id: str = "",
+            on_context_created: Any = None,
+            **_: Any,
+        ) -> AsyncIterator[Any]:
+            ctx = _DummyContext(
+                run_id=run_id,
+                conversation_uid=conversation_uid,
+                user_id=user_id,
+                mode=turn_input.mode,
+            )
+            # 模拟外部提前写入伪造值，_capture_context 必须强制覆盖
+            ctx.metadata.update(
+                {"runtimeKey": "fake-rt", "checkpointId": "fake-ckpt", "checkpointSha": "0" * 64}
+            )
+            if on_context_created is not None:
+                res = on_context_created(ctx)
+                if asyncio.iscoroutine(res):
+                    await res
+            async for frame in self._script_fn(turn_input, conversation_uid, run_id, ctx):
+                yield frame
+
+    runner = TurnRunner(
+        app=_PoisoningApp(_script),  # type: ignore[arg-type]
+        ports=TurnPorts(
+            history=InMemoryConversationStore(),
+            checkpoint_resolver=DefaultCheckpointResolver(store),
+        ),
+        config=TurnRunnerConfig(runtime_key="demo-rt"),
+    )
+    out = await runner.run_turn(TurnLoadRequest(conversation_uid="c_spoof", message="hi", user_id="u1"))
+    assert out.metadata["runtimeKey"] == "demo-rt"
+    assert out.metadata["checkpointId"] == "ckpt_real"
+    assert out.metadata["checkpointSha"] == c1.content_sha256
+
+
+def test_r08_p1_08_and_p2_4_p2_5_archiver_hardening(tmp_path: Path) -> None:
+    """R08 P1-08 & P2-4/P2-5：PAX/空目录炸弹、文件目录同名冲突、原子解包、硬链接与大小写敏感 glob。"""
+    strict_archiver = CheckpointArchiver(max_member_bytes=1024, max_total_bytes=4096, max_members=20)
+
+    # 1. 20 MB PAX 扩展头压缩炸弹必须被 _BoundedRawStream 拦截
+    pax_bomb = tmp_path / "pax_bomb.tar.gz"
+    with pax_bomb.open("wb") as raw_fh:
+        with gzip.GzipFile(filename="", mode="wb", fileobj=raw_fh, mtime=0) as gz_fh:
+            with tarfile.open(fileobj=gz_fh, mode="w", format=tarfile.PAX_FORMAT) as tf:
+                info = tarfile.TarInfo(name="surface/prompt.md")
+                payload = b"ok"
+                info.size = len(payload)
+                info.pax_headers = {"COMMENT.bomb": "A" * (2 * 1024 * 1024)}
+                tf.addfile(info, io.BytesIO(payload))
+    with pytest.raises(CheckpointArchiveError, match="炸弹|PAX"):
+        strict_archiver.verify(pax_bomb)
+
+    # 2. 中等 PAX 头（超过 16 KB 但小于流字节上限）必须被单成员 PAX 上限拦截
+    pax_mid = tmp_path / "pax_mid.tar.gz"
+    with pax_mid.open("wb") as raw_fh:
+        with gzip.GzipFile(filename="", mode="wb", fileobj=raw_fh, mtime=0) as gz_fh:
+            with tarfile.open(fileobj=gz_fh, mode="w", format=tarfile.PAX_FORMAT) as tf:
+                info = tarfile.TarInfo(name="surface/prompt.md")
+                info.size = 2
+                info.pax_headers = {"COMMENT.big": "B" * 20_000}
+                tf.addfile(info, io.BytesIO(b"ok"))
+    with pytest.raises(CheckpointArchiveError, match="PAX"):
+        strict_archiver.verify(pax_mid)
+
+    # 3. 超过 64 个 PAX 扩展头条目必须被拦截
+    pax_many = tmp_path / "pax_many.tar.gz"
+    with pax_many.open("wb") as raw_fh:
+        with gzip.GzipFile(filename="", mode="wb", fileobj=raw_fh, mtime=0) as gz_fh:
+            with tarfile.open(fileobj=gz_fh, mode="w", format=tarfile.PAX_FORMAT) as tf:
+                info = tarfile.TarInfo(name="surface/prompt.md")
+                info.size = 2
+                info.pax_headers = {f"COMMENT.k{i}": "v" for i in range(65)}
+                tf.addfile(info, io.BytesIO(b"ok"))
+    with pytest.raises(CheckpointArchiveError, match="PAX"):
+        strict_archiver.verify(pax_many)
+
+    # 4. 50,000 个空目录成员炸弹必须流式中止
+    dir_bomb = tmp_path / "dir_bomb.tar.gz"
+    with dir_bomb.open("wb") as raw_fh:
+        with gzip.GzipFile(filename="", mode="wb", fileobj=raw_fh, mtime=0) as gz_fh:
+            with tarfile.open(fileobj=gz_fh, mode="w", format=tarfile.PAX_FORMAT) as tf:
+                for i in range(5000):
+                    d_info = tarfile.TarInfo(name=f"surface/d{i}/")
+                    d_info.type = tarfile.DIRTYPE
+                    tf.addfile(d_info)
+    with pytest.raises(CheckpointArchiveError, match="成员数量"):
+        strict_archiver.verify(dir_bomb)
+
+    # 5. P2-4：顶层常规文件 surface 与 surface/a.md 并存必须拒绝，且 extract 零残留
+    collide_tar = tmp_path / "collide.tar.gz"
+    entries: list[tuple[tarfile.TarInfo, bytes | None]] = [
+        (tarfile.TarInfo(name="surface"), b"not-a-dir"),
+        (tarfile.TarInfo(name="surface/a.md"), b"nested"),
+        (tarfile.TarInfo(name="patches/"), None),
+        (tarfile.TarInfo(name="manifest.json"), b"{}"),
+        (tarfile.TarInfo(name="eval_report.json"), b"{}"),
+        (tarfile.TarInfo(name="EVIDENCE.md"), b"# ok"),
+        (tarfile.TarInfo(name="checksums.sha256"), b""),
+    ]
+    entries[2][0].type = tarfile.DIRTYPE
+    _write_custom_tar_gz(collide_tar, entries)
+    collide_dest = tmp_path / "collide_out"
+    with pytest.raises(CheckpointArchiveError, match="冲突"):
+        CheckpointArchiver().verify(collide_tar)
+    with pytest.raises(CheckpointArchiveError, match="冲突"):
+        CheckpointArchiver().extract(collide_tar, collide_dest)
+    assert not collide_dest.exists()
+
+    # 6. P2-5：硬链接文件必须被 pack() 拒绝
+    outside_secret = tmp_path / "outside_secret.txt"
+    outside_secret.write_text("SECRET", encoding="utf-8")
+    hl_src = _make_sample_archive_source(tmp_path / "hl_case")
+    os.link(outside_secret, hl_src / "surface" / "linked.txt")
+    with pytest.raises(CheckpointArchiveError, match="硬链接"):
+        CheckpointArchiver().pack(hl_src, tmp_path / "hl.tar.gz")
+
+    # 7. P2-5：大写敏感文件名 .ENV 必须被泄密规则拦截
+    env_upper_src = _make_sample_archive_source(tmp_path / "env_upper_case")
+    (env_upper_src / "surface" / ".ENV").write_text("API_KEY=xxx", encoding="utf-8")
+    with pytest.raises(CheckpointArchiveError, match="敏感泄密"):
+        CheckpointArchiver().pack(env_upper_src, tmp_path / "env_upper.tar.gz")

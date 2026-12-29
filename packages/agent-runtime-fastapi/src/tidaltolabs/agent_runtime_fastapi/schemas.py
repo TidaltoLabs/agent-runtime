@@ -12,20 +12,37 @@ from tidaltolabs.agent_protocol import (
     ToolAuditRecord,
     TurnAuditRecord,
 )
-from tidaltolabs.agent_runtime import ConversationRecord
+from tidaltolabs.agent_runtime import CanaryRoutingRule, ConversationRecord
 
 RESERVED_METADATA_KEYS_FOLDED: frozenset[str] = frozenset(
-    {"system_prefix_override", "guard_system_prefix_append"}
+    {
+        "system_prefix_override",
+        "guard_system_prefix_append",
+        "systemprefixoverride",
+        "guardsystemprefixappend",
+        "runtimekey",
+        "runtime_key",
+        "checkpointid",
+        "checkpoint_id",
+        "checkpointsha",
+        "checkpoint_sha",
+        "pinnedcheckpoint",
+        "pinned_checkpoint",
+    }
 )
 
 
+def is_reserved_metadata_key(key: Any) -> bool:
+    """判断 metadata 键是否命中保留系统/溯源键（casefold 及去下划线归一化）。"""
+    if not isinstance(key, str):
+        return False
+    folded = key.casefold()
+    return folded in RESERVED_METADATA_KEYS_FOLDED or folded.replace("_", "") in RESERVED_METADATA_KEYS_FOLDED
+
+
 def _check_reserved_metadata_keys(value: dict[str, Any]) -> dict[str, Any]:
-    """在 HTTP 入口拒绝保留系统提示词覆盖键（casefold 比较），防止远程提示词劫持。"""
-    bad = [
-        k
-        for k in value
-        if isinstance(k, str) and k.casefold() in RESERVED_METADATA_KEYS_FOLDED
-    ]
+    """在 HTTP 入口拒绝保留系统提示词与溯源键（casefold 及去下划线归一化）。"""
+    bad = [k for k in value if is_reserved_metadata_key(k)]
     if bad:
         raise ValueError(f"metadata 不允许包含保留系统键: {bad}")
     return value
@@ -181,13 +198,14 @@ class UpdateRoutingBody(_CamelModel):
     runtime_key: str | None = None
     tenant_scope: str = "global"
     active_checkpoint_id: str = Field(min_length=1)
-    canary_rules: list[dict[str, Any]] = Field(default_factory=list)
+    canary_rules: list[CanaryRoutingRule] = Field(default_factory=list)
     updated_by: str | None = None
 
 
 __all__ = [
     "ActiveRunResponse",
     "AsyncTaskRecord",
+    "CanaryRoutingRule",
     "CancelResponse",
     "CapabilitiesResponse",
     "CapabilityFeatures",
@@ -200,10 +218,12 @@ __all__ = [
     "CreateConversationBody",
     "DeleteResponse",
     "HitlResolutionBody",
+    "RESERVED_METADATA_KEYS_FOLDED",
     "StartTurnBody",
     "StartTurnResponse",
     "ToolAuditRecord",
     "TurnAuditRecord",
     "UpdateConversationBody",
     "UpdateRoutingBody",
+    "is_reserved_metadata_key",
 ]
