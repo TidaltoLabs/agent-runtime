@@ -111,6 +111,10 @@ class WorkerRunEventBody(_CamelModel):
     overfit_suspected: bool | None = None
     eval_summary: dict[str, Any] | None = None
     tokens_used: int = Field(default=0, ge=0)
+    prompt_tokens: int | None = Field(default=None, ge=0)
+    completion_tokens: int | None = Field(default=None, ge=0)
+    cached_tokens: int | None = Field(default=None, ge=0)
+    reasoning_tokens: int | None = Field(default=None, ge=0)
     cost_usd: float = Field(default=0.0, ge=0.0)
     error_message: str | None = None
     started_at: datetime | None = None

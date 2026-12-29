@@ -7,8 +7,10 @@ import base64
 import binascii
 import re
 import tempfile
+from collections.abc import Mapping
 from datetime import datetime, timezone
 from pathlib import PurePosixPath
+from typing import Any
 from urllib.parse import unquote, urlsplit
 
 from tidaltolabs.agent_runtime import (
@@ -54,6 +56,74 @@ _STAGE_ORDER: dict[str, int] = {
 _REVIEWED_STATUSES: frozenset[str] = frozenset({"approved", "rejected", "canary", "active"})
 _ALLOWED_ARCHIVE_SCHEMES: frozenset[str] = frozenset({"file", "s3", "oss", "gs", "cos", "abs", "minio"})
 _ENCODED_TRAVERSAL_RE = re.compile(r"%(?:2e%2e|2f|5c|00)", re.IGNORECASE)
+_TOKEN_BREAKDOWN_KEYS: frozenset[str] = frozenset(
+    {"prompt_tokens", "completion_tokens", "cached_tokens", "reasoning_tokens"}
+)
+
+
+def _as_non_neg_int(value: Any) -> int | None:
+    """仅接受非 bool 的非负整数，避免布尔值污染单调统计。"""
+    if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
+        return value
+    return None
+
+
+def _merge_breakdown_mapping(target: dict[str, Any], source: Mapping[str, Any]) -> None:
+    """将来源映射并入目标 `token_breakdown`，四个规范细项按单调 `max` 合并。"""
+    for key, raw_val in source.items():
+        if key not in _TOKEN_BREAKDOWN_KEYS:
+            target[key] = raw_val
+            continue
+        val_int = _as_non_neg_int(raw_val)
+        if val_int is None:
+            continue
+        prev_int = _as_non_neg_int(target.get(key))
+        target[key] = max(prev_int, val_int) if prev_int is not None else val_int
+
+
+def _merge_token_breakdown(
+    existing_summary: dict[str, Any] | None,
+    incoming_summary: Mapping[str, Any] | None,
+    body: WorkerRunEventBody,
+) -> dict[str, Any] | None:
+    """零 DDL 合并演进运行 Token 细项至 `eval_summary["token_breakdown"]`。
+
+    - 当 `body` 四个细项均为 `None` 时保持原有 `eval_summary` 逻辑零侵入；
+    - 任一细项非 `None` 时，以 `existing_summary` 为基底叠加 `incoming_summary`，
+      并对 `token_breakdown` 中的四个蛇形规范键执行单调 `max` 合并，保留其余键。
+    """
+    incoming_fields = (
+        ("prompt_tokens", body.prompt_tokens),
+        ("completion_tokens", body.completion_tokens),
+        ("cached_tokens", body.cached_tokens),
+        ("reasoning_tokens", body.reasoning_tokens),
+    )
+    if all(val is None for _, val in incoming_fields):
+        return dict(incoming_summary) if incoming_summary is not None else existing_summary
+
+    merged: dict[str, Any] = {}
+    if isinstance(existing_summary, Mapping):
+        merged.update(existing_summary)
+    if isinstance(incoming_summary, Mapping):
+        merged.update(incoming_summary)
+
+    breakdown: dict[str, Any] = {}
+    if isinstance(existing_summary, Mapping):
+        existing_tb = existing_summary.get("token_breakdown")
+        if isinstance(existing_tb, Mapping):
+            _merge_breakdown_mapping(breakdown, existing_tb)
+    if isinstance(incoming_summary, Mapping):
+        incoming_tb = incoming_summary.get("token_breakdown")
+        if isinstance(incoming_tb, Mapping):
+            _merge_breakdown_mapping(breakdown, incoming_tb)
+    for key, val in incoming_fields:
+        if val is None:
+            continue
+        prev_int = _as_non_neg_int(breakdown.get(key))
+        breakdown[key] = max(prev_int, val) if prev_int is not None else val
+
+    merged["token_breakdown"] = breakdown
+    return merged
 
 
 def _validate_external_archive_uri(raw_uri: str) -> str:
@@ -145,7 +215,7 @@ class EvolveWorkerHandlers:
                     avg_steps=body.avg_steps,
                     prompt_chars=body.prompt_chars,
                     overfit_suspected=body.overfit_suspected,
-                    eval_summary=dict(body.eval_summary) if body.eval_summary is not None else None,
+                    eval_summary=_merge_token_breakdown(None, body.eval_summary, body),
                     tokens_used=body.tokens_used,
                     cost_usd=body.cost_usd,
                     error_message=body.error_message,
@@ -195,8 +265,10 @@ class EvolveWorkerHandlers:
                         if body.overfit_suspected is not None
                         else existing.overfit_suspected
                     ),
-                    "eval_summary": (
-                        dict(body.eval_summary) if body.eval_summary is not None else existing.eval_summary
+                    "eval_summary": _merge_token_breakdown(
+                        existing.eval_summary,
+                        body.eval_summary,
+                        body,
                     ),
                     "tokens_used": max(existing.tokens_used, body.tokens_used),
                     "cost_usd": max(existing.cost_usd, body.cost_usd),
