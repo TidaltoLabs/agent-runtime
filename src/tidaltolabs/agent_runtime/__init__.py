@@ -40,6 +40,14 @@ from tidaltolabs.agent_runtime.checkpoint_archive import (
     ArchiveVerifyResult,
     CheckpointArchiver,
 )
+from tidaltolabs.agent_runtime.checkpoint_archive_storage import (
+    CheckpointArchiveStorage,
+    LocalFsCheckpointArchiveStorage,
+    ObjectStorageCheckpointArchiveAdapter,
+    resolve_archive_bytes_and_verify,
+    validate_archive_key,
+    verify_archive_sha256,
+)
 from tidaltolabs.agent_runtime.checkpoint_ports import (
     BUILTIN_FALLBACK_CHECKPOINT_ID,
     BUILTIN_FALLBACK_SHA256,
@@ -62,8 +70,11 @@ from tidaltolabs.agent_runtime.checkpoint_ports import (
     canonical_bundle_json,
     compute_bundle_sha256,
     default_is_superadmin,
+    extract_user_roles,
+    match_canary_rule,
     validate_checkpoint_id,
     validate_runtime_key,
+    validate_safe_identifier,
     validate_tenant_scope,
 )
 from tidaltolabs.agent_runtime.coordinator import (
@@ -158,6 +169,10 @@ from tidaltolabs.agent_runtime.stores import (
     InMemoryTaskLedgerStore,
     TaskLedgerStore,
 )
+from tidaltolabs.agent_runtime.testing import (
+    verify_checkpoint_store_contract,
+    verify_evolve_run_store_contract,
+)
 
 __version__ = "1.3.0rc1"
 
@@ -182,6 +197,7 @@ __all__ = [
     "CanonicalHistoryLoader",
     "CheckpointAccessError",
     "CheckpointArchiveError",
+    "CheckpointArchiveStorage",
     "CheckpointArchiver",
     "CheckpointConflictError",
     "CheckpointIntegrityError",
@@ -222,6 +238,8 @@ __all__ = [
     "InMemoryTaskLedgerStore",
     "JobTriggerFn",
     "LocalFsArtifactStore",
+    "LocalFsCheckpointArchiveStorage",
+    "ObjectStorageCheckpointArchiveAdapter",
     "PinnedCheckpointRef",
     "PreparedTurn",
     "RedisBrokerConfig",
@@ -276,11 +294,14 @@ __all__ = [
     "compute_next_cron_run",
     "default_is_superadmin",
     "default_upsert_tool_results",
+    "extract_user_roles",
     "frames_to_sse_with_heartbeat",
     "llm_messages_to_canonical",
     "map_finish_reason",
     "map_terminal_state",
+    "match_canary_rule",
     "record_tool_audits_batch",
+    "resolve_archive_bytes_and_verify",
     "sanitize_tool_audit",
     "sanitize_turn_audit",
     "stringify_principal",
@@ -288,9 +309,14 @@ __all__ = [
     "to_protocol_table",
     "to_protocol_task_card",
     "to_protocol_usage",
+    "validate_archive_key",
     "validate_checkpoint_id",
     "validate_cron_expr",
     "validate_object_key",
     "validate_runtime_key",
+    "validate_safe_identifier",
     "validate_tenant_scope",
+    "verify_archive_sha256",
+    "verify_checkpoint_store_contract",
+    "verify_evolve_run_store_contract",
 ]

@@ -1,0 +1,301 @@
+"""Harness² Worker 内部上报与回执拉取处理器（强制独立 Worker 鉴权挂载）。"""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+import binascii
+import tempfile
+from datetime import datetime, timezone
+
+from tidaltolabs.agent_runtime import (
+    CheckpointArchiver,
+    CheckpointArchiveStorage,
+    CheckpointConflictError,
+    CheckpointRecord,
+    CheckpointStore,
+    EvolveRunRecord,
+    EvolveRunStore,
+    validate_checkpoint_id,
+    validate_runtime_key,
+    validate_safe_identifier,
+    validate_tenant_scope,
+    verify_archive_sha256,
+)
+
+from tidaltolabs.agent_runtime_fastapi._helpers import domain_error_boundary, http_error
+from tidaltolabs.agent_runtime_fastapi.evolve_schemas import (
+    CheckpointReviewFeedbackItem,
+    WorkerCheckpointRegisterBody,
+    WorkerRunEventBody,
+)
+
+TERMINAL_EVOLVE_STAGES: frozenset[str] = frozenset({"promoted", "rejected", "budget_exceeded", "failed"})
+_STAGE_ORDER: dict[str, int] = {
+    "collecting": 1,
+    "diagnosing": 2,
+    "probing": 3,
+    "composing": 4,
+    "eval_gating": 5,
+    "awaiting_review": 6,
+    "promoted": 100,
+    "rejected": 100,
+    "budget_exceeded": 100,
+    "failed": 100,
+}
+_REVIEWED_STATUSES: frozenset[str] = frozenset({"approved", "rejected", "canary", "active"})
+
+
+def _as_utc(dt: datetime | None) -> datetime | None:
+    if dt is None:
+        return None
+    return dt.replace(tzinfo=timezone.utc) if dt.tzinfo is None else dt.astimezone(timezone.utc)
+
+
+def _parse_iso_since(raw: str | None) -> datetime | None:
+    if not raw or not raw.strip():
+        return None
+    cleaned = raw.strip()
+    if cleaned.endswith(("Z", "z")):
+        cleaned = f"{cleaned[:-1]}+00:00"
+    parsed = datetime.fromisoformat(cleaned)
+    return _as_utc(parsed)
+
+
+class EvolveWorkerHandlers:
+    """封装 Worker 内部上报与回执拉取端点业务逻辑。"""
+
+    def __init__(
+        self,
+        *,
+        checkpoint_store: CheckpointStore,
+        evolve_run_store: EvolveRunStore,
+        archive_storage: CheckpointArchiveStorage | None = None,
+        checkpoint_archiver: CheckpointArchiver | None = None,
+        max_upload_bytes: int = 52_428_800,
+    ) -> None:
+        self.checkpoint_store = checkpoint_store
+        self.evolve_run_store = evolve_run_store
+        self.archive_storage = archive_storage
+        self.checkpoint_archiver = checkpoint_archiver or CheckpointArchiver()
+        self.max_upload_bytes = max(1024, int(max_upload_bytes))
+
+    async def ingest_run_event(self, body: WorkerRunEventBody) -> EvolveRunRecord:
+        """幂等 Upsert 演进运行阶段事件，并执行终态与单调阶段保护。"""
+        async with domain_error_boundary():
+            eid = validate_safe_identifier(body.evolve_run_id, field_name="evolve_run_id")
+            rk = validate_runtime_key(body.runtime_key)
+            ts = validate_tenant_scope(body.tenant_scope)
+            now = datetime.now(timezone.utc)
+            event_ts = _as_utc(body.event_timestamp) or now
+            is_terminal = body.stage in TERMINAL_EVOLVE_STAGES
+
+            existing = await self.evolve_run_store.get_run(eid)
+            if existing is None:
+                rec = EvolveRunRecord(
+                    evolve_run_id=eid,
+                    runtime_key=rk,
+                    tenant_scope=ts,
+                    app_version=body.app_version,
+                    app_base_commit=body.app_base_commit,
+                    trigger_source=body.trigger_source,
+                    stage=body.stage,
+                    base_checkpoint_id=body.base_checkpoint_id,
+                    result_checkpoint_id=body.result_checkpoint_id,
+                    dataset_sha256=body.dataset_sha256,
+                    diag_score=body.diag_score,
+                    regression_score=body.regression_score,
+                    holdout_score=body.holdout_score,
+                    tool_error_rate=body.tool_error_rate,
+                    avg_steps=body.avg_steps,
+                    prompt_chars=body.prompt_chars,
+                    tokens_used=body.tokens_used,
+                    cost_usd=body.cost_usd,
+                    error_message=body.error_message,
+                    started_at=_as_utc(body.started_at) or event_ts,
+                    finished_at=(_as_utc(body.finished_at) or event_ts) if is_terminal else None,
+                )
+                return await self.evolve_run_store.create_run(rec)
+
+            # 终态单调保护：已进入终态的记录禁止被迟到的非终态事件回滚覆盖
+            if existing.stage in TERMINAL_EVOLVE_STAGES and not is_terminal:
+                return existing
+
+            existing_order = _STAGE_ORDER.get(existing.stage, 0)
+            incoming_order = _STAGE_ORDER.get(body.stage, 0)
+            next_stage = existing.stage if incoming_order < existing_order else body.stage
+            next_finished = existing.finished_at
+            if next_stage in TERMINAL_EVOLVE_STAGES:
+                next_finished = _as_utc(body.finished_at) or existing.finished_at or event_ts
+
+            updated = existing.model_copy(
+                update={
+                    "stage": next_stage,
+                    "app_version": body.app_version or existing.app_version,
+                    "app_base_commit": body.app_base_commit or existing.app_base_commit,
+                    "base_checkpoint_id": body.base_checkpoint_id or existing.base_checkpoint_id,
+                    "result_checkpoint_id": body.result_checkpoint_id or existing.result_checkpoint_id,
+                    "dataset_sha256": body.dataset_sha256 or existing.dataset_sha256,
+                    "diag_score": body.diag_score if body.diag_score is not None else existing.diag_score,
+                    "regression_score": (
+                        body.regression_score if body.regression_score is not None else existing.regression_score
+                    ),
+                    "holdout_score": body.holdout_score if body.holdout_score is not None else existing.holdout_score,
+                    "tool_error_rate": (
+                        body.tool_error_rate if body.tool_error_rate is not None else existing.tool_error_rate
+                    ),
+                    "avg_steps": body.avg_steps if body.avg_steps is not None else existing.avg_steps,
+                    "prompt_chars": body.prompt_chars if body.prompt_chars is not None else existing.prompt_chars,
+                    "tokens_used": max(existing.tokens_used, body.tokens_used),
+                    "cost_usd": max(existing.cost_usd, body.cost_usd),
+                    "error_message": body.error_message if body.error_message is not None else existing.error_message,
+                    "finished_at": next_finished,
+                }
+            )
+            return await self.evolve_run_store.update_run(updated)
+
+    async def _verify_upload_bytes(self, archive_bytes: bytes, *, expected_sha256: str | None) -> str:
+        if len(archive_bytes) > self.max_upload_bytes:
+            raise http_error(
+                413,
+                "ARCHIVE_TOO_LARGE",
+                f"归档包体积 {len(archive_bytes)} 字节超过上限 {self.max_upload_bytes} 字节。",
+            )
+
+        def _do_verify() -> str:
+            with tempfile.NamedTemporaryFile(suffix=".tar.gz", delete=True) as tmp:
+                tmp.write(archive_bytes)
+                tmp.flush()
+                res = self.checkpoint_archiver.verify(tmp.name)
+                verify_archive_sha256(res.sha256, expected_sha256)
+                return res.sha256
+
+        return await asyncio.to_thread(_do_verify)
+
+    async def register_checkpoint(
+        self,
+        body: WorkerCheckpointRegisterBody,
+        *,
+        archive_bytes: bytes | None = None,
+    ) -> tuple[CheckpointRecord, bool]:
+        """校验并幂等注册 Worker 候选 Checkpoint（含可选归档包验包落盘与 409 冲突拦截）。"""
+        async with domain_error_boundary():
+            rk = validate_runtime_key(body.runtime_key)
+            cid = validate_checkpoint_id(body.checkpoint_id)
+            ts = validate_tenant_scope(body.tenant_scope)
+            if body.parent_id is not None:
+                validate_checkpoint_id(body.parent_id)
+            if body.evolve_run_id is not None:
+                validate_safe_identifier(body.evolve_run_id, field_name="evolve_run_id")
+
+            existing = await self.checkpoint_store.get(rk, cid, tenant_scope=ts)
+            if existing is not None:
+                if existing.content_sha256 != body.content_sha256:
+                    raise CheckpointConflictError(
+                        f"Checkpoint {cid} 已存在且 content_sha256 不一致。",
+                        runtime_key=rk,
+                        checkpoint_id=cid,
+                    )
+                return existing, False
+
+            upload_payload: bytes | None = archive_bytes
+            if upload_payload is None and body.archive_base64:
+                # 提前估算 base64 长度防止巨型字符串 DoS
+                max_b64_len = ((self.max_upload_bytes + 2) // 3) * 4 + 16
+                if len(body.archive_base64) > max_b64_len:
+                    raise http_error(413, "ARCHIVE_TOO_LARGE", "archiveBase64 载荷超过允许上限。")
+                try:
+                    upload_payload = base64.b64decode(body.archive_base64, validate=True)
+                except (binascii.Error, ValueError) as exc:
+                    raise http_error(400, "INVALID_ARCHIVE_BASE64", "archiveBase64 不是合法 Base64 编码。") from exc
+
+            final_archive_uri = body.archive_uri
+            final_archive_sha = body.archive_sha256
+            if upload_payload is not None:
+                if self.archive_storage is None:
+                    raise http_error(
+                        501,
+                        "ARCHIVE_STORAGE_NOT_CONFIGURED",
+                        "当前实例未配置 archive_storage，无法接收上传归档包。",
+                    )
+                verified_sha = await self._verify_upload_bytes(
+                    upload_payload,
+                    expected_sha256=body.archive_sha256,
+                )
+                stored_uri, stored_sha = await self.archive_storage.put_archive(
+                    f"{rk}/{cid}.tar.gz",
+                    upload_payload,
+                    content_type="application/gzip",
+                )
+                final_archive_uri = stored_uri
+                final_archive_sha = verified_sha or stored_sha
+
+            record = CheckpointRecord(
+                runtime_key=rk,
+                tenant_scope=ts,
+                checkpoint_id=cid,
+                parent_id=body.parent_id,
+                app_version=body.app_version,
+                app_base_commit=body.app_base_commit,
+                min_code_version=body.min_code_version,
+                content_sha256=body.content_sha256,
+                status=body.status,
+                origin=body.origin,
+                evolve_run_id=body.evolve_run_id,
+                bundle=dict(body.bundle),
+                eval_summary=dict(body.eval_summary) if body.eval_summary is not None else None,
+                archive_uri=final_archive_uri,
+                archive_sha256=final_archive_sha,
+            )
+            stored = await self.checkpoint_store.put(record)
+            return stored, True
+
+    async def list_reviews(
+        self,
+        *,
+        runtime_key: str | None = None,
+        tenant_scope: str | None = "global",
+        since: str | None = None,
+        limit: int = 50,
+    ) -> list[CheckpointReviewFeedbackItem]:
+        """返回已产生人工审阅回执的 Checkpoint 列表供 Worker 轮询同步。"""
+        async with domain_error_boundary():
+            rk = validate_runtime_key(runtime_key) if runtime_key else None
+            ts = validate_tenant_scope(tenant_scope) if tenant_scope else None
+            since_dt = _parse_iso_since(since)
+            safe_limit = max(1, min(int(limit), 200))
+            candidates = await self.checkpoint_store.list_checkpoints(
+                rk,
+                tenant_scope=ts,
+                limit=max(safe_limit * 4, 200),
+                offset=0,
+            )
+            feedback: list[tuple[datetime, CheckpointReviewFeedbackItem]] = []
+            for rec in candidates:
+                if rec.status not in _REVIEWED_STATUSES or rec.reviewed_at is None:
+                    continue
+                rev_dt = _as_utc(rec.reviewed_at)
+                if rev_dt is None:
+                    continue
+                if since_dt is not None and rev_dt < since_dt:
+                    continue
+                feedback.append(
+                    (
+                        rev_dt,
+                        CheckpointReviewFeedbackItem(
+                            runtime_key=rec.runtime_key,
+                            tenant_scope=rec.tenant_scope,
+                            checkpoint_id=rec.checkpoint_id,
+                            status=rec.status,
+                            review_note=rec.review_note,
+                            reviewed_by=rec.reviewed_by,
+                            reviewed_by_name=rec.reviewed_by_name,
+                            reviewed_at=rev_dt.isoformat(),
+                        ),
+                    )
+                )
+            feedback.sort(key=lambda pair: (pair[0], pair[1].checkpoint_id))
+            return [item for _, item in feedback[:safe_limit]]
+
+
+__all__ = ["EvolveWorkerHandlers", "TERMINAL_EVOLVE_STAGES"]

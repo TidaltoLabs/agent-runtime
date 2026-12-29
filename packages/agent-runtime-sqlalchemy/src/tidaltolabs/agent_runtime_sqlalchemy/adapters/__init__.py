@@ -5,6 +5,12 @@ from tidaltolabs.agent_runtime_sqlalchemy.adapters.artifact import (
     ObjectStorageSqlArtifactStore,
     StreamingObjectStorageBackend,
 )
+from tidaltolabs.agent_runtime_sqlalchemy.adapters.checkpoint import (
+    MappedSqlCheckpointStore,
+    MappedSqlEvolveRunStore,
+    SqlAlchemyCheckpointStore,
+    SqlAlchemyEvolveRunStore,
+)
 from tidaltolabs.agent_runtime_sqlalchemy.adapters.conversation import MappedSqlConversationStore
 from tidaltolabs.agent_runtime_sqlalchemy.adapters.embedded_audit import (
     CompositeAuditStore,
@@ -26,7 +32,9 @@ __all__ = [
     "EmbeddedAuditOptions",
     "EmbeddedAuditTableSpec",
     "EmbeddedJsonAuditStore",
+    "MappedSqlCheckpointStore",
     "MappedSqlConversationStore",
+    "MappedSqlEvolveRunStore",
     "MappedSqlTaskLedgerStore",
     "MappedSqlToolAuditStore",
     "MessageCodecAdapter",
@@ -35,6 +43,8 @@ __all__ = [
     "ObjectStorageBackend",
     "ObjectStorageSqlArtifactStore",
     "ParentJoinSpec",
+    "SqlAlchemyCheckpointStore",
+    "SqlAlchemyEvolveRunStore",
     "StreamingObjectStorageBackend",
     "TableMappingSpec",
 ]

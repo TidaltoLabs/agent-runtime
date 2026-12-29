@@ -7,7 +7,7 @@ import logging
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Annotated, Any
+from typing import Any
 
 from fastapi import APIRouter, Depends, Header, Query, Request
 from fastapi.params import Depends as DependsParam
@@ -18,27 +18,25 @@ from tidaltolabs.agent_runtime import (
     AsyncJobManager,
     AuditQueryPort,
     CheckpointArchiver,
-    CheckpointRecord,
-    CheckpointStatus,
+    CheckpointArchiveStorage,
     CheckpointStore,
     ConversationAdminPort,
     ConversationRecord,
-    EvolveRunRecord,
     EvolveRunStore,
-    EvolveStage,
-    RuntimeRoutingPolicy,
     TaskLedgerPort,
     TurnLifecycleCoordinator,
 )
 
 from tidaltolabs.agent_runtime_fastapi._helpers import domain_error_boundary
+from tidaltolabs.agent_runtime_fastapi.evolve_routers import (
+    create_evolve_admin_router,
+    create_evolve_worker_router,
+)
 from tidaltolabs.agent_runtime_fastapi.handlers import AgentRuntimeHandlers
 from tidaltolabs.agent_runtime_fastapi.schemas import (
     ActiveRunResponse,
     CancelResponse,
     CapabilitiesResponse,
-    CheckpointReviewBody,
-    CheckpointReviewResponse,
     ConversationDetailResponse,
     CreateConversationBody,
     DeleteResponse,
@@ -46,7 +44,6 @@ from tidaltolabs.agent_runtime_fastapi.schemas import (
     StartTurnBody,
     StartTurnResponse,
     UpdateConversationBody,
-    UpdateRoutingBody,
 )
 
 logger = logging.getLogger(__name__)
@@ -87,7 +84,10 @@ def create_fastapi_router(
     evolve_run_store: EvolveRunStore | None = None,
     checkpoint_archiver: CheckpointArchiver | None = None,
     admin_auth_dependency: Any | None = None,
+    archive_storage: CheckpointArchiveStorage | None = None,
     archive_base_dir: Path | str | None = None,
+    trigger_evolve_run: Callable[..., Any] | None = None,
+    cancel_evolve_run: Callable[..., Any] | None = None,
     include_runs: bool | None = None,
     include_capabilities: bool = True,
     include_conversations: bool | None = None,
@@ -96,6 +96,8 @@ def create_fastapi_router(
     include_tasks: bool | None = None,
     include_artifacts: bool | None = None,
     include_evolve_admin: bool = False,
+    include_evolve_internal: bool = False,
+    internal_auth_dependency: Any | None = None,
 ) -> APIRouter:
     """创建与 `@tidaltolabs/agent-client` 对齐的 REST / SSE FastAPI 路由器（兼容 1.1.0 并支持渐进解耦）。"""
     if user_resolver is not None and auth_dependency is not None:
@@ -181,16 +183,11 @@ def create_fastapi_router(
     eff_runs, eff_conversations = h.include_runs, h.include_conversations
     eff_audits, eff_tasks, eff_artifacts = h.include_audits, h.include_tasks, h.include_artifacts
     eff_evolve_admin = bool(include_evolve_admin or h.include_evolve_admin)
-    admin_dep: Any = None
-    if eff_evolve_admin:
+    if eff_evolve_admin and admin_auth_dependency is None:
         # 安全硬门禁 C88/C94：启用管理路由时强制要求独立管理员鉴权依赖，拒绝裸奔启动
-        if admin_auth_dependency is None:
-            raise ValueError("启用 include_evolve_admin=True 时必须显式传入 admin_auth_dependency。")
-        admin_dep = (
-            admin_auth_dependency
-            if isinstance(admin_auth_dependency, DependsParam)
-            else Depends(admin_auth_dependency)
-        )
+        raise ValueError("启用 include_evolve_admin=True 时必须显式传入 admin_auth_dependency。")
+    if include_evolve_internal and internal_auth_dependency is None:
+        raise ValueError("启用 include_evolve_internal=True 时必须显式传入 internal_auth_dependency。")
 
     def _rm(model: Any) -> Any:
         return None if response_wrapper is not None else model
@@ -327,102 +324,34 @@ def create_fastapi_router(
                 return await h.download_task_artifact(task_uid, user)
 
     if eff_evolve_admin:
-        # 5 类管理端点默认关闭，开启后全部强制走独立的 admin_auth_dependency 鉴权
-        def _admin_actor_name(admin: Any) -> str | None:
-            if admin is None:
-                return None
-            if isinstance(admin, RequestUser):
-                return str(admin.username or admin.user_id)
-            if isinstance(admin, str):
-                return admin
-            try:
-                if admin.username:
-                    return str(admin.username)
-            except AttributeError:
-                pass
-            try:
-                if admin.user_id is not None:
-                    return str(admin.user_id)
-            except AttributeError:
-                pass
-            return str(admin)
+        # 复用独立的 EvolveAdminHandlers / create_evolve_admin_router
+        default_rk = h.coordinator.runner.runtime_key or "default"
+        admin_router = create_evolve_admin_router(
+            checkpoint_store=h.checkpoint_store,
+            evolve_run_store=h.evolve_run_store,
+            admin_auth_dependency=admin_auth_dependency,
+            default_runtime_key=default_rk,
+            archive_storage=archive_storage,
+            archive_base_dir=h.archive_base_dir,
+            checkpoint_archiver=h.checkpoint_archiver,
+            trigger_evolve_run=trigger_evolve_run,
+            cancel_evolve_run=cancel_evolve_run,
+            response_wrapper=response_wrapper,
+        )
+        router.include_router(admin_router)
 
-        @router.get("/checkpoints", response_model=_rm(list[CheckpointRecord]))
-        async def list_checkpoints_endpoint(
-            runtime_key: str | None = Query(default=None, alias="runtimeKey"),
-            tenant_scope: str = Query(default="global", alias="tenantScope"),
-            status: Annotated[CheckpointStatus | None, Query()] = None,
-            app_version: str | None = Query(default=None, alias="appVersion"),
-            limit: int = Query(default=50, ge=1, le=200),
-            offset: int = Query(default=0, ge=0),
-            _admin: Any = admin_dep,
-        ) -> Any:
-            res = await h.list_checkpoints(
-                runtime_key=runtime_key,
-                tenant_scope=tenant_scope,
-                status=status,
-                app_version=app_version,
-                limit=limit,
-                offset=offset,
-            )
-            return await _wrap(res)
-
-        @router.get("/checkpoints/{checkpoint_id}/download")
-        async def download_checkpoint_archive_endpoint(
-            checkpoint_id: str,
-            runtime_key: str | None = Query(default=None, alias="runtimeKey"),
-            tenant_scope: str = Query(default="global", alias="tenantScope"),
-            _admin: Any = admin_dep,
-        ) -> StreamingResponse:
-            return await h.download_checkpoint_archive(
-                checkpoint_id,
-                runtime_key=runtime_key,
-                tenant_scope=tenant_scope,
-            )
-
-        @router.post("/checkpoints/{checkpoint_id}/review", response_model=_rm(CheckpointReviewResponse))
-        async def review_checkpoint_endpoint(
-            checkpoint_id: str,
-            body: CheckpointReviewBody,
-            admin: Any = admin_dep,
-        ) -> Any:
-            res = await h.review_checkpoint(checkpoint_id, body, admin_actor=_admin_actor_name(admin))
-            return await _wrap(res)
-
-        @router.get("/routing", response_model=_rm(RuntimeRoutingPolicy))
-        async def get_routing_endpoint(
-            runtime_key: str | None = Query(default=None, alias="runtimeKey"),
-            tenant_scope: str = Query(default="global", alias="tenantScope"),
-            _admin: Any = admin_dep,
-        ) -> Any:
-            return await _wrap(await h.get_routing(runtime_key=runtime_key, tenant_scope=tenant_scope))
-
-        @router.put("/routing", response_model=_rm(RuntimeRoutingPolicy))
-        async def update_routing_endpoint(
-            body: UpdateRoutingBody,
-            admin: Any = admin_dep,
-        ) -> Any:
-            return await _wrap(await h.update_routing(body, admin_actor=_admin_actor_name(admin)))
-
-        @router.get("/evolve/runs", response_model=_rm(list[EvolveRunRecord]))
-        async def list_evolve_runs_endpoint(
-            runtime_key: str | None = Query(default=None, alias="runtimeKey"),
-            tenant_scope: str | None = Query(default=None, alias="tenantScope"),
-            app_version: str | None = Query(default=None, alias="appVersion"),
-            stage: Annotated[EvolveStage | None, Query()] = None,
-            limit: int = Query(default=50, ge=1, le=200),
-            offset: int = Query(default=0, ge=0),
-            _admin: Any = admin_dep,
-        ) -> Any:
-            res = await h.list_evolve_runs(
-                runtime_key=runtime_key,
-                tenant_scope=tenant_scope,
-                app_version=app_version,
-                stage=stage,
-                limit=limit,
-                offset=offset,
-            )
-            return await _wrap(res)
+    if include_evolve_internal:
+        if h.checkpoint_store is None or h.evolve_run_store is None:
+            raise ValueError("启用 include_evolve_internal=True 时必须同时提供 checkpoint_store 与 evolve_run_store。")
+        worker_router = create_evolve_worker_router(
+            checkpoint_store=h.checkpoint_store,
+            evolve_run_store=h.evolve_run_store,
+            worker_auth_dependency=internal_auth_dependency,
+            archive_storage=archive_storage,
+            checkpoint_archiver=h.checkpoint_archiver,
+            response_wrapper=response_wrapper,
+        )
+        router.include_router(worker_router)
 
     return router
 

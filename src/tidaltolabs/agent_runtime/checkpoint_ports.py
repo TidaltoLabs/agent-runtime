@@ -26,7 +26,7 @@ from tidaltolabs.agent_runtime.errors import (
     CheckpointNotFoundError,
 )
 
-CheckpointStatus = Literal["draft", "eval_passed", "canary", "active", "rejected", "archived"]
+CheckpointStatus = Literal["draft", "eval_passed", "approved", "canary", "active", "rejected", "archived"]
 CheckpointOrigin = Literal["manual", "harness2_evolve"]
 EvolveStage = Literal[
     "collecting",
@@ -42,7 +42,7 @@ EvolveStage = Literal[
 ]
 
 VALID_CHECKPOINT_STATUSES: frozenset[str] = frozenset(
-    {"draft", "eval_passed", "canary", "active", "rejected", "archived"}
+    {"draft", "eval_passed", "approved", "canary", "active", "rejected", "archived"}
 )
 VALID_EVOLVE_STAGES: frozenset[str] = frozenset(
     {
@@ -144,10 +144,24 @@ class CheckpointRecord(BaseModel):
     bundle: dict[str, Any] = Field(default_factory=dict)
     eval_summary: dict[str, Any] | None = None
     archive_uri: str | None = None
+    archive_sha256: str | None = None
     review_note: str | None = None
     reviewed_by: str | None = None
+    reviewed_by_name: str | None = None
     reviewed_at: datetime | None = None
     created_at: datetime = Field(default_factory=utc_now)
+
+    @field_validator("archive_sha256")
+    @classmethod
+    def _check_archive_sha256(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        norm = value.strip().lower()
+        if not norm:
+            return None
+        if not _SHA256_RE.fullmatch(norm):
+            raise ValueError(f"archive_sha256 必须为 64 位小写十六进制字符串: {value!r}")
+        return norm
 
     @field_validator("runtime_key")
     @classmethod
@@ -193,6 +207,7 @@ class CanaryRoutingRule(BaseModel):
     percentage: int | None = Field(default=None, ge=0, le=100)
     allow_users: list[str] = Field(default_factory=list)
     allow_roles: list[str] = Field(default_factory=list)
+    allow_attributes: dict[str, list[str]] = Field(default_factory=dict)
     superadmin_only: bool = False
 
     @model_validator(mode="before")
@@ -268,14 +283,44 @@ def extract_user_roles(ctx: Any) -> frozenset[str]:
     return frozenset(roles_out)
 
 
+def _match_allow_attributes(
+    allow_attributes: Mapping[str, list[str]],
+    user_attributes: Mapping[str, Any],
+) -> bool:
+    """按任意键命中允许值集合评估灰度 `allow_attributes`（零 getattr）。"""
+    nested = user_attributes.get("attributes")
+    nested_map: Mapping[str, Any] = nested if isinstance(nested, Mapping) else {}
+    for key, allowed_raw in allow_attributes.items():
+        if not allowed_raw:
+            continue
+        allowed = {str(item).strip() for item in allowed_raw if str(item).strip()}
+        if not allowed:
+            continue
+        if key in nested_map:
+            ctx_val = nested_map[key]
+        elif key in user_attributes:
+            ctx_val = user_attributes[key]
+        else:
+            continue
+        if ctx_val is None:
+            continue
+        if isinstance(ctx_val, (list, tuple, set, frozenset)):
+            if any(str(v).strip() in allowed for v in ctx_val if v is not None):
+                return True
+        elif str(ctx_val).strip() in allowed:
+            return True
+    return False
+
+
 def match_canary_rule(
     rule: CanaryRoutingRule | Mapping[str, Any],
     *,
     user_id: str,
     is_superadmin: bool,
     user_roles: frozenset[str] = frozenset(),
+    user_attributes: Mapping[str, Any] | None = None,
 ) -> bool:
-    """评估单条灰度路由规则是否命中当前请求主体（支持超管/用户/角色/百分比）。"""
+    """评估单条灰度路由规则是否命中当前请求主体（支持超管/用户/角色/属性/百分比）。"""
     parsed = rule if isinstance(rule, CanaryRoutingRule) else CanaryRoutingRule.model_validate(rule)
     if parsed.superadmin_only and is_superadmin:
         return True
@@ -285,6 +330,12 @@ def match_canary_rule(
         allowed = {str(r).strip().lower() for r in parsed.allow_roles if str(r).strip()}
         if allowed & user_roles:
             return True
+    if (
+        parsed.allow_attributes
+        and user_attributes
+        and _match_allow_attributes(parsed.allow_attributes, user_attributes)
+    ):
+        return True
     if parsed.percentage is not None and parsed.percentage > 0 and user_id:
         bucket = int(hashlib.sha256(user_id.encode("utf-8")).hexdigest()[:8], 16) % 100
         return bucket < min(100, parsed.percentage)
@@ -399,13 +450,23 @@ class CheckpointStore(Protocol):
 
     async def list_checkpoints(
         self,
-        runtime_key: str,
+        runtime_key: str | None = None,
         *,
-        tenant_scope: str = "global",
+        tenant_scope: str | None = "global",
         status: CheckpointStatus | None = None,
+        app_version: str | None = None,
         limit: int = 50,
         offset: int = 0,
     ) -> list[CheckpointRecord]: ...
+
+    async def count_checkpoints(
+        self,
+        *,
+        runtime_key: str | None = None,
+        tenant_scope: str | None = "global",
+        status: CheckpointStatus | None = None,
+        app_version: str | None = None,
+    ) -> int: ...
 
     async def update_review(
         self,
@@ -415,6 +476,7 @@ class CheckpointStore(Protocol):
         status: CheckpointStatus,
         review_note: str | None = None,
         reviewed_by: str | None = None,
+        reviewed_by_name: str | None = None,
         tenant_scope: str = "global",
     ) -> CheckpointRecord | None: ...
 
@@ -430,7 +492,7 @@ class CheckpointStore(Protocol):
 
 @runtime_checkable
 class CheckpointResolver(Protocol):
-    """无表 Checkpoint 入口解析与超管覆盖鉴权窄端口。"""
+    """无表 Checkpoint 入口解析、超管覆盖鉴权与锁定校验窄端口。"""
 
     async def resolve(
         self,
@@ -440,6 +502,8 @@ class CheckpointResolver(Protocol):
         explicit_id: str | None = None,
         tenant_scope: str = "global",
     ) -> PinnedCheckpointRef: ...
+
+    async def verify_pinned_checkpoint(self, pinned: PinnedCheckpointRef) -> CheckpointRecord: ...
 
 
 @runtime_checkable
@@ -462,6 +526,15 @@ class EvolveRunStore(Protocol):
         limit: int = 50,
         offset: int = 0,
     ) -> list[EvolveRunRecord]: ...
+
+    async def count_runs(
+        self,
+        *,
+        runtime_key: str | None = None,
+        tenant_scope: str | None = None,
+        app_version: str | None = None,
+        stage: EvolveStage | None = None,
+    ) -> int: ...
 
 
 # 避免循环导入：在核心协议定义完成后重导出默认零 DB 实现
