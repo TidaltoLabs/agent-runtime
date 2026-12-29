@@ -18,6 +18,7 @@ from tidaltolabs.agent_protocol import (
     CanonicalMessage,
     ContentBlock,
     ContentDeltaPayload,
+    HitlRequestEventPayload,
     PhaseChangedPayload,
     SseEventFrame,
     StepEndPayload,
@@ -27,6 +28,7 @@ from tidaltolabs.agent_protocol import (
     TurnSnapshot,
 )
 
+from tidaltolabs.agent_runtime.checkpoint_ports import PinnedCheckpointRef
 from tidaltolabs.agent_runtime.ports import (
     TOOL_RESULT_KINDS,
     TOOL_RESULT_PLACEHOLDER_CALL_IDS_KEY,
@@ -39,6 +41,13 @@ from tidaltolabs.agent_runtime.ports import (
     default_upsert_tool_results,
 )
 from tidaltolabs.agent_runtime.runner._audit_helper import build_turn_audit_record
+from tidaltolabs.agent_runtime.runner._checkpoint_helper import (
+    acquire_checkpoint_lease,
+    release_checkpoint_lease,
+    remember_hitl_pin,
+    stamp_frame_provenance,
+    stamp_snapshot_provenance,
+)
 from tidaltolabs.agent_runtime.runner.config import SessionIdentity, SessionRunOptions
 from tidaltolabs.agent_runtime.runner.converters import (
     aclosing_iter,
@@ -82,6 +91,7 @@ class RunnerExecutionSession:
         self._overflow_hard_limit_tokens = options.overflow_hard_limit_tokens
         self._fallback_since = options.fallback_since
         self._user_on_context_created = options.on_context_created
+        self._pinned_checkpoint: PinnedCheckpointRef | None = options.pinned_checkpoint
         self._ctx: AgentContext | None = None
 
         self._assistant_chunks: list[str] = []
@@ -102,11 +112,20 @@ class RunnerExecutionSession:
         self._final_text = ""
         self._final_snapshot: TurnSnapshot | None = None
         self._final_audit: TurnAuditRecord | None = None
-        self._acc = TurnFrameAccumulator(
-            run_id=identity.run_id,
-            conversation_uid=identity.conversation_uid,
-            mode=identity.mode,
-        )
+        acc_kwargs: dict[str, Any] = {
+            "run_id": identity.run_id,
+            "conversation_uid": identity.conversation_uid,
+            "mode": identity.mode,
+        }
+        if self._pinned_checkpoint is not None:
+            acc_sig = inspect.signature(TurnFrameAccumulator.__init__)
+            if "runtime_key" in acc_sig.parameters:
+                acc_kwargs["runtime_key"] = self._pinned_checkpoint.runtime_key
+            if "checkpoint_id" in acc_sig.parameters:
+                acc_kwargs["checkpoint_id"] = self._pinned_checkpoint.checkpoint_id
+            if "checkpoint_sha" in acc_sig.parameters:
+                acc_kwargs["checkpoint_sha"] = self._pinned_checkpoint.checkpoint_sha
+        self._acc = TurnFrameAccumulator(**acc_kwargs)
 
     async def _combined_is_cancelled(self) -> bool:
         if self._timed_out or self._was_cancelled:
@@ -414,7 +433,10 @@ class RunnerExecutionSession:
             return self._final_text
         self._saved_assistant = True
         elapsed_ms = max(0, int((time.perf_counter() - self._started_at) * 1000))
-        snap = self._normalize_incomplete_snapshot(self._acc.to_snapshot())
+        snap = stamp_snapshot_provenance(
+            self._normalize_incomplete_snapshot(self._acc.to_snapshot()),
+            self._pinned_checkpoint,
+        )
         is_hitl_paused = (
             snap.status == "awaiting_hitl"
             or snap.phase == "parked_hitl"
@@ -513,6 +535,8 @@ class RunnerExecutionSession:
                     "runId": self._run_id,
                     "turnSnapshot": snap.model_dump(by_alias=True, mode="json"),
                 }
+                if self._pinned_checkpoint is not None:
+                    msg_meta["pinnedCheckpoint"] = self._pinned_checkpoint.to_metadata_dict()
                 if self._reused_fallback_reply:
                     msg_meta["reusedFallbackReply"] = True
                 await self._runner.history.append_messages(
@@ -620,13 +644,19 @@ class RunnerExecutionSession:
         # P0-A：经受信任回调直接写入 AgentContext.system_prefix_override，不再走外部 metadata
         if self._system_prefix_override and not ctx.system_prefix_override:
             ctx.system_prefix_override = self._system_prefix_override
+        if self._pinned_checkpoint is not None:
+            for k, v in self._pinned_checkpoint.to_metadata_dict().items():
+                ctx.metadata.setdefault(k, v)
         if self._user_on_context_created is not None:
             res = self._user_on_context_created(ctx)
             if inspect.isawaitable(res):
                 await res
 
     def build_outcome(self) -> TurnRunOutcome:
-        snap = self._final_snapshot or self._normalize_incomplete_snapshot(self._acc.to_snapshot())
+        snap = self._final_snapshot or stamp_snapshot_provenance(
+            self._normalize_incomplete_snapshot(self._acc.to_snapshot()),
+            self._pinned_checkpoint,
+        )
         elapsed_ms = max(0, int((time.perf_counter() - self._started_at) * 1000))
         audit = self._final_audit or self._build_turn_audit(snap, elapsed_ms)
         final_meta = dict(self._ctx.metadata) if self._ctx is not None else dict(self._turn_input.metadata)
@@ -669,6 +699,7 @@ class RunnerExecutionSession:
         if self._overflow_hard_limit_tokens is not None:
             optional_kwargs["overflow_hard_limit_tokens"] = self._overflow_hard_limit_tokens
         filtered_kwargs = filter_optional_kwargs(self._runner.app.run_turn, optional_kwargs)
+        lease = acquire_checkpoint_lease(self._runner.checkpoint_resolver, self._pinned_checkpoint)
         try:
             async with aclosing_iter(
                 self._runner.app.run_turn(
@@ -688,7 +719,15 @@ class RunnerExecutionSession:
                     frame = await self._apply_frame_transform(raw_frame)
                     if frame is None:
                         continue
+                    frame = stamp_frame_provenance(frame, self._pinned_checkpoint)
                     self._acc.apply(frame)
+                    if isinstance(frame.payload, HitlRequestEventPayload):
+                        remember_hitl_pin(
+                            self._runner._hitl_pins,
+                            conversation_uid=self._conversation_uid,
+                            request_id=frame.payload.request_id,
+                            pinned=self._pinned_checkpoint,
+                        )
                     if isinstance(frame.payload, PhaseChangedPayload):
                         if not frame.payload.is_subagent and frame.payload.to_phase in {
                             "call_llm",
@@ -745,6 +784,7 @@ class RunnerExecutionSession:
             self._unhandled_exc = exc
             raise
         finally:
+            release_checkpoint_lease(lease)
             # 使用显式 _flush_task 由外层宽限期内等待/硬超时取消，消除裸 asyncio.shield 孤儿任务
             flush_task = self._ensure_flush_task()
             if not flush_task.done():

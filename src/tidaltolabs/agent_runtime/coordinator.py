@@ -35,8 +35,8 @@ from tidaltolabs.agent_runtime.runner import (
     stringify_principal,
 )
 from tidaltolabs.agent_runtime.runner._audit_helper import _is_non_timeout_terminal_written
+from tidaltolabs.agent_runtime.runner._runner_init import _validate_positive_finite
 from tidaltolabs.agent_runtime.runner.converters import AsyncClosable, aclosing_iter
-from tidaltolabs.agent_runtime.runner.turn_runner import _validate_positive_finite
 
 
 @dataclass(slots=True)
@@ -198,8 +198,11 @@ class TurnLifecycleCoordinator:
         fallback_since: datetime | None = None,
         on_context_created: Callable[[AgentContext], Awaitable[None] | None] | None = None,
         timeout_seconds: float | None = None,
+        runtime_key: str | None = None,
+        explicit_checkpoint_id: str | None = None,
+        tenant_scope: str | None = None,
     ) -> tuple[str, str]:
-        """校验模式权限、抢占 Broker 锁、加载历史、落库 user 消息并启动异步运行流。"""
+        """校验模式权限、Pin-on-Ingress 锁定 Checkpoint、抢占 Broker 锁并启动异步运行流。"""
         eff_timeout = (
             _validate_positive_finite(timeout_seconds, name="timeout_seconds")
             if timeout_seconds is not None
@@ -211,6 +214,22 @@ class TurnLifecycleCoordinator:
 
         mode_spec = self.app.get_mode(mode)
         mode_spec.access_policy.check_mode_access(mode_spec.name, principal)
+
+        # Pin-on-Ingress：在抢占 Broker 槽位前完成超管覆盖校验与版本解析，确保 403 零脏状态且 RunMeta 焊死溯源
+        pinned = await self.runner.resolve_checkpoint_for_request(
+            conversation_uid=conversation_uid,
+            user_id=user_id,
+            username=username,
+            mode=mode,
+            principal=principal,
+            hitl_resolution=hitl_resolution,
+            runtime_key=runtime_key,
+            explicit_checkpoint_id=explicit_checkpoint_id,
+            tenant_scope=tenant_scope,
+        )
+        run_metadata = dict(metadata or {})
+        if pinned is not None:
+            run_metadata.update(pinned.to_metadata_dict())
 
         gate = _PreparedTurnGate()
 
@@ -453,7 +472,7 @@ class TurnLifecycleCoordinator:
             user_id=user_id,
             runner_factory=_runner,
             run_id=run_id,
-            metadata=dict(metadata or {}),
+            metadata=run_metadata,
         )
         try:
             load_req = TurnLoadRequest(
@@ -469,6 +488,10 @@ class TurnLifecycleCoordinator:
                 context_summary_override=context_summary_override,
                 persist_user_message=True,
                 fallback_since=fallback_since,
+                runtime_key=runtime_key,
+                explicit_checkpoint_id=explicit_checkpoint_id,
+                tenant_scope=tenant_scope,
+                pinned_checkpoint=pinned,
             )
             if deadline is None:
                 prepared = await self.runner.prepare_turn(load_req)

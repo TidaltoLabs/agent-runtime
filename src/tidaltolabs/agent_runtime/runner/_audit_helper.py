@@ -11,6 +11,7 @@ from tidaltolabs.agent_protocol import (
     normalize_guard_source,
 )
 
+from tidaltolabs.agent_runtime.runner._checkpoint_helper import extract_snapshot_provenance
 from tidaltolabs.agent_runtime.runner.converters import stringify_principal
 
 
@@ -77,6 +78,7 @@ def build_turn_audit_record(
     raw_model_slot = telem.get("modelSlot")
     raw_provider_id = telem.get("providerId")
     raw_fast_lane = telem.get("fastLaneRoute")
+    audit_kwargs: dict[str, Any] = extract_snapshot_provenance(snap, telem)
     return TurnAuditRecord(
         run_id=run_id,
         conversation_uid=conversation_uid,
@@ -110,6 +112,7 @@ def build_turn_audit_record(
         error_code=str(err_code) if err_code is not None else None,
         error_message=str(err_msg) if err_msg is not None else None,
         telemetry=dict(telem),
+        **audit_kwargs,
     )
 
 

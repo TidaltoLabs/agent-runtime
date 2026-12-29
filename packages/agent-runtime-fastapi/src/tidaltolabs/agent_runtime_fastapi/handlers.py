@@ -6,6 +6,7 @@ import contextlib
 import inspect
 import uuid
 from collections.abc import AsyncIterator
+from pathlib import Path
 from typing import Any
 from urllib.parse import quote
 
@@ -20,13 +21,25 @@ from tidaltolabs.agent_runtime import (
     ArtifactStore,
     AsyncJobManager,
     AuditQueryPort,
+    CheckpointAccessError,
+    CheckpointArchiver,
+    CheckpointRecord,
+    CheckpointStatus,
+    CheckpointStore,
     ConversationAdminPort,
     ConversationRecord,
+    EvolveRunRecord,
+    EvolveRunStore,
+    EvolveStage,
     RunNotFoundError,
+    RuntimeRoutingPolicy,
     TaskLedgerPort,
     TurnHistoryPort,
     TurnLifecycleCoordinator,
     stringify_principal,
+    validate_checkpoint_id,
+    validate_runtime_key,
+    validate_tenant_scope,
 )
 
 from tidaltolabs.agent_runtime_fastapi._helpers import (
@@ -45,12 +58,15 @@ from tidaltolabs.agent_runtime_fastapi.schemas import (
     CapabilityFeatures,
     CapabilityModeItem,
     CapabilityPluginItem,
+    CheckpointReviewBody,
+    CheckpointReviewResponse,
     ConversationDetailResponse,
     CreateConversationBody,
     DeleteResponse,
     StartTurnBody,
     StartTurnResponse,
     UpdateConversationBody,
+    UpdateRoutingBody,
 )
 
 
@@ -70,12 +86,17 @@ class AgentRuntimeHandlers:
         artifacts: ArtifactStore | None = None,
         audits: AuditQueryPort | None = None,
         jobs: AsyncJobManager | None = None,
+        checkpoint_store: CheckpointStore | None = None,
+        evolve_run_store: EvolveRunStore | None = None,
+        checkpoint_archiver: CheckpointArchiver | None = None,
         include_runs: bool = True,
         include_conversations: bool = True,
         include_hitl: bool = True,
         include_audits: bool = True,
         include_tasks: bool = True,
         include_artifacts: bool = True,
+        include_evolve_admin: bool = False,
+        archive_base_dir: Path | str | None = None,
     ) -> None:
         self.coordinator = coordinator
         self.conversations: ConversationAdminPort | None = conversations or (
@@ -87,6 +108,10 @@ class AgentRuntimeHandlers:
         self.jobs: AsyncJobManager | None = jobs or coordinator.jobs
         self.task_ledger: TaskLedgerPort | None = task_ledger
         self.artifacts: ArtifactStore | None = artifacts
+        self.checkpoint_store: CheckpointStore | None = checkpoint_store
+        self.evolve_run_store: EvolveRunStore | None = evolve_run_store
+        self.checkpoint_archiver: CheckpointArchiver = checkpoint_archiver or CheckpointArchiver()
+        self.archive_base_dir: Path | None = Path(archive_base_dir).resolve() if archive_base_dir is not None else None
 
         self.include_runs = bool(include_runs)
         self.include_conversations = bool(include_conversations)
@@ -94,6 +119,7 @@ class AgentRuntimeHandlers:
         self.include_audits = bool(include_audits)
         self.include_tasks = bool(include_tasks)
         self.include_artifacts = bool(include_artifacts)
+        self.include_evolve_admin = bool(include_evolve_admin)
 
         # 无表模式启动期门禁：拒绝缺失历史端口或无法执行跨用户属主校验的旧 TurnHistoryPort 实现
         self.stateless_history: TurnHistoryPort | None = None
@@ -191,6 +217,8 @@ class AgentRuntimeHandlers:
             principal=user.principal,
             hitl_resolution=to_hitl_resolution(body.hitl_resolution),
             metadata=safe_metadata,
+            runtime_key=body.runtime_key,
+            explicit_checkpoint_id=body.explicit_checkpoint_id,
         )
 
     async def start_turn(self, body: StartTurnBody, user: Any) -> StartTurnResponse:
@@ -558,6 +586,204 @@ class AgentRuntimeHandlers:
             if task.artifact is None or not task.artifact.storage_key:
                 raise http_error(404, "ARTIFACT_NOT_FOUND", f"任务 {task_uid} 尚无可下载产物。")
             return await self._stream_artifact_by_key(task.artifact.storage_key, user)
+
+    def _require_checkpoint_store(self) -> CheckpointStore:
+        if self.checkpoint_store is None:
+            raise http_error(404, "CHECKPOINTS_DISABLED", "当前实例未挂载 CheckpointStore 端口。")
+        return self.checkpoint_store
+
+    def _require_evolve_run_store(self) -> EvolveRunStore:
+        if self.evolve_run_store is None:
+            raise http_error(404, "EVOLVE_RUNS_DISABLED", "当前实例未挂载 EvolveRunStore 端口。")
+        return self.evolve_run_store
+
+    def _default_runtime_key(self, runtime_key: str | None) -> str:
+        eff = runtime_key or self.coordinator.runner.runtime_key or "default"
+        return validate_runtime_key(eff)
+
+    def _resolve_safe_archive_path(self, archive_uri: str) -> Path:
+        raw = archive_uri[7:] if archive_uri.startswith("file://") else archive_uri
+        if not raw or "\x00" in raw:
+            raise http_error(400, "INVALID_ARCHIVE_URI", "归档包 URI 非法。")
+        candidate = Path(raw)
+        if candidate.is_symlink():
+            raise CheckpointAccessError("禁止下载符号链接归档包。")
+        resolved = candidate.resolve()
+        if self.archive_base_dir is not None:
+            try:
+                resolved.relative_to(self.archive_base_dir)
+            except ValueError as exc:
+                raise CheckpointAccessError("归档包路径逃逸出受控根目录。") from exc
+        if not resolved.is_file():
+            raise http_error(404, "ARCHIVE_NOT_FOUND", "Checkpoint 归档包文件不存在。")
+        return resolved
+
+    async def list_checkpoints(
+        self,
+        *,
+        runtime_key: str | None = None,
+        tenant_scope: str = "global",
+        status: CheckpointStatus | None = None,
+        app_version: str | None = None,
+        limit: int = 50,
+        offset: int = 0,
+    ) -> list[CheckpointRecord]:
+        """管理端点：列出不可变 Checkpoint 版本系列。"""
+        async with domain_error_boundary():
+            store = self._require_checkpoint_store()
+            rk = self._default_runtime_key(runtime_key)
+            ts = validate_tenant_scope(tenant_scope)
+            items = await store.list_checkpoints(
+                rk,
+                tenant_scope=ts,
+                status=status,
+                limit=limit,
+                offset=offset,
+            )
+            if app_version:
+                items = [item for item in items if item.app_version == app_version]
+            return items
+
+    async def download_checkpoint_archive(
+        self,
+        checkpoint_id: str,
+        *,
+        runtime_key: str | None = None,
+        tenant_scope: str = "global",
+    ) -> StreamingResponse:
+        """管理端点：校验防穿越与 SHA-256 完整性后下载确定性 `.tar.gz` 归档包。"""
+        async with domain_error_boundary():
+            store = self._require_checkpoint_store()
+            cid = validate_checkpoint_id(checkpoint_id)
+            rk = self._default_runtime_key(runtime_key)
+            ts = validate_tenant_scope(tenant_scope)
+            rec = await store.get(rk, cid, tenant_scope=ts)
+            if rec is None:
+                raise http_error(404, "CHECKPOINT_NOT_FOUND", f"Checkpoint {cid} 不存在。")
+            if not rec.archive_uri:
+                raise http_error(404, "ARCHIVE_NOT_FOUND", f"Checkpoint {cid} 未关联可下载归档包。")
+            archive_path = self._resolve_safe_archive_path(rec.archive_uri)
+            verify_res = self.checkpoint_archiver.verify(archive_path)
+            filename = f"ckpt_{rk}_{cid}.tar.gz"
+            encoded_name = quote(filename, safe="")
+            file_size = archive_path.stat().st_size
+
+            async def _iter_archive() -> AsyncIterator[bytes]:
+                with archive_path.open("rb") as fh:
+                    while True:
+                        chunk = fh.read(65536)
+                        if not chunk:
+                            break
+                        yield chunk
+
+            return StreamingResponse(
+                _iter_archive(),
+                media_type="application/gzip",
+                headers={
+                    "Content-Disposition": f"attachment; filename*=UTF-8''{encoded_name}",
+                    "X-Content-Type-Options": "nosniff",
+                    "X-Checkpoint-Sha256": verify_res.sha256,
+                    "Content-Length": str(file_size),
+                },
+            )
+
+    async def review_checkpoint(
+        self,
+        checkpoint_id: str,
+        body: CheckpointReviewBody,
+        *,
+        admin_actor: str | None = None,
+    ) -> CheckpointReviewResponse:
+        """管理端点：提交 Checkpoint 人工审阅结论（approve/reject，不改不可变 bundle）。"""
+        async with domain_error_boundary():
+            store = self._require_checkpoint_store()
+            cid = validate_checkpoint_id(checkpoint_id)
+            rk = self._default_runtime_key(body.runtime_key)
+            ts = validate_tenant_scope(body.tenant_scope)
+            next_status: CheckpointStatus = "active" if body.decision == "approve" else "rejected"
+            reviewer = body.reviewed_by or admin_actor
+            updated = await store.update_review(
+                rk,
+                cid,
+                status=next_status,
+                review_note=body.reason,
+                reviewed_by=reviewer,
+                tenant_scope=ts,
+            )
+            if updated is None:
+                raise http_error(404, "CHECKPOINT_NOT_FOUND", f"Checkpoint {cid} 不存在。")
+            return CheckpointReviewResponse(
+                checkpoint_id=updated.checkpoint_id,
+                status=updated.status,
+                decision=body.decision,
+                review_note=updated.review_note,
+                reviewed_by=updated.reviewed_by,
+                reviewed_at=updated.reviewed_at.isoformat() if updated.reviewed_at is not None else None,
+            )
+
+    async def get_routing(
+        self,
+        *,
+        runtime_key: str | None = None,
+        tenant_scope: str = "global",
+    ) -> RuntimeRoutingPolicy:
+        """管理端点：读取当前运行时路由与灰度策略。"""
+        async with domain_error_boundary():
+            store = self._require_checkpoint_store()
+            rk = self._default_runtime_key(runtime_key)
+            ts = validate_tenant_scope(tenant_scope)
+            policy = await store.get_routing(rk, tenant_scope=ts)
+            if policy is None:
+                raise http_error(404, "ROUTING_NOT_FOUND", f"运行时 {rk} 尚未配置路由策略。")
+            return policy
+
+    async def update_routing(
+        self,
+        body: UpdateRoutingBody,
+        *,
+        admin_actor: str | None = None,
+    ) -> RuntimeRoutingPolicy:
+        """管理端点：更新运行时 `active_checkpoint_id` 与灰度规则。"""
+        async with domain_error_boundary():
+            store = self._require_checkpoint_store()
+            rk = self._default_runtime_key(body.runtime_key)
+            ts = validate_tenant_scope(body.tenant_scope)
+            cid = validate_checkpoint_id(body.active_checkpoint_id)
+            rec = await store.get(rk, cid, tenant_scope=ts)
+            if rec is None:
+                raise http_error(404, "CHECKPOINT_NOT_FOUND", f"目标 Checkpoint {cid} 不存在。")
+            policy = RuntimeRoutingPolicy(
+                runtime_key=rk,
+                tenant_scope=ts,
+                active_checkpoint_id=cid,
+                canary_rules=list(body.canary_rules),
+                updated_by=body.updated_by or admin_actor,
+            )
+            return await store.set_routing(policy)
+
+    async def list_evolve_runs(
+        self,
+        *,
+        runtime_key: str | None = None,
+        tenant_scope: str | None = None,
+        app_version: str | None = None,
+        stage: EvolveStage | None = None,
+        limit: int = 50,
+        offset: int = 0,
+    ) -> list[EvolveRunRecord]:
+        """管理端点：分页查询 Harness² 演进运行可观测账本。"""
+        async with domain_error_boundary():
+            store = self._require_evolve_run_store()
+            rk = validate_runtime_key(runtime_key) if runtime_key else None
+            ts = validate_tenant_scope(tenant_scope) if tenant_scope else None
+            return await store.list_runs(
+                runtime_key=rk,
+                tenant_scope=ts,
+                app_version=app_version,
+                stage=stage,
+                limit=limit,
+                offset=offset,
+            )
 
 
 __all__ = ["AgentRuntimeHandlers"]

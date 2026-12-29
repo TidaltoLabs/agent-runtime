@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, Any
 from tidaltolabs.agent_core import AgentContext, TurnInput
 from tidaltolabs.agent_core.state import BeforeStepCallback, OnStepPersistedCallback
 
+from tidaltolabs.agent_runtime.checkpoint_ports import CheckpointResolver, PinnedCheckpointRef
 from tidaltolabs.agent_runtime.ports import (
     AuditSink,
     EmptyReplyFallbackPort,
@@ -38,6 +39,7 @@ class TurnPorts:
     empty_reply_fallback: EmptyReplyFallbackPort | None = None
     audits: AuditSink | None = None
     jobs: AsyncJobManager | None = None
+    checkpoint_resolver: CheckpointResolver | None = None
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -56,6 +58,8 @@ class TurnRunnerConfig:
     paused_sibling_placeholder: str | None = None
     default_timeout_seconds: float | None = None
     timeout_grace_seconds: float = 15.0
+    runtime_key: str | None = None
+    default_tenant_scope: str = "global"
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -86,6 +90,7 @@ class SessionRunOptions:
     overflow_hard_limit_tokens: int | None = None
     fallback_since: datetime | None = None
     on_context_created: Callable[[AgentContext], Awaitable[None] | None] | None = None
+    pinned_checkpoint: PinnedCheckpointRef | None = None
 
 
 __all__ = [

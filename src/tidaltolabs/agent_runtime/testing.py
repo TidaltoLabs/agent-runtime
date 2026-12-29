@@ -25,7 +25,20 @@ from tidaltolabs.agent_runtime._testing_fakes import (
 )
 from tidaltolabs.agent_runtime.artifacts import ArtifactStore
 from tidaltolabs.agent_runtime.audit import AuditStore
-from tidaltolabs.agent_runtime.errors import ArtifactSecurityError, ConversationAccessError
+from tidaltolabs.agent_runtime.checkpoint_ports import (
+    CheckpointRecord,
+    CheckpointStore,
+    EvolveRunRecord,
+    EvolveRunStore,
+    InMemoryCheckpointStore,
+    InMemoryEvolveRunStore,
+    RuntimeRoutingPolicy,
+)
+from tidaltolabs.agent_runtime.errors import (
+    ArtifactSecurityError,
+    CheckpointConflictError,
+    ConversationAccessError,
+)
 from tidaltolabs.agent_runtime.hitl_store import HitlDraft, HitlDraftStore
 from tidaltolabs.agent_runtime.ports import (
     TOOL_RESULT_PLACEHOLDER_META_KEY,
@@ -609,13 +622,149 @@ async def assert_tool_result_pairing_port_batch_contract(
     assert c2_texts == ["batch-v2"], "批量 upsert_tool_results 必须原地幂等覆写"
 
 
+async def verify_checkpoint_store_contract(
+    store: CheckpointStore,
+    *,
+    runtime_key: str = "contract-rt",
+    tenant_scope: str = "global",
+) -> None:
+    """校验 CheckpointStore 窄端口契约（不可变摘要、冲突保护、审阅元信息更新与路由读写）。"""
+    cid_a = f"ckpt_a_{uuid.uuid4().hex[:8]}"
+    cid_b = f"ckpt_b_{uuid.uuid4().hex[:8]}"
+    rec_a = CheckpointRecord(
+        runtime_key=runtime_key,
+        tenant_scope=tenant_scope,
+        checkpoint_id=cid_a,
+        app_version="1.3.0",
+        bundle={"system_prompts": {"core": "v1"}},
+    )
+    stored_a = await store.put(rec_a)
+    assert stored_a.checkpoint_id == cid_a
+    assert stored_a.content_sha256 == rec_a.content_sha256
+
+    fetched_a = await store.get(runtime_key, cid_a, tenant_scope=tenant_scope)
+    assert fetched_a is not None and fetched_a.content_sha256 == rec_a.content_sha256
+
+    # 幂等重放相同摘要必须成功
+    replayed = await store.put(rec_a)
+    assert replayed.content_sha256 == rec_a.content_sha256
+
+    # 同 ID 不同 bundle 摘要必须拒收（不可变约束）
+    tampered = CheckpointRecord(
+        runtime_key=runtime_key,
+        tenant_scope=tenant_scope,
+        checkpoint_id=cid_a,
+        app_version="1.3.0",
+        bundle={"system_prompts": {"core": "tampered"}},
+    )
+    try:
+        await store.put(tampered)
+    except CheckpointConflictError:
+        pass
+    else:
+        raise AssertionError("同 ID 不同摘要的 put 必须抛出 CheckpointConflictError")
+
+    rec_b = CheckpointRecord(
+        runtime_key=runtime_key,
+        tenant_scope=tenant_scope,
+        checkpoint_id=cid_b,
+        parent_id=cid_a,
+        app_version="1.3.0",
+        status="eval_passed",
+        bundle={"system_prompts": {"core": "v2"}},
+    )
+    await store.put(rec_b)
+
+    listed = await store.list_checkpoints(runtime_key, tenant_scope=tenant_scope)
+    assert {item.checkpoint_id for item in listed} >= {cid_a, cid_b}
+
+    reviewed = await store.update_review(
+        runtime_key,
+        cid_b,
+        status="active",
+        review_note="契约验收通过",
+        reviewed_by="contract_reviewer",
+        tenant_scope=tenant_scope,
+    )
+    assert reviewed is not None
+    assert reviewed.status == "active"
+    assert reviewed.review_note == "契约验收通过"
+    assert reviewed.content_sha256 == rec_b.content_sha256, "update_review 严禁篡改 content_sha256"
+
+    policy = RuntimeRoutingPolicy(
+        runtime_key=runtime_key,
+        tenant_scope=tenant_scope,
+        active_checkpoint_id=cid_b,
+        canary_rules=[{"checkpointId": cid_a, "superadminOnly": True}],
+        updated_by="contract_reviewer",
+    )
+    await store.set_routing(policy)
+    got_policy = await store.get_routing(runtime_key, tenant_scope=tenant_scope)
+    assert got_policy is not None and got_policy.active_checkpoint_id == cid_b
+
+
+async def verify_evolve_run_store_contract(
+    store: EvolveRunStore,
+    *,
+    runtime_key: str = "contract-rt",
+    tenant_scope: str = "global",
+) -> None:
+    """校验 EvolveRunStore 窄端口契约（创建、冲突拒收、状态更新与多维过滤查询）。"""
+    run_id = f"ev_{uuid.uuid4().hex[:8]}"
+    created = EvolveRunRecord(
+        evolve_run_id=run_id,
+        runtime_key=runtime_key,
+        tenant_scope=tenant_scope,
+        app_version="1.3.0",
+        trigger_source="manual",
+        stage="collecting",
+        tokens_used=120,
+        cost_usd=0.01,
+    )
+    stored = await store.create_run(created)
+    assert stored.evolve_run_id == run_id
+
+    try:
+        await store.create_run(created)
+    except CheckpointConflictError:
+        pass
+    else:
+        raise AssertionError("重复 evolve_run_id 的 create_run 必须抛出 CheckpointConflictError")
+
+    fetched = await store.get_run(run_id)
+    assert fetched is not None and fetched.stage == "collecting"
+
+    updated = created.model_copy(
+        update={
+            "stage": "awaiting_review",
+            "diag_score": 0.92,
+            "regression_score": 1.0,
+            "holdout_score": 0.88,
+            "tokens_used": 640,
+            "cost_usd": 0.05,
+        }
+    )
+    saved = await store.update_run(updated)
+    assert saved.stage == "awaiting_review" and saved.holdout_score == 0.88
+
+    by_stage = await store.list_runs(
+        runtime_key=runtime_key,
+        tenant_scope=tenant_scope,
+        app_version="1.3.0",
+        stage="awaiting_review",
+    )
+    assert any(item.evolve_run_id == run_id for item in by_stage)
+
+
 assert_tool_result_pairing_port_contract = verify_tool_result_pairing_contract
 assert_empty_reply_fallback_port_contract = verify_empty_reply_fallback_contract
 
 
 __all__ = [
+    "InMemoryCheckpointStore",
     "InMemoryConversationStore",
     "InMemoryEmptyReplyFallbackPort",
+    "InMemoryEvolveRunStore",
     "InMemoryObjectStorageBackend",
     "InMemoryToolResultPairingPort",
     "InMemoryTurnPorts",
@@ -624,8 +773,10 @@ __all__ = [
     "assert_tool_result_pairing_port_contract",
     "verify_artifact_store_contract",
     "verify_audit_store_contract",
+    "verify_checkpoint_store_contract",
     "verify_conversation_store_contract",
     "verify_empty_reply_fallback_contract",
+    "verify_evolve_run_store_contract",
     "verify_hitl_draft_store_contract",
     "verify_history_port_contract",
     "verify_task_ledger_contract",

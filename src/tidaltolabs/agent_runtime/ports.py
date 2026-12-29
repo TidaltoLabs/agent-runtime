@@ -23,6 +23,8 @@ from tidaltolabs.agent_protocol import (
     TurnSnapshot,
 )
 
+from tidaltolabs.agent_runtime.checkpoint_ports import PinnedCheckpointRef
+
 logger = logging.getLogger(__name__)
 
 
@@ -64,6 +66,10 @@ class TurnLoadRequest:
     context_summary_override: str | None = None
     persist_user_message: bool = True
     fallback_since: datetime | None = None
+    runtime_key: str | None = None
+    explicit_checkpoint_id: str | None = None
+    tenant_scope: str | None = None
+    pinned_checkpoint: PinnedCheckpointRef | None = None
 
 
 @dataclass(slots=True)
@@ -79,6 +85,7 @@ class PreparedTurn:
     micro_compact_trigger_tokens: int | None = None
     overflow_hard_limit_tokens: int | None = None
     fallback_since: datetime | None = None
+    pinned_checkpoint: PinnedCheckpointRef | None = None
 
 
 @dataclass(slots=True)

@@ -63,6 +63,8 @@ class StartTurnBody(_CamelModel):
     mode: str = "default"
     conversation_uid: str | None = None
     hitl_resolution: HitlResolutionBody | None = None
+    explicit_checkpoint_id: str | None = None
+    runtime_key: str | None = None
     metadata: dict[str, Any] = Field(default_factory=dict)
 
     @field_validator("metadata")
@@ -152,6 +154,37 @@ class CapabilitiesResponse(_CamelModel):
     features: CapabilityFeatures
 
 
+class CheckpointReviewBody(_CamelModel):
+    """Checkpoint 人工审阅请求体（对齐 `@tidaltolabs/agent-client`）。"""
+
+    decision: Literal["approve", "reject"]
+    reason: str | None = None
+    runtime_key: str | None = None
+    tenant_scope: str = "global"
+    reviewed_by: str | None = None
+
+
+class CheckpointReviewResponse(_CamelModel):
+    """Checkpoint 人工审阅响应体。"""
+
+    checkpoint_id: str
+    status: str
+    decision: Literal["approve", "reject"]
+    review_note: str | None = None
+    reviewed_by: str | None = None
+    reviewed_at: str | None = None
+
+
+class UpdateRoutingBody(_CamelModel):
+    """切换运行时 Checkpoint 路由与灰度指针请求体。"""
+
+    runtime_key: str | None = None
+    tenant_scope: str = "global"
+    active_checkpoint_id: str = Field(min_length=1)
+    canary_rules: list[dict[str, Any]] = Field(default_factory=list)
+    updated_by: str | None = None
+
+
 __all__ = [
     "ActiveRunResponse",
     "AsyncTaskRecord",
@@ -160,6 +193,8 @@ __all__ = [
     "CapabilityFeatures",
     "CapabilityModeItem",
     "CapabilityPluginItem",
+    "CheckpointReviewBody",
+    "CheckpointReviewResponse",
     "ConversationDetailResponse",
     "ConversationRecord",
     "CreateConversationBody",
@@ -170,4 +205,5 @@ __all__ = [
     "ToolAuditRecord",
     "TurnAuditRecord",
     "UpdateConversationBody",
+    "UpdateRoutingBody",
 ]

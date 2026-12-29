@@ -18,9 +18,12 @@ from tidaltolabs.agent_runtime_fastapi.schemas import (
     CapabilityFeatures,
     CapabilityModeItem,
     CapabilityPluginItem,
+    CheckpointReviewBody,
+    CheckpointReviewResponse,
     ConversationDetailResponse,
     DeleteResponse,
     StartTurnResponse,
+    UpdateRoutingBody,
 )
 
 __version__ = "1.2.0"
@@ -34,6 +37,8 @@ __all__ = [
     "CapabilityFeatures",
     "CapabilityModeItem",
     "CapabilityPluginItem",
+    "CheckpointReviewBody",
+    "CheckpointReviewResponse",
     "ConversationDetailResponse",
     "CreateConversationBody",
     "DeleteResponse",
@@ -43,6 +48,7 @@ __all__ = [
     "StartTurnBody",
     "StartTurnResponse",
     "UpdateConversationBody",
+    "UpdateRoutingBody",
     "UserResolver",
     "create_fastapi_router",
 ]

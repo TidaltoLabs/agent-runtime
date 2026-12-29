@@ -6,10 +6,10 @@ import asyncio
 import contextlib
 import inspect
 import logging
-import math
 import time
 import uuid
 import weakref
+from collections import OrderedDict
 from collections.abc import AsyncIterator, Awaitable, Callable
 from typing import Any
 
@@ -24,9 +24,12 @@ from tidaltolabs.agent_protocol import (
     TurnSnapshot,
 )
 
+from tidaltolabs.agent_runtime.checkpoint_ports import (
+    CheckpointResolver,
+    PinnedCheckpointRef,
+    validate_runtime_key,
+)
 from tidaltolabs.agent_runtime.ports import (
-    DEFAULT_PAUSED_SIBLING_PLACEHOLDER_EN,
-    DEFAULT_PAUSED_SIBLING_PLACEHOLDER_ZH,
     FrameConsumer,
     PreparedTurn,
     SummaryPort,
@@ -35,6 +38,13 @@ from tidaltolabs.agent_runtime.ports import (
     TurnRunOutcome,
 )
 from tidaltolabs.agent_runtime.runner._audit_helper import _is_non_timeout_terminal_written
+from tidaltolabs.agent_runtime.runner._checkpoint_helper import resolve_checkpoint_for_turn
+from tidaltolabs.agent_runtime.runner._runner_init import (
+    _make_weak_audit_listener,
+    _resolve_paused_sibling_placeholder,
+    _validate_pairing_port,
+    _validate_positive_finite,
+)
 from tidaltolabs.agent_runtime.runner.config import (
     DEFAULT_PERSIST_EMPTY_DELIVERABLE_ASSISTANT,
     SessionIdentity,
@@ -53,72 +63,6 @@ from tidaltolabs.agent_runtime.runner.session import RunnerExecutionSession
 from tidaltolabs.agent_runtime.stores import ConversationAdminPort
 
 logger = logging.getLogger(__name__)
-
-
-def _validate_positive_finite(value: float, *, name: str) -> float:
-    """校验超时时长必须为有限正数且拒收 bool。"""
-    if (
-        isinstance(value, bool)
-        or not isinstance(value, (int, float))
-        or not math.isfinite(float(value))
-        or float(value) <= 0
-    ):
-        raise ValueError(f"{name} 必须为有限正数: {value!r}")
-    return float(value)
-
-
-def _resolve_paused_sibling_placeholder(app: AgentRuntimeApp, explicit: str | None) -> str:
-    """显式配置优先，否则按 `app.prompt_catalog.locale` 自动派生中/英文暂停占位文案（零 getattr）。"""
-    if explicit is not None:
-        return explicit
-    raw_locale: Any = None
-    try:
-        catalog = app.prompt_catalog
-    except AttributeError:
-        catalog = None
-    if catalog is not None:
-        try:
-            raw_locale = catalog.locale
-        except AttributeError:
-            raw_locale = None
-    if isinstance(raw_locale, str) and raw_locale.strip().lower().startswith("en"):
-        return DEFAULT_PAUSED_SIBLING_PLACEHOLDER_EN
-    return DEFAULT_PAUSED_SIBLING_PLACEHOLDER_ZH
-
-
-def _validate_pairing_port(pairing: Any) -> bool:
-    """Fail-Fast 校验 pairing_port 必需方法并探测是否支持批量 `upsert_tool_results`（零 getattr）。"""
-    for req_name in ("repair_paused_siblings", "upsert_tool_result"):
-        try:
-            fn = pairing.repair_paused_siblings if req_name == "repair_paused_siblings" else pairing.upsert_tool_result
-        except AttributeError as exc:
-            raise TypeError(f"pairing_port 缺少必需方法 {req_name}") from exc
-        if not callable(fn):
-            raise TypeError(f"pairing_port.{req_name} 必须为可调用对象")
-    try:
-        batch_fn = pairing.upsert_tool_results
-    except AttributeError:
-        return False
-    return callable(batch_fn)
-
-
-def _make_weak_audit_listener(
-    runner_ref: weakref.ReferenceType[TurnRunner],
-    *,
-    registry: Any,
-    key: str,
-) -> Callable[[ToolAuditEvent, AgentContext], Awaitable[None]]:
-    """构造弱引用工具审计监听器，避免 registry 强引用阻碍 TurnRunner 垃圾回收。"""
-
-    async def _listener(event: ToolAuditEvent, ctx: AgentContext) -> None:
-        runner = runner_ref()
-        if runner is None:
-            with contextlib.suppress(Exception):
-                registry.remove_audit_listener(key=key)
-            return
-        await runner._on_tool_audit_event(event, ctx)
-
-    return _listener
 
 
 class TurnRunner:
@@ -163,6 +107,11 @@ class TurnRunner:
         self.empty_reply_fallback = p.empty_reply_fallback
         self.audits = p.audits
         self.jobs = p.jobs
+        self.checkpoint_resolver: CheckpointResolver | None = p.checkpoint_resolver
+        self.runtime_key: str | None = (
+            validate_runtime_key(c.runtime_key) if c.runtime_key is not None else None
+        )
+        self.default_tenant_scope: str = c.default_tenant_scope
         self.frame_transform = c.frame_transform
         self._history_limit = eff_history_limit
         self.auto_compact_history = c.auto_compact_history
@@ -178,6 +127,8 @@ class TurnRunner:
         self._bg_tasks: set[asyncio.Task[Any]] = set()
         self._stray_tasks: set[asyncio.Task[Any]] = set()
         self._compact_locks: weakref.WeakValueDictionary[str, asyncio.Lock] = weakref.WeakValueDictionary()
+        # 有界进程内 HITL 暂停 Checkpoint 锁定表（兼容 persist_empty_deliverable_assistant=False 空正文暂停卡）
+        self._hitl_pins: OrderedDict[tuple[str, str], PinnedCheckpointRef] = OrderedDict()
 
         # 实例唯一监听器键 + weakref.finalize 自动卸载：既防多实例互卸又防 GC 泄漏
         self._audit_listener_key: str | None = (
@@ -309,15 +260,63 @@ class TurnRunner:
                     exc_info=True,
                 )
 
+    async def resolve_checkpoint_for_request(
+        self,
+        *,
+        conversation_uid: str,
+        user_id: str | int,
+        username: str = "anonymous",
+        mode: str = "default",
+        principal: Any = None,
+        hitl_resolution: Any = None,
+        runtime_key: str | None = None,
+        explicit_checkpoint_id: str | None = None,
+        tenant_scope: str | None = None,
+        pinned_checkpoint: PinnedCheckpointRef | None = None,
+    ) -> PinnedCheckpointRef | None:
+        """在入口处解析并校验 Checkpoint（未配置 `checkpoint_resolver` 时返回 `None` 保持 v1.2.0 行为）。"""
+        return await resolve_checkpoint_for_turn(
+            resolver=self.checkpoint_resolver,
+            history=self.history,
+            hitl_pins=self._hitl_pins,
+            default_runtime_key=self.runtime_key,
+            default_tenant_scope=self.default_tenant_scope,
+            conversation_uid=conversation_uid,
+            user_id=user_id,
+            username=username,
+            mode=mode,
+            principal=principal,
+            hitl_resolution=hitl_resolution,
+            runtime_key=runtime_key,
+            explicit_checkpoint_id=explicit_checkpoint_id,
+            tenant_scope=tenant_scope,
+            pinned_checkpoint=pinned_checkpoint,
+        )
+
     async def prepare_turn(self, request: TurnLoadRequest) -> PreparedTurn:
-        """校验模式权限、委托 `TurnContextLoader` 装载上下文，并按需落库 user 消息。"""
+        """校验模式权限、入口锁定 Checkpoint、委托 `TurnContextLoader` 装载上下文并落库 user 消息。"""
         mode_spec = self.app.get_mode(request.mode)
         mode_spec.access_policy.check_mode_access(mode_spec.name, request.principal)
+
+        pinned = await self.resolve_checkpoint_for_request(
+            conversation_uid=request.conversation_uid,
+            user_id=request.user_id,
+            username=request.username,
+            mode=request.mode,
+            principal=request.principal,
+            hitl_resolution=request.hitl_resolution,
+            runtime_key=request.runtime_key,
+            explicit_checkpoint_id=request.explicit_checkpoint_id,
+            tenant_scope=request.tenant_scope,
+            pinned_checkpoint=request.pinned_checkpoint,
+        )
 
         if self.context_loader is None:
             raise ValueError("TurnRunner.prepare_turn 需要提供 context_loader 或 history")
 
         prepared = await self.context_loader.load_turn(request)
+        if pinned is not None and prepared.pinned_checkpoint is None:
+            prepared.pinned_checkpoint = pinned
         # P0-A：外部 TurnInput.metadata 剥离保留前缀键；可信 system_prefix_override 改为经 on_context_created 注入 ctx
         if prepared.turn_input.metadata:
             cleaned_meta = strip_reserved_metadata_keys(prepared.turn_input.metadata)
@@ -403,6 +402,7 @@ class TurnRunner:
                 overflow_hard_limit_tokens=prepared.overflow_hard_limit_tokens,
                 fallback_since=prepared.fallback_since,
                 on_context_created=on_context_created,
+                pinned_checkpoint=prepared.pinned_checkpoint,
             ),
         )
         if _session_box is not None:

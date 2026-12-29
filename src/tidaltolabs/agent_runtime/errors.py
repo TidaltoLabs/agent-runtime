@@ -112,3 +112,55 @@ class ArtifactTooLargeError(ArtifactSecurityError):
         RuntimeErrorBase.__init__(self, "ARTIFACT_TOO_LARGE", message, status_code=413)
         self.size_bytes = size_bytes
         self.max_size_bytes = max_size_bytes
+
+
+class CheckpointAccessError(RuntimeErrorBase):
+    """非超管试图显式覆盖 Checkpoint、路径越界或对只读存储执行写操作。"""
+
+    def __init__(
+        self,
+        message: str = "无权显式覆盖或修改 Checkpoint 配置。",
+        *,
+        runtime_key: str | None = None,
+        checkpoint_id: str | None = None,
+    ) -> None:
+        super().__init__("CHECKPOINT_ACCESS_DENIED", message, status_code=403)
+        self.runtime_key = runtime_key
+        self.checkpoint_id = checkpoint_id
+
+
+class CheckpointNotFoundError(RuntimeErrorBase):
+    """指定的 Checkpoint 或演进记录不存在。"""
+
+    def __init__(
+        self,
+        message: str = "指定的 Checkpoint 不存在。",
+        *,
+        runtime_key: str | None = None,
+        checkpoint_id: str | None = None,
+    ) -> None:
+        super().__init__("CHECKPOINT_NOT_FOUND", message, status_code=404)
+        self.runtime_key = runtime_key
+        self.checkpoint_id = checkpoint_id
+
+
+class CheckpointConflictError(RuntimeErrorBase):
+    """不可变 Checkpoint 发生冲突或重复写入不同内容摘要。"""
+
+    def __init__(
+        self,
+        message: str = "Checkpoint 版本已存在且内容摘要不一致，禁止原地覆写。",
+        *,
+        runtime_key: str | None = None,
+        checkpoint_id: str | None = None,
+    ) -> None:
+        super().__init__("CHECKPOINT_CONFLICT", message, status_code=409)
+        self.runtime_key = runtime_key
+        self.checkpoint_id = checkpoint_id
+
+
+class CheckpointArchiveError(RuntimeErrorBase, ValueError):
+    """Checkpoint 归档包校验失败（如 TarSlip、符号链接、SHA-256 不一致或敏感内容泄露）。"""
+
+    def __init__(self, message: str = "Checkpoint 归档包校验未通过。") -> None:
+        super().__init__("CHECKPOINT_ARCHIVE_ERROR", message, status_code=400)
