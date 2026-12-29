@@ -5,7 +5,7 @@ from __future__ import annotations
 from datetime import datetime
 from typing import Any, Literal
 
-from pydantic import AliasChoices, BaseModel, ConfigDict, Field, model_validator
+from pydantic import AliasChoices, BaseModel, ConfigDict, Field, field_validator, model_validator
 from pydantic.alias_generators import to_camel
 from tidaltolabs.agent_runtime import (
     CanaryRoutingRule,
@@ -123,6 +123,20 @@ class WorkerRunEventBody(_CamelModel):
         default=None,
         validation_alias=AliasChoices("eventTimestamp", "event_timestamp", "timestamp"),
     )
+
+    @field_validator(
+        "prompt_tokens",
+        "completion_tokens",
+        "cached_tokens",
+        "reasoning_tokens",
+        mode="before",
+    )
+    @classmethod
+    def _reject_bool_token_counts(cls, value: Any) -> Any:
+        """显式拒绝布尔值作为 Token 细项计数，防止被静默强转为 0 或 1。"""
+        if isinstance(value, bool):
+            raise ValueError("Token 细项计数不得为布尔值。")
+        return value
 
 
 class WorkerCheckpointRegisterBody(_CamelModel):

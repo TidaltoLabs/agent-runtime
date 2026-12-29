@@ -184,7 +184,7 @@ def test_token_breakdown_zero_intrusion_and_explicit_zero() -> None:
     assert r2.status_code == 200
     assert r2.json()["evalSummary"] == {"baseline": {"score": 0.5}}
 
-    # 未传细项更新 eval_summary -> 维持原替换语义零侵入
+    # 局部更新 eval_summary（无任何 token 细项）-> 保留既有 baseline 键且不强加 token_breakdown
     r3 = client.post(
         "/internal/evolve/runs",
         json={
@@ -196,7 +196,7 @@ def test_token_breakdown_zero_intrusion_and_explicit_zero() -> None:
         headers=headers,
     )
     assert r3.status_code == 200
-    assert r3.json()["evalSummary"] == {"outcomes": ["ok"]}
+    assert r3.json()["evalSummary"] == {"baseline": {"score": 0.5}, "outcomes": ["ok"]}
 
     # 首次创建显式传 0 -> 正常记录
     r_zero = client.post(
@@ -282,3 +282,126 @@ def test_merge_token_breakdown_ignores_invalid_existing_values() -> None:
     }
     # 不原地污染输入字典
     assert existing["token_breakdown"]["note"] == "old"
+
+
+def test_partial_eval_summary_preserves_baseline_and_breakdown() -> None:
+    """顶层四项全为 None 时，局部 eval_summary 更新仍保留既有 baseline 与 token_breakdown。"""
+    client = _make_client()
+    headers = {"X-Worker-Token": "wrk-ok"}
+
+    r1 = client.post(
+        "/internal/evolve/runs",
+        json={
+            "evolveRunId": "ev_preserve",
+            "runtimeKey": "rt-tok",
+            "stage": "collecting",
+            "evalSummary": {
+                "baseline": {"score": 0.8},
+                "token_breakdown": {"prompt_tokens": 1000, "reasoning_tokens": 500},
+            },
+        },
+        headers=headers,
+    )
+    assert r1.status_code == 200
+
+    # 仅传 note 且顶层 4 项均未传，绝不可抹除 baseline 与 token_breakdown
+    r2 = client.post(
+        "/internal/evolve/runs",
+        json={
+            "evolveRunId": "ev_preserve",
+            "runtimeKey": "rt-tok",
+            "stage": "diagnosing",
+            "evalSummary": {"note": "partial"},
+        },
+        headers=headers,
+    )
+    assert r2.status_code == 200
+    assert r2.json()["evalSummary"] == {
+        "baseline": {"score": 0.8},
+        "note": "partial",
+        "token_breakdown": {"prompt_tokens": 1000, "reasoning_tokens": 500},
+    }
+
+    # 仅在 eval_summary 中以 token_breakdown / tokenBreakdown 双键传细项时，单调 max 合并且收口移除驼峰别名
+    r3 = client.post(
+        "/internal/evolve/runs",
+        json={
+            "evolveRunId": "ev_preserve",
+            "runtimeKey": "rt-tok",
+            "stage": "probing",
+            "evalSummary": {
+                "token_breakdown": {"prompt_tokens": 400, "cached_tokens": 120},
+                "tokenBreakdown": {"prompt_tokens": 1500, "reasoning_tokens": 100, "completion_tokens": 80},
+            },
+        },
+        headers=headers,
+    )
+    assert r3.status_code == 200
+    summary3 = r3.json()["evalSummary"]
+    assert "tokenBreakdown" not in summary3
+    assert summary3 == {
+        "baseline": {"score": 0.8},
+        "note": "partial",
+        "token_breakdown": {
+            "prompt_tokens": 1500,
+            "reasoning_tokens": 500,
+            "cached_tokens": 120,
+            "completion_tokens": 80,
+        },
+    }
+
+
+def test_merge_token_breakdown_normalizes_camel_alias_and_empty_alias() -> None:
+    """历史仅含 tokenBreakdown 或空映射时规范收口为 token_breakdown 且不强加空键。"""
+    body = WorkerRunEventBody(evolve_run_id="ev_camel", runtime_key="rt-tok", stage="collecting")
+    existing: dict[str, Any] = {
+        "baseline": 0.5,
+        "tokenBreakdown": {"prompt_tokens": 200, "note": "camel"},
+        "token_breakdown": {"prompt_tokens": 150, "note": "snake"},
+    }
+    incoming: dict[str, Any] = {"tokenBreakdown": {"prompt_tokens": 350, "cached_tokens": 40}}
+    merged = _merge_token_breakdown(existing, incoming, body)
+    assert merged is not None
+    assert "tokenBreakdown" not in merged
+    assert merged == {
+        "baseline": 0.5,
+        "token_breakdown": {"prompt_tokens": 350, "cached_tokens": 40, "note": "snake"},
+    }
+
+    # 空的 tokenBreakdown 别名键被移除且不强加空 token_breakdown
+    assert _merge_token_breakdown({"baseline": 0.5, "tokenBreakdown": {}}, {"note": "x"}, body) == {
+        "baseline": 0.5,
+        "note": "x",
+    }
+    # 双方均非 Mapping 且无顶层细项时保持 None
+    assert _merge_token_breakdown(None, None, body) is None
+
+
+@pytest.mark.parametrize(
+    "field_name",
+    [
+        "promptTokens",
+        "completionTokens",
+        "cachedTokens",
+        "reasoningTokens",
+        "prompt_tokens",
+        "completion_tokens",
+        "cached_tokens",
+        "reasoning_tokens",
+    ],
+)
+@pytest.mark.parametrize("bool_value", [True, False])
+def test_token_breakdown_bool_values_return_422(field_name: str, bool_value: bool) -> None:
+    """任一 Token 细项传入布尔值时必须被显式拒绝并返回 422。"""
+    client = _make_client()
+    r = client.post(
+        "/internal/evolve/runs",
+        json={
+            "evolveRunId": "ev_bool",
+            "runtimeKey": "rt-tok",
+            "stage": "collecting",
+            field_name: bool_value,
+        },
+        headers={"X-Worker-Token": "wrk-ok"},
+    )
+    assert r.status_code == 422

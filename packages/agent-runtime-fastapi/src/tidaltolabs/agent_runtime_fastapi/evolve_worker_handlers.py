@@ -81,16 +81,29 @@ def _merge_breakdown_mapping(target: dict[str, Any], source: Mapping[str, Any]) 
         target[key] = max(prev_int, val_int) if prev_int is not None else val_int
 
 
+_TOKEN_BREAKDOWN_FIELD_KEYS: tuple[str, str] = ("tokenBreakdown", "token_breakdown")
+
+
+def _extract_and_merge_breakdown(breakdown: dict[str, Any], summary: Mapping[str, Any]) -> None:
+    """将摘要中的 `tokenBreakdown` 与 `token_breakdown` 按单调 `max` 合入目标映射（规范键优先保留额外元数据）。"""
+    for tb_key in _TOKEN_BREAKDOWN_FIELD_KEYS:
+        tb_val = summary.get(tb_key)
+        if isinstance(tb_val, Mapping):
+            _merge_breakdown_mapping(breakdown, tb_val)
+
+
 def _merge_token_breakdown(
     existing_summary: dict[str, Any] | None,
     incoming_summary: Mapping[str, Any] | None,
     body: WorkerRunEventBody,
 ) -> dict[str, Any] | None:
-    """零 DDL 合并演进运行 Token 细项至 `eval_summary["token_breakdown"]`。
+    """零 DDL 合并演进运行摘要与 Token 细项至 `eval_summary["token_breakdown"]`。
 
-    - 当 `body` 四个细项均为 `None` 时保持原有 `eval_summary` 逻辑零侵入；
-    - 任一细项非 `None` 时，以 `existing_summary` 为基底叠加 `incoming_summary`，
-      并对 `token_breakdown` 中的四个蛇形规范键执行单调 `max` 合并，保留其余键。
+    - 只要 `existing_summary`、`incoming_summary` 任一为 `Mapping` 或 `body` 含顶层 Token 细项，
+      均以既有摘要为基底叠加新摘要，避免局部更新抹除 `baseline` 或已有 `token_breakdown`；
+    - 统一识别并单调 `max` 合并 `token_breakdown` / `tokenBreakdown` 与 `body` 顶层四个非 `None` 细项，
+      收口写入规范键 `token_breakdown` 并移除双键别名 `tokenBreakdown`；
+    - 仅当三者均无任何 token 细项时，不强加 `token_breakdown` 键。
     """
     incoming_fields = (
         ("prompt_tokens", body.prompt_tokens),
@@ -98,8 +111,11 @@ def _merge_token_breakdown(
         ("cached_tokens", body.cached_tokens),
         ("reasoning_tokens", body.reasoning_tokens),
     )
-    if all(val is None for _, val in incoming_fields):
-        return dict(incoming_summary) if incoming_summary is not None else existing_summary
+    has_top_level_tokens = any(val is not None for _, val in incoming_fields)
+    has_existing = isinstance(existing_summary, Mapping)
+    has_incoming = isinstance(incoming_summary, Mapping)
+    if not has_existing and not has_incoming and not has_top_level_tokens:
+        return None
 
     merged: dict[str, Any] = {}
     if isinstance(existing_summary, Mapping):
@@ -109,20 +125,21 @@ def _merge_token_breakdown(
 
     breakdown: dict[str, Any] = {}
     if isinstance(existing_summary, Mapping):
-        existing_tb = existing_summary.get("token_breakdown")
-        if isinstance(existing_tb, Mapping):
-            _merge_breakdown_mapping(breakdown, existing_tb)
+        _extract_and_merge_breakdown(breakdown, existing_summary)
     if isinstance(incoming_summary, Mapping):
-        incoming_tb = incoming_summary.get("token_breakdown")
-        if isinstance(incoming_tb, Mapping):
-            _merge_breakdown_mapping(breakdown, incoming_tb)
+        _extract_and_merge_breakdown(breakdown, incoming_summary)
     for key, val in incoming_fields:
         if val is None:
             continue
         prev_int = _as_non_neg_int(breakdown.get(key))
         breakdown[key] = max(prev_int, val) if prev_int is not None else val
 
-    merged["token_breakdown"] = breakdown
+    if breakdown:
+        merged.pop("tokenBreakdown", None)
+        merged["token_breakdown"] = breakdown
+    elif isinstance(merged.get("tokenBreakdown"), Mapping):
+        # 移除空的或仅含无效值的驼峰别名键，避免双键共存漂移
+        merged.pop("tokenBreakdown", None)
     return merged
 
 
