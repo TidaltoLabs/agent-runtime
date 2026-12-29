@@ -2,6 +2,21 @@
 
 所有重要变更都将记录在本文件中。格式遵循 Keep a Changelog。
 
+## [1.3.1] - 2026-12-30
+
+### 正式版补丁说明
+- 基于 `v1.3.0` 与 `feat/v1.3.1 @ eabc79c`，全 3 包（主包、`agent-runtime-fastapi`、`agent-runtime-sqlalchemy`）锁步升版发布 **`1.3.1`**，内部与跨仓 `tidaltolabs-*` 依赖下界统一对齐至 `>=1.3.1,<2.0`（纯稳定版依赖，无预发布引用）。
+
+### 修复与增强
+- **Worker 演进事件零 DDL Token 细项透传（`agent-runtime-fastapi`）**：
+  - `WorkerRunEventBody` 新增可选非负整数 `prompt_tokens`、`completion_tokens`、`cached_tokens`、`reasoning_tokens`（兼容 `camelCase` 与 `snake_case` 别名，负数返回 HTTP 422）。
+  - 新增 `mode="before"` 校验器 `_reject_bool_token_counts`，显式拒绝 `bool`（`true`/`false`）作为 Token 细项计数，防止被静默强转为 `0`/`1`。
+- **演进摘要保留与 `token_breakdown` 单调合并**：
+  - `EvolveWorkerHandlers` 新增 `_merge_token_breakdown` 与 `_as_non_neg_int` / `_extract_and_merge_breakdown`，严守零 DDL 变更（不改动 `checkpoint_tables.py` 与 `EvolveRunRecord`），维持终态不可覆写与跨租户 409 保护。
+  - 只要 `existing_summary`、`incoming_summary` 任一为 `Mapping` 或请求体含顶层 Token 细项，均以既有摘要为基底叠加新摘要，避免局部更新抹除 `baseline` 或既有 `token_breakdown`；仅当三者均无有效细项时不强加 `token_breakdown` 键。
+  - 统一识别并按单调 `max` 合并 `eval_summary` 中的 `tokenBreakdown` 与 `token_breakdown` 及顶层四个非 `None` 细项，规范收口写入 `token_breakdown` 并移除 `tokenBreakdown` 驼峰别名（含空或仅含无效值的驼峰别名）以避免双键不一致。
+- **测试补齐**：新增 `packages/agent-runtime-fastapi/tests/test_v131_token_breakdown_fastapi.py`，覆盖首次写入、单调合并、局部更新保留摘要、双键别名归一化、空别名移除、负数与布尔值 422 校验、终态/跨租户保护及异常历史值防御。
+
 ## [1.3.0] - 2026-12-29
 
 ### 正式版切正说明（GA）
