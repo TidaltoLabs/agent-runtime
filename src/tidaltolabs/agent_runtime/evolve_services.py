@@ -12,6 +12,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import binascii
+import logging
 from collections.abc import Mapping, Sequence
 from datetime import datetime, timezone
 from pathlib import Path
@@ -77,6 +78,8 @@ from tidaltolabs.agent_runtime.errors import (
     CheckpointNotFoundError,
     RuntimeErrorBase,
 )
+
+logger = logging.getLogger(__name__)
 
 
 class CheckpointAdminService:
@@ -450,12 +453,23 @@ class CheckpointAdminService:
                 code="CHECKPOINT_STALE_EPOCH",
                 status_code=409,
             )
+        actor = admin_actor.strip() if (admin_actor and admin_actor.strip()) else updated_by
+        if stale_ids and force_override:
+            clean_reason = " ".join((reason or "").split())[:512]
+            logger.warning(
+                "跨世代强制覆写路由已放行 runtime_key=%s tenant_scope=%s actor=%s stale_ids=%s reason=%r",
+                rk,
+                ts,
+                actor or "unknown",
+                ",".join(stale_ids),
+                clean_reason,
+            )
         policy = RuntimeRoutingPolicy(
             runtime_key=rk,
             tenant_scope=ts,
             active_checkpoint_id=cid,
             canary_rules=list(canary_rules),
-            updated_by=admin_actor.strip() if (admin_actor and admin_actor.strip()) else updated_by,
+            updated_by=actor,
         )
         saved = await store.set_routing(policy)
         if has_epoch_config(

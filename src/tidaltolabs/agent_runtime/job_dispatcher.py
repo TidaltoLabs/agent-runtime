@@ -17,14 +17,16 @@ import inspect
 import ipaddress
 import json
 import logging
+import re
 import socket
 import ssl
 import time
 import uuid
 from collections.abc import Awaitable, Callable, Coroutine, Mapping
 from dataclasses import dataclass, field
+from pathlib import PurePosixPath
 from typing import Any, Literal, Protocol, runtime_checkable
-from urllib.parse import urlsplit
+from urllib.parse import quote, unquote, urlsplit
 
 from tidaltolabs.agent_runtime.async_runner import BackgroundTaskPool
 from tidaltolabs.agent_runtime.errors import RuntimeErrorBase
@@ -53,6 +55,69 @@ _CLOUD_METADATA_IPS: frozenset[str] = frozenset(
     }
 )
 _DEFAULT_MAX_RESPONSE_BYTES = 1_048_576
+_ENCODED_TRAVERSAL_RE = re.compile(r"%(?:2e%2e|2f|5c|00)", re.IGNORECASE)
+_RESERVED_HEADER_NAMES: frozenset[str] = frozenset(
+    {
+        "host",
+        "content-type",
+        "content-length",
+        "authorization",
+        "x-webhook-timestamp",
+        "x-webhook-signature-256",
+    }
+)
+
+
+def _is_reserved_header(name: str) -> bool:
+    """判定请求头是否为安全保留头（大小写不敏感，禁止 `extra_headers` 覆盖）。"""
+    lower = name.strip().lower()
+    return lower in _RESERVED_HEADER_NAMES or lower.startswith("x-evolve-")
+
+
+def _has_control_chars(value: str) -> bool:
+    return any(ord(ch) < 32 or ord(ch) == 127 for ch in value)
+
+
+def _validate_job_id(job_id: str) -> str:
+    """校验动态拼入 URL 的 `job_id`，阻断路径穿越、Query/Fragment 注入与控制字符。"""
+    if not isinstance(job_id, str):
+        raise RuntimeErrorBase("WEBHOOK_INVALID_JOB_ID", "job_id 必须为字符串。", status_code=400)
+    cleaned = job_id.strip()
+    if not cleaned or cleaned in (".", ".."):
+        raise RuntimeErrorBase("WEBHOOK_INVALID_JOB_ID", f"非法 job_id: {job_id!r}", status_code=400)
+    if _has_control_chars(cleaned) or any(ch in cleaned for ch in ("/", "\\", "?", "#")):
+        raise RuntimeErrorBase("WEBHOOK_INVALID_JOB_ID", f"job_id 包含非法路径或控制字符: {job_id!r}", status_code=400)
+    if ".." in cleaned or _ENCODED_TRAVERSAL_RE.search(cleaned):
+        raise RuntimeErrorBase("WEBHOOK_INVALID_JOB_ID", f"job_id 包含路径穿越片段: {job_id!r}", status_code=400)
+    return cleaned
+
+
+def _validate_path_query(path: str, *, fragment: str, raw_url: str) -> None:
+    """校验 URL 路径防穿越（拦截 raw/编码 `..`、`%2f`、`%5c`、`\\x00`、反斜杠与 fragment）。"""
+    if fragment:
+        raise RuntimeErrorBase("WEBHOOK_INVALID_URL", f"Webhook URL 禁止包含 fragment: {raw_url!r}", status_code=400)
+    if _has_control_chars(raw_url) or "\\" in path:
+        raise RuntimeErrorBase("WEBHOOK_INVALID_URL", f"Webhook URL 路径包含非法字符: {raw_url!r}", status_code=400)
+    if _ENCODED_TRAVERSAL_RE.search(path):
+        raise RuntimeErrorBase("WEBHOOK_INVALID_URL", f"Webhook URL 包含编码路径穿越片段: {raw_url!r}", status_code=400)
+    cur = path
+    for _ in range(2):
+        decoded = unquote(cur)
+        if "\x00" in decoded or "\\" in decoded or _has_control_chars(decoded):
+            raise RuntimeErrorBase(
+                "WEBHOOK_INVALID_URL",
+                f"Webhook URL 解码路径包含非法字符: {raw_url!r}",
+                status_code=400,
+            )
+        if any(part == ".." for part in PurePosixPath(decoded).parts):
+            raise RuntimeErrorBase(
+                "WEBHOOK_INVALID_URL",
+                f"Webhook URL 禁止包含路径穿越段 '..': {raw_url!r}",
+                status_code=400,
+            )
+        if decoded == cur:
+            break
+        cur = decoded
 
 
 @dataclass(frozen=True, slots=True)
@@ -245,7 +310,7 @@ def _validate_ip_addr(
     allow_private_networks: bool,
     original_host: str,
 ) -> None:
-    """校验目标 IP 地址合法性：云元数据与链路本地恒拦截，私网/回环默认拦截。"""
+    """校验目标 IP 地址合法性：云元数据/链路本地/未指定/组播恒拦截，默认拦截所有非全球单播地址。"""
     ip_obj = ipaddress.ip_address(raw_ip)
     if isinstance(ip_obj, ipaddress.IPv6Address) and ip_obj.ipv4_mapped is not None:
         ip_obj = ip_obj.ipv4_mapped
@@ -262,10 +327,10 @@ def _validate_ip_addr(
             f"禁止访问未指定或组播地址: {original_host!r}",
             status_code=400,
         )
-    if not allow_private_networks and (ip_obj.is_private or ip_obj.is_loopback or ip_obj.is_reserved):
+    if not allow_private_networks and not ip_obj.is_global:
         raise RuntimeErrorBase(
             "WEBHOOK_SSRF_BLOCKED",
-            f"禁止访问私网或回环地址: {original_host!r}",
+            f"禁止访问非公网地址（含私网/回环/CGNAT 100.64.0.0/10/保留网段）: {original_host!r}",
             status_code=400,
         )
 
@@ -311,6 +376,7 @@ def _validate_and_resolve_url(
             f"禁止使用非规范 IPv4 字面量: {raw_host!r}（归一化 {canonical_v4}）。",
             status_code=400,
         )
+    _validate_path_query(parsed.path or "/", fragment=parsed.fragment, raw_url=url)
     path_query = parsed.path or "/"
     if parsed.query:
         path_query = f"{path_query}?{parsed.query}"
@@ -388,7 +454,7 @@ def _read_bounded_response(resp: http.client.HTTPResponse, *, max_bytes: int) ->
             )
     buf = bytearray()
     while True:
-        chunk = resp.read(65536)
+        chunk = resp.read(min(65536, max_bytes - len(buf) + 1))
         if not chunk:
             break
         if len(buf) + len(chunk) > max_bytes:
@@ -412,7 +478,13 @@ def _coerce_job_status(raw: Any, *, default: JobStatus = "queued") -> JobStatus:
 
 
 class WebhookJobDispatcher:
-    """安全加固的 HTTP/HTTPS Webhook 任务派发器（零新三方依赖）。"""
+    """安全加固的 HTTP/HTTPS Webhook 任务派发器（零新三方依赖）。
+
+    异常契约：
+    - 构造期 URL 格式、路径穿越、保留头覆盖、同源与 IP 字面量 SSRF 校验失败统一抛出 `ValueError`；
+    - 运行期 DNS 解析结果 SSRF、重定向、响应超限与动态 `job_id` 校验失败抛出 `RuntimeErrorBase`
+      （如 `WEBHOOK_SSRF_BLOCKED` / `WEBHOOK_INVALID_JOB_ID` / `WEBHOOK_REDIRECT_BLOCKED`）。
+    """
 
     def __init__(
         self,
@@ -437,10 +509,14 @@ class WebhookJobDispatcher:
         self._max_response_bytes = max(1024, int(max_response_bytes))
         self._allow_private_networks = bool(allow_private_networks)
         self._ssl_context = ssl_context or ssl.create_default_context()
-        self._extra_headers = dict(extra_headers or {})
+        raw_extra = dict(extra_headers or {})
+        for hdr_name in raw_extra:
+            if _is_reserved_header(hdr_name):
+                raise ValueError(f"extra_headers 禁止覆盖安全保留头: {hdr_name!r}")
+        self._extra_headers = raw_extra
         self._origin = _origin_tuple(self.dispatch_url)
 
-        # 构造期立即校验 URL 合法性与同源性（允许 DNS 延后至请求期，但阻断非规范 IP/metadata/跨源）
+        # 构造期立即校验 URL 合法性、路径穿越、IP 字面量 SSRF 与同源性（DNS 延后至请求期）
         for candidate, require_same in (
             (self.dispatch_url, False),
             (self.cancel_url, True),
@@ -461,6 +537,23 @@ class WebhookJobDispatcher:
                 raise ValueError(f"Webhook URL 禁止指向云元数据地址: {candidate!r}")
             if _normalize_non_canonical_ipv4(host) is not None:
                 raise ValueError(f"Webhook URL 禁止使用非规范 IPv4 字面量: {candidate!r}")
+            try:
+                _validate_path_query(parsed.path or "/", fragment=parsed.fragment, raw_url=candidate)
+            except RuntimeErrorBase as exc:
+                raise ValueError(exc.message) from exc
+            try:
+                ip_lit = ipaddress.ip_address(host)
+            except ValueError:
+                ip_lit = None
+            if ip_lit is not None:
+                try:
+                    _validate_ip_addr(
+                        str(ip_lit),
+                        allow_private_networks=self._allow_private_networks,
+                        original_host=host,
+                    )
+                except RuntimeErrorBase as exc:
+                    raise ValueError(exc.message) from exc
             if require_same and _origin_tuple(candidate) != self._origin:
                 raise ValueError("cancel_url / status_url 必须与 dispatch_url 同源。")
 
@@ -566,12 +659,13 @@ class WebhookJobDispatcher:
     async def cancel(self, job_id: str, *, reason: str | None = None) -> bool:
         if self.cancel_url is None:
             return False
-        target_url = self.cancel_url.replace("{job_id}", job_id)
+        clean_id = _validate_job_id(job_id)
+        target_url = self.cancel_url.replace("{job_id}", quote(clean_id, safe=""))
         _, data = await asyncio.to_thread(
             self._send_sync,
             "POST",
             target_url,
-            payload={"jobId": job_id, "reason": reason},
+            payload={"jobId": clean_id, "reason": reason},
         )
         if "cancelled" in data:
             return bool(data["cancelled"])
@@ -580,10 +674,11 @@ class WebhookJobDispatcher:
     async def get_status(self, job_id: str) -> JobStatusSnapshot:
         if self.status_url is None:
             return JobStatusSnapshot(job_id=job_id, status="unknown")
-        target_url = self.status_url.replace("{job_id}", job_id)
+        clean_id = _validate_job_id(job_id)
+        target_url = self.status_url.replace("{job_id}", quote(clean_id, safe=""))
         _, data = await asyncio.to_thread(self._send_sync, "GET", target_url)
         return JobStatusSnapshot(
-            job_id=str(data.get("jobId") or job_id),
+            job_id=str(data.get("jobId") or clean_id),
             status=_coerce_job_status(data.get("status"), default="unknown"),
             message=str(data["message"]) if data.get("message") is not None else None,
             metadata=data,

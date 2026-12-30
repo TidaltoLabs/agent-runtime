@@ -231,7 +231,7 @@ async def test_resolver_fallback_reasons_missing_and_store_error() -> None:
     assert ref_exp_err.is_fallback is True and ref_exp_err.fallback_reason == "store_error"
 
 
-async def test_admin_service_epoch_annotations_and_routing_guard() -> None:
+async def test_admin_service_epoch_annotations_and_routing_guard(caplog: pytest.LogCaptureFixture) -> None:
     store = InMemoryCheckpointStore()
     good = _mk_ckpt("c_good", app_version="1.5.0", app_base_commit="sha_new", status="approved")
     stale = _mk_ckpt("c_stale", app_version="1.4.0", app_base_commit="sha_old", status="canary")
@@ -270,14 +270,24 @@ async def test_admin_service_epoch_annotations_and_routing_guard() -> None:
         await svc.update_routing(active_checkpoint_id="c_stale", force_override=True, reason="  ")
     assert exc3.value.status_code == 422
 
-    # force_override + reason 放行，并回填 stale_epoch=True
-    saved = await svc.update_routing(
-        active_checkpoint_id="c_good",
-        canary_rules=[CanaryRoutingRule(checkpoint_id="c_stale", percentage=10)],
-        force_override=True,
-        reason="emergency rollback test",
-    )
+    # force_override + reason 放行，并回填 stale_epoch=True，且输出单行审计警告日志（R14-PY-P1-02）
+    with caplog.at_level("WARNING", logger="tidaltolabs.agent_runtime.evolve_services"):
+        saved = await svc.update_routing(
+            active_checkpoint_id="c_good",
+            canary_rules=[CanaryRoutingRule(checkpoint_id="c_stale", percentage=10)],
+            force_override=True,
+            reason="emergency\nrollback ticket-123",
+            admin_actor="ops-admin",
+        )
     assert saved.epoch_compatible is False and saved.stale_epoch is True
+    assert any(
+        "跨世代强制覆写路由已放行" in rec.message
+        and "ops-admin" in rec.message
+        and "c_stale" in rec.message
+        and "emergency rollback ticket-123" in rec.message
+        and "\n" not in rec.message
+        for rec in caplog.records
+    )
     got = await svc.get_routing()
     assert got.epoch_compatible is False and got.stale_epoch is True
 
@@ -392,7 +402,7 @@ async def test_in_process_and_callable_job_dispatchers() -> None:
 
 
 def test_webhook_dispatcher_ssrf_and_origin_validation() -> None:
-    # 拒绝非 http/https、userinfo、云元数据、非规范 IPv4、跨源
+    # 拒绝非 http/https、userinfo、云元数据、非规范 IPv4、CGNAT、IPv6 mapped、链路本地、路径穿越、fragment、跨源
     for bad_url in (
         "file:///etc/passwd",
         "http://user:pass@example.com/hook",
@@ -402,15 +412,85 @@ def test_webhook_dispatcher_ssrf_and_origin_validation() -> None:
         "http://0x7f000001/hook",
         "http://0177.0.0.1/hook",
         "http://127.1/hook",
+        "http://127.0.0.1/hook",
+        "http://[::ffff:169.254.169.254]/hook",
+        "http://[::ffff:127.0.0.1]/hook",
+        "http://[fd00:ec2::0254]/hook",
+        "http://[fe80::1]/hook",
+        "http://0.0.0.0/hook",
+        "http://100.64.0.1/hook",
+        "http://[::ffff:100.64.0.1]/hook",
+        "https://example.com/a/../../admin",
+        "https://example.com/%2e%2e/admin",
+        "https://example.com/%2fadmin",
+        "https://example.com/hook#frag",
     ):
         with pytest.raises(ValueError):
             WebhookJobDispatcher(dispatch_url=bad_url)
+
+    # allow_private_networks=True 仍必须拦截云元数据/链路本地/未指定/组播（R14-PY-P1-01）
+    for always_blocked in (
+        "http://169.254.169.254/latest/meta-data",
+        "http://[::ffff:169.254.169.254]/hook",
+        "http://[fd00:ec2::0254]/hook",
+        "http://[fe80::1]/hook",
+        "http://0.0.0.0/hook",
+    ):
+        with pytest.raises(ValueError):
+            WebhookJobDispatcher(dispatch_url=always_blocked, allow_private_networks=True)
+
+    # 禁止 extra_headers 覆盖保留安全头（R14-PY-P2-03）
+    for bad_hdr in (
+        {"Host": "evil.example"},
+        {"content-type": "text/plain"},
+        {"Content-Length": "1"},
+        {"AUTHORIZATION": "Bearer spoof"},
+        {"X-Evolve-Token": "spoof"},
+    ):
+        with pytest.raises(ValueError, match="保留头"):
+            WebhookJobDispatcher(dispatch_url="https://hooks.example.com/dispatch", extra_headers=bad_hdr)
 
     with pytest.raises(ValueError, match="同源"):
         WebhookJobDispatcher(
             dispatch_url="https://a.example.com/dispatch",
             cancel_url="https://b.example.com/cancel",
         )
+
+
+async def test_webhook_dispatcher_runtime_ssrf_and_job_id_traversal(monkeypatch: pytest.MonkeyPatch) -> None:
+    import socket
+
+    disp = WebhookJobDispatcher(
+        dispatch_url="https://hooks.example.com/dispatch",
+        cancel_url="https://hooks.example.com/jobs/{job_id}/cancel",
+        status_url="https://hooks.example.com/jobs/{job_id}/status",
+    )
+    # 动态 job_id 拒绝路径穿越、Query/Fragment 注入与编码穿越（R14-PY-P0-01）
+    for bad_id in ("", "  ", "..", "../../admin/nuke?confirm=true#frag", "..%2f..%2fsecret", "a/b", "a\nb"):
+        with pytest.raises(RuntimeErrorBase) as exc_jid:
+            await disp.cancel(bad_id)
+        assert exc_jid.value.code == "WEBHOOK_INVALID_JOB_ID"
+        with pytest.raises(RuntimeErrorBase) as exc_jid2:
+            await disp.get_status(bad_id)
+        assert exc_jid2.value.code == "WEBHOOK_INVALID_JOB_ID"
+
+    # 运行期 DNS 解析返回 CGNAT 100.64.0.1 或 ::ffff:100.64.0.1 抛 RuntimeErrorBase WEBHOOK_SSRF_BLOCKED
+    for resolved_ip in ("100.64.0.1", "100.127.255.254", "::ffff:100.64.0.1", "169.254.169.254"):
+        def _fake_getaddrinfo(
+            host: str,
+            port: int,
+            *args: Any,
+            _ip: str = resolved_ip,
+            **kwargs: Any,
+        ) -> list[Any]:
+            family = socket.AF_INET6 if ":" in _ip else socket.AF_INET
+            sockaddr = (_ip, port, 0, 0) if family == socket.AF_INET6 else (_ip, port)
+            return [(family, socket.SOCK_STREAM, 6, "", sockaddr)]
+
+        monkeypatch.setattr(socket, "getaddrinfo", _fake_getaddrinfo)
+        with pytest.raises(RuntimeErrorBase) as exc_dns:
+            await disp.dispatch(JobDispatchSpec(runtime_key="rt-1"))
+        assert exc_dns.value.code == "WEBHOOK_SSRF_BLOCKED"
 
 
 async def test_webhook_dispatcher_real_http_and_guards() -> None:
@@ -462,11 +542,9 @@ async def test_webhook_dispatcher_real_http_and_guards() -> None:
     thread.start()
     try:
         base = f"http://127.0.0.1:{port}"
-        # 默认禁止私网/回环
-        d_strict = WebhookJobDispatcher(dispatch_url=f"{base}/dispatch")
-        with pytest.raises(RuntimeErrorBase) as exc_ssrf:
-            await d_strict.dispatch(JobDispatchSpec(runtime_key="rt-1"))
-        assert exc_ssrf.value.code == "WEBHOOK_SSRF_BLOCKED"
+        # 默认禁止私网/回环（构造期即抛 ValueError，与其余 IP 字面量一致）
+        with pytest.raises(ValueError):
+            WebhookJobDispatcher(dispatch_url=f"{base}/dispatch")
 
         # 显式 allow_private_networks=True：验 Bearer + HMAC 签名 + 全链路
         d_ok = WebhookJobDispatcher(

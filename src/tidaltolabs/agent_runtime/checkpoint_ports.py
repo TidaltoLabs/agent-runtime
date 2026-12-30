@@ -544,7 +544,12 @@ class CheckpointResolver(Protocol):
         tenant_scope: str = "global",
     ) -> PinnedCheckpointRef: ...
 
-    async def verify_pinned_checkpoint(self, pinned: PinnedCheckpointRef) -> CheckpointRecord: ...
+    async def verify_pinned_checkpoint(
+        self,
+        pinned: PinnedCheckpointRef,
+        *,
+        check_epoch: bool = False,
+    ) -> CheckpointRecord: ...
 
     def is_superadmin(self, ctx: Any) -> bool: ...
 
