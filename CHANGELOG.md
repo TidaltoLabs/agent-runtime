@@ -2,6 +2,24 @@
 
 所有重要变更都将记录在本文件中。格式遵循 Keep a Changelog。
 
+## [1.5.0] - 2026-12-30
+
+### 变更
+- 全 9 仓锁步升版至 `1.5.0`（单仓 3 个分发包：`tidaltolabs-agent-runtime`、`tidaltolabs-agent-runtime-fastapi`、`tidaltolabs-agent-runtime-sqlalchemy` 同步对齐，跨仓与内部依赖边界统一升至 `>=1.5.0,<2.0`）。
+
+### 新增与架构收敛
+- **发版世代熔断守卫（G1 Epoch Guard）**：`CheckpointConflictError` 支持自定义 `code`/`status_code`（默认保持 `CHECKPOINT_CONFLICT`/`409`）；新增纯函数 `is_checkpoint_epoch_compatible` 及 `PinnedCheckpointRef`/`CheckpointRecord`/`RuntimeRoutingPolicy` 非持久化世代兼容字段；`DefaultCheckpointResolver` 支持 `current_app_base_commit`/`current_app_version`/`epoch_mismatch_policy`/`allow_cross_epoch_explicit` 与 `fallback_reason`；`verify_pinned_checkpoint` 新增可选参数 `*, check_epoch: bool = False`；`CheckpointAdminService` 与 FastAPI 管理端路由透传世代兼容注解，`PUT /routing` 跨世代默认返回 `409 CHECKPOINT_STALE_EPOCH`，`forceOverride` 缺 `reason` 返回 `422`。
+- **`CheckpointResolver` 协议扩展**：新增公开 `is_superadmin` 与 `lease` 方法，并在 `DefaultCheckpointResolver` 实现。
+- **顶层导出补齐（G3）**：主包 `__init__.py` 补导出 `WORKER_COMPLETION_EVOLVE_STAGES`、`is_checkpoint_epoch_compatible` 及新增公开符号。
+- **任务派发端口与内置实现（B-P1）**：新增零重依赖 `job_dispatcher.py`，提供 `JobDispatcherPort`、`InProcessAsyncJobDispatcher`、`WebhookJobDispatcher`（防 SSRF/非规范 IPv4/同源/禁重定向/限体长）与 `CallableJobDispatcher`；`create_evolve_admin_router` 新增可选 `job_dispatcher`（显式回调优先）。
+- **公共组件上移主包**：`CompositeAuditStore` 上移至主包 `audit.py`，C7 兄弟占位纯规则抽至 `runner/_pairing_rules.py`，SQLAlchemy 子包改为同源复用与兼容重导出。
+
+### 安全与审计修复（R14）
+- **SSRF 与路径穿越加固（R14-PY-P0-01 / P1-01）**：`WebhookJobDispatcher` 校验动态 `job_id` 并执行 `quote` 编码，拦截路径穿越、编码穿越与 fragment；非私网模式改为拦截 `not ip_obj.is_global`（覆盖 CGNAT `100.64.0.0/10` 与 `::ffff:100.64.0.1`）；构造期复用 `_validate_ip_addr`（含 `ipv4_mapped` 解包）并统一抛 `ValueError`，运行期 DNS 校验抛 `RuntimeErrorBase(WEBHOOK_SSRF_BLOCKED)`。
+- **跨世代特批审计日志（R14-PY-P1-02）**：`CheckpointAdminService.update_routing` 在 `force_override` 跨世代放行时输出单行结构化 `WARNING` 审计日志（去除 `reason`/`actor`/`stale_ids` 换行）。
+- **协议签名同步（R14-PY-P2-01）**：同步 `CheckpointResolver.verify_pinned_checkpoint` Protocol 签名（补充 `*, check_epoch: bool = False`）。
+- **保留安全头与有界读取（R14-PY-P2-03）**：禁止 `extra_headers` 覆盖保留安全头（`host`/`content-type`/`content-length`/`authorization`/`x-webhook-*`/`x-evolve-*`），并将 `_read_bounded_response` 改为按剩余字节上限 `+1` 有界读取。
+
 ## [1.4.1] - 2026-12-30
 
 ### 变更

@@ -124,12 +124,18 @@ async def test_fastapi_epoch_guard_detail_list_routing_and_override() -> None:
 
 def test_fastapi_job_dispatcher_delegation_and_callback_precedence() -> None:
     calls: list[tuple[str, Any]] = []
+
+    def _dispatch(spec: Any) -> JobDispatchRef:
+        calls.append(("dispatch", spec.runtime_key))
+        return JobDispatchRef(job_id="disp_1", status="queued", backend="k8s")
+
+    def _cancel(jid: str, reason: str | None) -> bool:
+        calls.append(("cancel", (jid, reason)))
+        return True
+
     dispatcher = CallableJobDispatcher(
-        dispatch_fn=lambda spec: (
-            calls.append(("dispatch", spec.runtime_key))
-            or JobDispatchRef(job_id="disp_1", status="queued", backend="k8s")
-        ),
-        cancel_fn=lambda jid, reason: (calls.append(("cancel", (jid, reason))) or True),
+        dispatch_fn=_dispatch,
+        cancel_fn=_cancel,
         status_fn=lambda jid: JobStatusSnapshot(job_id=jid, status="running"),
     )
 
