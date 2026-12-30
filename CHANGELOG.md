@@ -2,6 +2,15 @@
 
 所有重要变更都将记录在本文件中。格式遵循 Keep a Changelog。
 
+## [1.4.1] - 2026-12-30
+
+### 变更
+- 全 9 仓锁步升版至 `1.4.1`（单仓 3 个分发包：`tidaltolabs-agent-runtime`、`tidaltolabs-agent-runtime-fastapi`、`tidaltolabs-agent-runtime-sqlalchemy` 同步对齐，跨仓与内部依赖边界统一升至 `>=1.4.1,<2.0`）。
+
+### 新增与修复
+- **Worker 完成耗时记录（F5）**：`_evolve_service_helpers.py` 新增 `WORKER_COMPLETION_EVOLVE_STAGES`（`TERMINAL_EVOLVE_STAGES | {"awaiting_review"}`），保持 `TERMINAL_EVOLVE_STAGES` 不变以允许 `awaiting_review` 继续跃迁至终态；`EvolveWorkerService.ingest_run_event` 在进入 `awaiting_review` 时写入 `finished_at`，并在后续事件中保留已有非空 Worker `finished_at` 不被人工审阅时间覆盖。
+- **乱序旧阶段守卫（R13 P2-5）**：`EvolveWorkerService.ingest_run_event` 在补齐存量 `awaiting_review`（`finished_at=None`）的时间戳时增加 `event.stage in WORKER_COMPLETION_EVOLVE_STAGES` 守卫，防止乱序旧阶段事件（如 `probing`）回填早于 `started_at` 的 `finished_at`。
+
 ## [1.4.0] - 2026-12-30
 
 ### 变更
