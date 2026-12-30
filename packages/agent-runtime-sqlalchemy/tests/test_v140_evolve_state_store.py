@@ -120,7 +120,22 @@ async def test_sqlalchemy_evolve_state_store_atomic_cas_and_concurrency(tmp_path
         with pytest.raises(ValueError):
             await store.put_state("rt-sql", "epoch_meta", b"{}", create_only=True, expected_etag="abc")
 
-        # 6. delete_state CAS 失配 412、匹配删除 True、缺失返回 False
+        # 6. P1-2: 非法/空白/弱 ETag 在 put_state / delete_state 一律 fail-closed 412
+        for bad_etag in ("", "   ", '""', f'W/"{winner.etag}"', '"broken'):
+            with pytest.raises(EvolveStateConflictError):
+                await store.put_state("rt-sql", "trace_cursor", b'{"x":1}', expected_etag=bad_etag)
+            with pytest.raises(EvolveStateConflictError):
+                await store.delete_state("rt-sql", "trace_cursor", expected_etag=bad_etag)
+
+        # 7. P2-4: require_exists 原子语义与 put_state_with_status 返回 created
+        with pytest.raises(EvolveStateConflictError):
+            await store.put_state("rt-sql", "epoch_meta", b'{"x":1}', require_exists=True)
+        e_obj, e_created = await store.put_state_with_status("rt-sql", "epoch_meta", b'{"x":1}')
+        assert e_created is True
+        e_obj2, e_created2 = await store.put_state_with_status("rt-sql", "epoch_meta", b'{"x":2}', require_exists=True)
+        assert e_created2 is False and e_obj2.etag != e_obj.etag
+
+        # 8. delete_state CAS 失配 412、匹配删除 True、缺失返回 False
         with pytest.raises(EvolveStateConflictError):
             await store.delete_state("rt-sql", "trace_cursor", expected_etag="0" * 64)
         assert await store.delete_state("rt-sql", "trace_cursor", expected_etag=winner.etag) is True

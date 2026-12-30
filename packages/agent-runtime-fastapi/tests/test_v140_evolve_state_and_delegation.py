@@ -256,7 +256,157 @@ def test_state_routes_full_http_contract_and_check_order() -> None:
     )
     assert r_upd.status_code == 200
     assert r_upd.json()["created"] is False
-    assert r_upd.headers["etag"] != etag1
+    etag2 = r_upd.headers["etag"]
+    assert etag2 != etag1
+
+    # 10. P1-2: 严格 If-Match / If-None-Match 边界（空串、空引号、W/ 弱标签、列表弱比较）
+    for bad_im in ("", "   ", '""', f"W/{etag2}", '"unclosed'):
+        r_bad_im = client.put(
+            "/internal/evolve/state/trace_cursor",
+            params={"runtimeKey": "rt"},
+            content=b'{"cursor":3}',
+            headers={**hdr, "If-Match": bad_im},
+        )
+        assert r_bad_im.status_code == 412, f"If-Match={bad_im!r} 应返回 412"
+
+    r_inm_hit = client.put(
+        "/internal/evolve/state/trace_cursor",
+        params={"runtimeKey": "rt"},
+        content=b'{"cursor":3}',
+        headers={**hdr, "If-None-Match": f'"other", W/{etag2}'},
+    )
+    assert r_inm_hit.status_code == 412
+    r_inm_miss = client.put(
+        "/internal/evolve/state/trace_cursor",
+        params={"runtimeKey": "rt"},
+        content=b'{"cursor":3}',
+        headers={**hdr, "If-None-Match": 'W/"other1", "other2"'},
+    )
+    assert r_inm_miss.status_code == 200
+    etag3 = r_inm_miss.headers["etag"]
+
+    # 11. P2-4: content_type 超 128 返 422；X-Updated-By 含 CR/LF 或非 latin-1 不抛 500 且不下发不安全头
+    r_bad_ct = client.put(
+        "/internal/evolve/state/trace_cursor",
+        params={"runtimeKey": "rt"},
+        content=b"{}",
+        headers={**hdr, "Content-Type": "application/" + "x" * 130},
+    )
+    assert r_bad_ct.status_code == 422
+
+    # 直接写入含 CR/LF 与中文的 updated_by 验证 GET 防注入与防 UnicodeEncodeError
+    async def _seed_unsafe_actors() -> None:
+        await state_store.put_state("rt", "epoch_meta", b"{}", updated_by="bad\r\nX-Evil: 1")
+        await state_store.put_state("rt", "review_cursor", b"{}", updated_by="管理员")
+
+    import asyncio as _asyncio
+
+    _asyncio.run(_seed_unsafe_actors())
+    r_crlf = client.get("/internal/evolve/state/epoch_meta", params={"runtimeKey": "rt"}, headers=hdr)
+    assert r_crlf.status_code == 200 and "x-updated-by" not in r_crlf.headers and "x-evil" not in r_crlf.headers
+    r_uni = client.get("/internal/evolve/state/review_cursor", params={"runtimeKey": "rt"}, headers=hdr)
+    assert r_uni.status_code == 200 and "x-updated-by" not in r_uni.headers
+
+    # 12. P2-4: If-Match: * 与无条件 PUT 均不触发预读 get_state
+    get_calls = 0
+    orig_get = state_store.get_state
+
+    async def _counting_get(*args: Any, **kwargs: Any) -> Any:
+        nonlocal get_calls
+        get_calls += 1
+        return await orig_get(*args, **kwargs)
+
+    state_store.get_state = _counting_get  # type: ignore[method-assign]
+    r_star_ok = client.put(
+        "/internal/evolve/state/trace_cursor",
+        params={"runtimeKey": "rt"},
+        content=b'{"cursor":4}',
+        headers={**hdr, "If-Match": "*"},
+    )
+    assert r_star_ok.status_code == 200 and r_star_ok.json()["created"] is False
+    r_uncond = client.put(
+        "/internal/evolve/state/trace_pool",
+        params={"runtimeKey": "rt"},
+        content=b'{"pool":1}',
+        headers=hdr,
+    )
+    assert r_uncond.status_code == 201 and r_uncond.json()["created"] is True
+    assert get_calls == 0
+    etag4 = r_star_ok.headers["etag"]
+    state_store.get_state = orig_get  # type: ignore[method-assign]
+
+    # 13. P1-4: DELETE /internal/evolve/state/{namespace} 覆盖 401/403/422/412/404/200
+    assert (
+        client.delete("/internal/evolve/state/trace_cursor", params={"runtimeKey": "rt"}).status_code == 401
+    )
+    app_403 = FastAPI()
+
+    def _forbid_worker() -> str:
+        raise HTTPException(status_code=403, detail={"code": "WORKER_FORBIDDEN", "message": "forbidden"})
+
+    app_403.include_router(
+        create_evolve_worker_router(
+            checkpoint_store=InMemoryCheckpointStore(),
+            evolve_run_store=InMemoryEvolveRunStore(),
+            worker_auth_dependency=Depends(_forbid_worker),
+            evolve_state_store=state_store,
+        )
+    )
+    assert (
+        TestClient(app_403)
+        .delete("/internal/evolve/state/trace_cursor", params={"runtimeKey": "rt"})
+        .status_code
+        == 403
+    )
+    assert (
+        client.delete("/internal/evolve/state/BAD", params={"runtimeKey": "rt"}, headers=hdr).status_code == 422
+    )
+    for bad_del_im in ("", '""', f"W/{etag4}", '"wrong"'):
+        assert (
+            client.delete(
+                "/internal/evolve/state/trace_cursor",
+                params={"runtimeKey": "rt"},
+                headers={**hdr, "If-Match": bad_del_im},
+            ).status_code
+            == 412
+        )
+    # 缺失状态：带 If-Match 返 412，无条件返 404
+    assert (
+        client.delete(
+            "/internal/evolve/state/experience_library",
+            params={"runtimeKey": "rt"},
+            headers={**hdr, "If-Match": "*"},
+        ).status_code
+        == 412
+    )
+    assert (
+        client.delete(
+            "/internal/evolve/state/experience_library",
+            params={"runtimeKey": "rt"},
+            headers=hdr,
+        ).status_code
+        == 404
+    )
+    # 多 ETag If-Match 列表更新与删除
+    r_multi_upd = client.put(
+        "/internal/evolve/state/trace_cursor",
+        params={"runtimeKey": "rt"},
+        content=b'{"cursor":5}',
+        headers={**hdr, "If-Match": f'"000", {etag4}'},
+    )
+    assert r_multi_upd.status_code == 200
+    etag5 = r_multi_upd.headers["etag"]
+    r_del = client.delete(
+        "/internal/evolve/state/trace_cursor",
+        params={"runtimeKey": "rt"},
+        headers={**hdr, "If-Match": f'"000", {etag5}'},
+    )
+    assert r_del.status_code == 200 and r_del.json()["deleted"] is True
+    assert (
+        client.get("/internal/evolve/state/trace_cursor", params={"runtimeKey": "rt"}, headers=hdr).status_code
+        == 404
+    )
+    assert etag3 != etag4
 
 
 @pytest.mark.asyncio

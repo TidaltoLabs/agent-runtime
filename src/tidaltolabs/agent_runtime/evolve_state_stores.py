@@ -13,6 +13,7 @@ import base64
 import binascii
 import json
 from datetime import datetime, timezone
+from typing import Protocol, runtime_checkable
 
 from tidaltolabs.agent_runtime._time import utc_now
 from tidaltolabs.agent_runtime.artifacts.protocol import (
@@ -30,11 +31,18 @@ from tidaltolabs.agent_runtime.evolve_state_ports import (
     EvolveStateTooLargeError,
     compute_state_sha256_and_etag,
     effective_max_state_bytes,
-    normalize_etag,
+    parse_strict_expected_etag,
     validate_state_namespace,
 )
 
 _ENVELOPE_FORMAT = "evolve_state_v1"
+
+
+@runtime_checkable
+class _ExistsBackend(Protocol):
+    """可选的支持元数据存在性探测的对象存储后端协议（避免无条件 PUT 预读 16MiB）。"""
+
+    async def exists(self, key: str) -> object: ...
 
 
 def _validate_state_key_parts(
@@ -64,10 +72,21 @@ def _check_state_size(size_bytes: int, limit: int) -> None:
         )
 
 
-def _check_cas_args(*, expected_etag: str | None, create_only: bool) -> str | None:
-    norm_expected = normalize_etag(expected_etag)
+def _check_cas_args(
+    *,
+    runtime_key: str,
+    namespace: str,
+    expected_etag: str | None,
+    create_only: bool,
+    require_exists: bool = False,
+) -> str | None:
+    norm_expected = parse_strict_expected_etag(expected_etag, runtime_key=runtime_key, namespace=namespace)
     if create_only and norm_expected is not None:
         raise ValueError("create_only=True 与 expected_etag 互斥，请仅指定其一。")
+    if create_only and require_exists:
+        raise ValueError("create_only=True 与 require_exists=True 互斥，请仅指定其一。")
+    if require_exists and norm_expected is not None:
+        raise ValueError("require_exists=True 与 expected_etag 互斥，请仅指定其一。")
     return norm_expected
 
 
@@ -100,7 +119,7 @@ class InMemoryEvolveStateStore:
         async with self._lock:
             return self._records.get(key)
 
-    async def put_state(
+    async def put_state_with_status(
         self,
         runtime_key: str,
         namespace: str,
@@ -112,11 +131,19 @@ class InMemoryEvolveStateStore:
         updated_by: str | None = None,
         expected_etag: str | None = None,
         create_only: bool = False,
+        require_exists: bool = False,
         max_bytes: int = DEFAULT_MAX_STATE_BYTES,
-    ) -> EvolveStateObject:
+    ) -> tuple[EvolveStateObject, bool]:
+        """原子写入并返回 `(状态对象, created)`，避免外层路由预读大载荷。"""
         rk, ts, ns = _validate_state_key_parts(runtime_key, tenant_scope, namespace)
         ver = _validate_schema_version(schema_version)
-        norm_expected = _check_cas_args(expected_etag=expected_etag, create_only=create_only)
+        norm_expected = _check_cas_args(
+            runtime_key=rk,
+            namespace=ns,
+            expected_etag=expected_etag,
+            create_only=create_only,
+            require_exists=require_exists,
+        )
         raw = bytes(payload)
         limit = min(effective_max_state_bytes(max_bytes), self._max_state_bytes)
         _check_state_size(len(raw), limit)
@@ -132,8 +159,15 @@ class InMemoryEvolveStateStore:
                     namespace=ns,
                     actual_etag=existing.etag,
                 )
+            if require_exists and existing is None:
+                raise EvolveStateConflictError(
+                    f"演进状态 {ns} 不存在，If-Match: * 拒绝写入。",
+                    runtime_key=rk,
+                    namespace=ns,
+                    actual_etag=None,
+                )
             if norm_expected is not None:
-                if existing is None or normalize_etag(existing.etag) != norm_expected:
+                if existing is None or existing.etag != norm_expected:
                     raise EvolveStateConflictError(
                         f"演进状态 {ns} ETag 不匹配，拒绝覆盖写入。",
                         runtime_key=rk,
@@ -141,6 +175,7 @@ class InMemoryEvolveStateStore:
                         expected_etag=norm_expected,
                         actual_etag=existing.etag if existing is not None else None,
                     )
+            created = existing is None
             obj = EvolveStateObject(
                 runtime_key=rk,
                 tenant_scope=ts,
@@ -155,7 +190,37 @@ class InMemoryEvolveStateStore:
                 updated_at=utc_now(),
             )
             self._records[key] = obj
-            return obj
+            return obj, created
+
+    async def put_state(
+        self,
+        runtime_key: str,
+        namespace: str,
+        payload: bytes,
+        *,
+        tenant_scope: str = "global",
+        content_type: str = "application/json",
+        schema_version: int = 1,
+        updated_by: str | None = None,
+        expected_etag: str | None = None,
+        create_only: bool = False,
+        require_exists: bool = False,
+        max_bytes: int = DEFAULT_MAX_STATE_BYTES,
+    ) -> EvolveStateObject:
+        obj, _ = await self.put_state_with_status(
+            runtime_key,
+            namespace,
+            payload,
+            tenant_scope=tenant_scope,
+            content_type=content_type,
+            schema_version=schema_version,
+            updated_by=updated_by,
+            expected_etag=expected_etag,
+            create_only=create_only,
+            require_exists=require_exists,
+            max_bytes=max_bytes,
+        )
+        return obj
 
     async def delete_state(
         self,
@@ -166,13 +231,13 @@ class InMemoryEvolveStateStore:
         expected_etag: str | None = None,
     ) -> bool:
         rk, ts, ns = _validate_state_key_parts(runtime_key, tenant_scope, namespace)
-        norm_expected = normalize_etag(expected_etag)
+        norm_expected = parse_strict_expected_etag(expected_etag, runtime_key=rk, namespace=ns)
         key = (rk, ts, ns)
         async with self._lock:
             existing = self._records.get(key)
             if existing is None:
                 return False
-            if norm_expected is not None and normalize_etag(existing.etag) != norm_expected:
+            if norm_expected is not None and existing.etag != norm_expected:
                 raise EvolveStateConflictError(
                     f"演进状态 {ns} ETag 不匹配，拒绝删除。",
                     runtime_key=rk,
@@ -248,9 +313,14 @@ class ObjectStorageEvolveStateAdapter:
     ) -> EvolveStateObject:
         try:
             parsed = json.loads(raw_bytes.decode("utf-8"))
-        except (UnicodeDecodeError, ValueError):
+        except (UnicodeDecodeError, ValueError, RecursionError):
             parsed = None
-        if isinstance(parsed, dict) and parsed.get("_format") == _ENVELOPE_FORMAT:
+        is_envelope = (
+            isinstance(parsed, dict)
+            and parsed.get("_format") == _ENVELOPE_FORMAT
+            and ("payloadBase64" in parsed or "sha256" in parsed)
+        )
+        if is_envelope and isinstance(parsed, dict):
             b64_payload = parsed.get("payloadBase64")
             if not isinstance(b64_payload, str):
                 raise ValueError("演进状态对象信封缺少合法 payloadBase64 字段。")
@@ -259,12 +329,24 @@ class ObjectStorageEvolveStateAdapter:
             except (binascii.Error, ValueError) as exc:
                 raise ValueError("演进状态对象信封 payloadBase64 解码失败。") from exc
             sha256, computed_etag = compute_state_sha256_and_etag(payload)
-            stored_sha = str(parsed.get("sha256") or sha256)
-            if stored_sha != sha256:
+            stored_sha = parsed.get("sha256")
+            if not isinstance(stored_sha, str) or stored_sha != sha256:
                 raise ValueError("演进状态对象存储 SHA-256 校验失败，数据可能已被篡改。")
+            if "sizeBytes" in parsed:
+                stored_size = parsed["sizeBytes"]
+                if isinstance(stored_size, bool) or stored_size != len(payload):
+                    raise ValueError("演进状态对象信封 sizeBytes 校验失败。")
+            for key_name, expected_val in (
+                ("runtimeKey", runtime_key),
+                ("tenantScope", tenant_scope),
+                ("namespace", namespace),
+            ):
+                if key_name in parsed and str(parsed[key_name]) != expected_val:
+                    raise ValueError(f"演进状态对象信封 {key_name} 与目标键不匹配。")
             stored_ver = parsed.get("schemaVersion", 1)
             ver = _validate_schema_version(stored_ver)
             raw_updated_by = parsed.get("updatedBy")
+            # 严禁采信信封内可能被篡改的 etag 字段，始终使用由真实载荷重算的 computed_etag
             return EvolveStateObject(
                 runtime_key=runtime_key,
                 tenant_scope=tenant_scope,
@@ -272,13 +354,13 @@ class ObjectStorageEvolveStateAdapter:
                 content_type=str(parsed.get("contentType") or "application/json"),
                 payload=payload,
                 sha256=sha256,
-                etag=str(parsed.get("etag") or computed_etag),
+                etag=computed_etag,
                 size_bytes=len(payload),
                 schema_version=ver,
                 updated_by=str(raw_updated_by) if raw_updated_by is not None else None,
                 updated_at=_parse_iso_datetime(str(parsed.get("updatedAt") or "")),
             )
-        # 兼容读取外部直接写入的裸 JSON/字节对象
+        # 兼容读取外部直接写入的裸 JSON/字节对象（含偶然携带 "_format": "evolve_state_v1" 的裸对象）
         sha256, etag = compute_state_sha256_and_etag(raw_bytes)
         return EvolveStateObject(
             runtime_key=runtime_key,
@@ -323,7 +405,16 @@ class ObjectStorageEvolveStateAdapter:
         obj_key = self.build_object_key(rk, ns, tenant_scope=ts)
         return await self._read_unlocked(rk, ts, ns, obj_key)
 
-    async def put_state(
+    async def _exists_unlocked(self, object_key: str) -> bool:
+        if isinstance(self._backend, _ExistsBackend):
+            return bool(await self._backend.exists(object_key))
+        try:
+            await self._backend.get_bytes(object_key)
+        except (FileNotFoundError, KeyError):
+            return False
+        return True
+
+    async def put_state_with_status(
         self,
         runtime_key: str,
         namespace: str,
@@ -335,11 +426,19 @@ class ObjectStorageEvolveStateAdapter:
         updated_by: str | None = None,
         expected_etag: str | None = None,
         create_only: bool = False,
+        require_exists: bool = False,
         max_bytes: int = DEFAULT_MAX_STATE_BYTES,
-    ) -> EvolveStateObject:
+    ) -> tuple[EvolveStateObject, bool]:
+        """写入并返回 `(状态对象, created)`；后端支持 `exists` 时免预读载荷。"""
         rk, ts, ns = _validate_state_key_parts(runtime_key, tenant_scope, namespace)
         ver = _validate_schema_version(schema_version)
-        norm_expected = _check_cas_args(expected_etag=expected_etag, create_only=create_only)
+        norm_expected = _check_cas_args(
+            runtime_key=rk,
+            namespace=ns,
+            expected_etag=expected_etag,
+            create_only=create_only,
+            require_exists=require_exists,
+        )
         raw = bytes(payload)
         limit = min(effective_max_state_bytes(max_bytes), self._max_state_bytes)
         _check_state_size(len(raw), limit)
@@ -347,6 +446,7 @@ class ObjectStorageEvolveStateAdapter:
         obj_key = self.build_object_key(rk, ns, tenant_scope=ts)
         sha256, etag = compute_state_sha256_and_etag(raw)
         async with self._lock:
+            created = False
             if create_only or norm_expected is not None:
                 existing = await self._read_unlocked(rk, ts, ns, obj_key)
                 if create_only and existing is not None:
@@ -356,9 +456,7 @@ class ObjectStorageEvolveStateAdapter:
                         namespace=ns,
                         actual_etag=existing.etag,
                     )
-                if norm_expected is not None and (
-                    existing is None or normalize_etag(existing.etag) != norm_expected
-                ):
+                if norm_expected is not None and (existing is None or existing.etag != norm_expected):
                     raise EvolveStateConflictError(
                         f"演进状态 {ns} ETag 不匹配，拒绝覆盖写入。",
                         runtime_key=rk,
@@ -366,6 +464,18 @@ class ObjectStorageEvolveStateAdapter:
                         expected_etag=norm_expected,
                         actual_etag=existing.etag if existing is not None else None,
                     )
+                created = existing is None
+            elif require_exists:
+                if not await self._exists_unlocked(obj_key):
+                    raise EvolveStateConflictError(
+                        f"演进状态 {ns} 不存在，If-Match: * 拒绝写入。",
+                        runtime_key=rk,
+                        namespace=ns,
+                        actual_etag=None,
+                    )
+                created = False
+            else:
+                created = not await self._exists_unlocked(obj_key)
             obj = EvolveStateObject(
                 runtime_key=rk,
                 tenant_scope=ts,
@@ -381,7 +491,37 @@ class ObjectStorageEvolveStateAdapter:
             )
             encoded = self._encode_envelope(obj)
             await self._backend.put_bytes(obj_key, encoded, content_type="application/json")
-            return obj
+            return obj, created
+
+    async def put_state(
+        self,
+        runtime_key: str,
+        namespace: str,
+        payload: bytes,
+        *,
+        tenant_scope: str = "global",
+        content_type: str = "application/json",
+        schema_version: int = 1,
+        updated_by: str | None = None,
+        expected_etag: str | None = None,
+        create_only: bool = False,
+        require_exists: bool = False,
+        max_bytes: int = DEFAULT_MAX_STATE_BYTES,
+    ) -> EvolveStateObject:
+        obj, _ = await self.put_state_with_status(
+            runtime_key,
+            namespace,
+            payload,
+            tenant_scope=tenant_scope,
+            content_type=content_type,
+            schema_version=schema_version,
+            updated_by=updated_by,
+            expected_etag=expected_etag,
+            create_only=create_only,
+            require_exists=require_exists,
+            max_bytes=max_bytes,
+        )
+        return obj
 
     async def delete_state(
         self,
@@ -392,14 +532,14 @@ class ObjectStorageEvolveStateAdapter:
         expected_etag: str | None = None,
     ) -> bool:
         rk, ts, ns = _validate_state_key_parts(runtime_key, tenant_scope, namespace)
-        norm_expected = normalize_etag(expected_etag)
+        norm_expected = parse_strict_expected_etag(expected_etag, runtime_key=rk, namespace=ns)
         obj_key = self.build_object_key(rk, ns, tenant_scope=ts)
         async with self._lock:
             if norm_expected is not None:
                 existing = await self._read_unlocked(rk, ts, ns, obj_key)
                 if existing is None:
                     return False
-                if normalize_etag(existing.etag) != norm_expected:
+                if existing.etag != norm_expected:
                     raise EvolveStateConflictError(
                         f"演进状态 {ns} ETag 不匹配，拒绝删除。",
                         runtime_key=rk,

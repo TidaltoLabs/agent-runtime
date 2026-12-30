@@ -38,6 +38,7 @@ from tidaltolabs.agent_runtime.checkpoint_archive_storage import (
     CheckpointArchiveStorage,
     LocalFsCheckpointArchiveStorage,
     resolve_archive_bytes_and_verify,
+    validate_archive_key,
     verify_archive_sha256,
 )
 from tidaltolabs.agent_runtime.checkpoint_inspector import (
@@ -642,8 +643,13 @@ class EvolveWorkerService:
                 upload_payload,
                 expected_sha256=req.archive_sha256,
             )
+            # 归档键强制纳入 tenant_scope，隔离不同租户（存量记录仍按已保存 archive_uri 读取）
+            for seg_name, seg_val in (("runtime_key", rk), ("tenant_scope", ts), ("checkpoint_id", cid)):
+                if "/" in seg_val or "\\" in seg_val or ".." in seg_val or "\x00" in seg_val or seg_val in (".", ".."):
+                    raise CheckpointAccessError(f"{seg_name} 包含非法归档路径字符: {seg_val!r}")
+            archive_key = validate_archive_key(f"{rk}/{ts}/{cid}.tar.gz")
             stored_uri, stored_sha = await self.archive_storage.put_archive(
-                f"{rk}/{cid}.tar.gz",
+                archive_key,
                 upload_payload,
                 content_type="application/gzip",
             )

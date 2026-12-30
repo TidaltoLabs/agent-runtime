@@ -11,7 +11,6 @@ from __future__ import annotations
 
 import asyncio
 import difflib
-import gzip
 import io
 import json
 import tarfile
@@ -20,9 +19,12 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
+from tidaltolabs.agent_runtime._gzip_stream import _StrictGzipStream
 from tidaltolabs.agent_runtime.checkpoint_archive import (
     CheckpointArchiver,
-    _BoundedRawStream,
+    _ancestor_prefixes,
+    _normalize_member_path,
+    _validate_pax_headers,
 )
 from tidaltolabs.agent_runtime.checkpoint_archive_storage import (
     DEFAULT_MAX_ARCHIVE_BYTES,
@@ -292,34 +294,101 @@ class CheckpointInspector:
             expected_sha256=expected_sha256,
         )
 
-    def read_archive_text_entries(self, archive_bytes: bytes) -> dict[str, str]:
-        """从已通过 `verify_bytes` 的归档字节流安全解出 UTF-8 白名单纯文本条目。"""
+    def _decode_text_entries_from_bytes(self, file_bytes: Mapping[str, bytes]) -> dict[str, str]:
+        """校验成员字节非二进制、合法 UTF-8 并执行防泄密标记词扫描。"""
         entries: dict[str, str] = {}
-        max_stream_bytes = self._max_archive_bytes + 16 * 1024 * 1024
+        for name, raw in file_bytes.items():
+            if b"\x00" in raw:
+                raise CheckpointArchiveError(f"归档成员 {name!r} 疑似二进制文件，拒绝在线检视。")
+            try:
+                text = raw.decode("utf-8")
+            except UnicodeDecodeError as exc:
+                raise CheckpointArchiveError(f"归档成员 {name!r} 非 UTF-8 文本，拒绝在线检视。") from exc
+            scan_leak_markers(text, self._leak_markers, label=name)
+            entries[name] = text
+        return entries
+
+    def read_archive_text_entries(self, archive_bytes: bytes) -> dict[str, str]:
+        """从归档字节流安全解出 UTF-8 纯文本条目（含路径校验、链接拒绝、成员上限与单成员 gzip 校验）。"""
+        seen_paths: set[str] = set()
+        file_paths: set[str] = set()
+        dir_paths: set[str] = set()
+        file_bytes: dict[str, bytes] = {}
+        max_member_bytes = self.checkpoint_archiver.max_member_bytes
+        max_total_bytes = min(self._max_archive_bytes, self.checkpoint_archiver.max_total_bytes)
+        max_members = self.checkpoint_archiver.max_members
+        max_stream_bytes = max_total_bytes + max_members * 8192 + 1_048_576
+        total_bytes = 0
+        member_count = 0
         try:
-            with gzip.GzipFile(fileobj=io.BytesIO(archive_bytes), mode="rb") as gz_fh:
-                bounded = _BoundedRawStream(gz_fh, max_bytes=max_stream_bytes)
-                with tarfile.open(fileobj=bounded, mode="r|") as tf:
-                    for member in tf:
-                        if not member.isfile():
-                            continue
-                        extracted = tf.extractfile(member)
-                        if extracted is None:
-                            continue
-                        raw = extracted.read()
-                        if b"\x00" in raw:
-                            raise CheckpointArchiveError(f"归档成员 {member.name!r} 疑似二进制文件，拒绝在线检视。")
-                        try:
-                            text = raw.decode("utf-8")
-                        except UnicodeDecodeError as exc:
-                            raise CheckpointArchiveError(
-                                f"归档成员 {member.name!r} 非 UTF-8 文本，拒绝在线检视。"
-                            ) from exc
-                        scan_leak_markers(text, self._leak_markers, label=member.name)
-                        entries[member.name] = text
+            gz_stream = _StrictGzipStream(io.BytesIO(archive_bytes), max_decompressed_bytes=max_stream_bytes)
+            with tarfile.open(fileobj=gz_stream, mode="r|", bufsize=512) as tf:
+                _validate_pax_headers(tf.pax_headers, label="<global>")
+                for member in tf:
+                    member_count += 1
+                    if member_count > max_members:
+                        raise CheckpointArchiveError("归档成员数量超过上限。")
+                    _validate_pax_headers(tf.pax_headers, label="<global>")
+                    _validate_pax_headers(member.pax_headers, label=member.name)
+                    if member.issym() or member.islnk():
+                        raise CheckpointArchiveError(f"禁止符号链接或硬链接（TarSlip）: {member.name!r}")
+                    if member.ischr() or member.isblk() or member.isfifo() or member.isdev():
+                        raise CheckpointArchiveError(f"禁止设备或特殊文件: {member.name!r}")
+                    if not (member.isdir() or member.isfile()):
+                        raise CheckpointArchiveError(f"不支持的归档条目类型: {member.name!r}")
+                    norm = _normalize_member_path(member.name, allow_dir=member.isdir())
+                    if norm in seen_paths:
+                        raise CheckpointArchiveError(f"归档包含重复成员路径: {norm!r}")
+                    for anc in _ancestor_prefixes(norm):
+                        if anc in file_paths:
+                            raise CheckpointArchiveError(f"归档路径冲突（父路径为常规文件）: {norm!r}")
+                        dir_paths.add(anc)
+                    if member.isdir():
+                        if norm in file_paths:
+                            raise CheckpointArchiveError(f"归档路径冲突（文件与目录同名并存）: {norm!r}")
+                        dir_paths.add(norm)
+                        seen_paths.add(norm)
+                        continue
+                    if norm in dir_paths:
+                        raise CheckpointArchiveError(f"归档路径冲突（文件与目录同名并存）: {norm!r}")
+                    seen_paths.add(norm)
+                    file_paths.add(norm)
+                    if member.size < 0 or member.size > max_member_bytes:
+                        raise CheckpointArchiveError(f"归档单文件体积超过上限: {norm!r}")
+                    total_bytes += member.size
+                    if total_bytes > max_total_bytes:
+                        raise CheckpointArchiveError("归档解压总体积超过上限。")
+                    extracted = tf.extractfile(member)
+                    if extracted is None:
+                        raise CheckpointArchiveError(f"无法读取归档成员内容: {norm!r}")
+                    raw = extracted.read(max_member_bytes + 1)
+                    if len(raw) != member.size or len(raw) > max_member_bytes:
+                        raise CheckpointArchiveError(f"归档成员 {norm!r} 长度异常或超限。")
+                    file_bytes[norm] = raw
+            gz_stream.drain_and_verify_eof()
+        except CheckpointArchiveError:
+            raise
         except (tarfile.TarError, EOFError, zlib.error, OSError) as exc:
             raise CheckpointArchiveError(f"解析 tar.gz 归档文本成员失败: {exc}") from exc
-        return entries
+        return self._decode_text_entries_from_bytes(file_bytes)
+
+    def _verify_and_read_text_entries_sync(
+        self,
+        archive_bytes: bytes,
+        *,
+        expected_sha256: str | None = None,
+    ) -> tuple[str, dict[str, str]]:
+        """单遍流式完成归档完整性验真与文本条目解码（避免双遍解压）。"""
+        max_compressed_bytes = (
+            self.checkpoint_archiver.max_total_bytes
+            + self.checkpoint_archiver.max_members * 8192
+            + 1_048_576
+        )
+        if len(archive_bytes) > max_compressed_bytes:
+            raise CheckpointArchiveError(f"压缩归档字节数超过上限 ({max_compressed_bytes})。")
+        file_bytes, _, _, archive_sha = self.checkpoint_archiver._inspect_tar_stream(io.BytesIO(archive_bytes))
+        verify_archive_sha256(archive_sha, expected_sha256)
+        return archive_sha, self._decode_text_entries_from_bytes(file_bytes)
 
     async def inspect_record(
         self,
@@ -351,12 +420,18 @@ class CheckpointInspector:
                 max_bytes=self._max_archive_bytes,
                 expected_sha256=rec.archive_sha256,
             )
-            verified_sha = await self.verify_archive_bytes(archive_bytes, expected_sha256=rec.archive_sha256)
+            verified_sha, entries = await asyncio.to_thread(
+                self._verify_and_read_text_entries_sync,
+                archive_bytes,
+                expected_sha256=rec.archive_sha256,
+            )
             integrity_sha = verified_sha or computed_sha
-            entries = await asyncio.to_thread(self.read_archive_text_entries, archive_bytes)
 
             if "manifest" in selected and "manifest.json" in entries:
-                parsed_manifest = json.loads(entries["manifest.json"])
+                try:
+                    parsed_manifest = json.loads(entries["manifest.json"])
+                except (ValueError, RecursionError) as exc:
+                    raise CheckpointArchiveError(f"manifest.json 解析失败或嵌套过深: {exc}") from exc
                 if isinstance(parsed_manifest, dict):
                     ok_m, budget, was_cut = consume_json_budget(
                         parsed_manifest, budget=budget, label="manifest.json", reasons=reasons
@@ -365,7 +440,10 @@ class CheckpointInspector:
                     if ok_m:
                         manifest = parsed_manifest
             if "eval_report" in selected and "eval_report.json" in entries:
-                parsed_eval = json.loads(entries["eval_report.json"])
+                try:
+                    parsed_eval = json.loads(entries["eval_report.json"])
+                except (ValueError, RecursionError) as exc:
+                    raise CheckpointArchiveError(f"eval_report.json 解析失败或嵌套过深: {exc}") from exc
                 if isinstance(parsed_eval, dict):
                     ok_e, budget, was_cut = consume_json_budget(
                         parsed_eval, budget=budget, label="eval_report.json", reasons=reasons

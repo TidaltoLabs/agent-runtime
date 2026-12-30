@@ -10,7 +10,6 @@
 from __future__ import annotations
 
 import asyncio
-import gzip
 import hashlib
 import inspect
 import io
@@ -24,12 +23,12 @@ from pathlib import Path, PurePosixPath
 from typing import Protocol, runtime_checkable
 from urllib.parse import unquote, urlsplit
 
+from tidaltolabs.agent_runtime._gzip_stream import _StrictGzipStream
 from tidaltolabs.agent_runtime.artifacts.protocol import (
     ObjectStorageBackend,
     StreamingObjectStorageBackend,
 )
 from tidaltolabs.agent_runtime.checkpoint_archive import (
-    _BoundedRawStream,
     _normalize_member_path,
     _validate_pax_headers,
 )
@@ -98,36 +97,48 @@ def _extract_tar_member_bytes(
     max_bytes: int,
     max_stream_bytes: int = DEFAULT_MAX_ARCHIVE_BYTES + 16 * 1024 * 1024,
 ) -> bytes:
-    """从 `.tar.gz` 字节流安全提取单个常规文件成员（严防 TarSlip 与压缩炸弹）。"""
+    """从 `.tar.gz` 字节流安全提取单个常规文件成员（严防 TarSlip、gzip 篡改与压缩炸弹）。"""
     norm_target = _normalize_member_path(member_path, allow_dir=False)
+    found_data: bytes | None = None
+    seen_paths: set[str] = set()
     try:
-        with gzip.GzipFile(fileobj=io.BytesIO(archive_bytes), mode="rb") as gz_fh:
-            bounded = _BoundedRawStream(gz_fh, max_bytes=max(max_bytes + 1024, max_stream_bytes))
-            with tarfile.open(fileobj=bounded, mode="r|") as tf:
+        gz_stream = _StrictGzipStream(
+            io.BytesIO(archive_bytes),
+            max_decompressed_bytes=max(max_bytes + 1024, max_stream_bytes),
+        )
+        with tarfile.open(fileobj=gz_stream, mode="r|", bufsize=512) as tf:
+            _validate_pax_headers(tf.pax_headers, label="<global>")
+            for member in tf:
                 _validate_pax_headers(tf.pax_headers, label="<global>")
-                for member in tf:
-                    _validate_pax_headers(tf.pax_headers, label="<global>")
-                    _validate_pax_headers(member.pax_headers, label=member.name)
-                    if member.issym() or member.islnk():
-                        raise CheckpointArchiveError(f"归档包含禁止的链接成员: {member.name!r}")
-                    if member.ischr() or member.isblk() or member.isfifo() or member.isdev():
-                        raise CheckpointArchiveError(f"归档包含禁止的特殊设备成员: {member.name!r}")
-                    if not (member.isdir() or member.isfile()):
-                        continue
-                    norm_cur = _normalize_member_path(member.name, allow_dir=member.isdir())
-                    if member.isfile() and norm_cur == norm_target:
-                        if member.size < 0 or member.size > max_bytes:
-                            raise CheckpointArchiveError(f"归档成员 {norm_target!r} 体积超过上限 ({max_bytes})。")
-                        extracted = tf.extractfile(member)
-                        if extracted is None:
-                            raise CheckpointArchiveError(f"无法读取归档成员: {norm_target!r}")
-                        data = extracted.read(max_bytes + 1)
-                        if len(data) != member.size or len(data) > max_bytes:
-                            raise CheckpointArchiveError(f"归档成员 {norm_target!r} 长度异常或超限。")
-                        return data
+                _validate_pax_headers(member.pax_headers, label=member.name)
+                if member.issym() or member.islnk():
+                    raise CheckpointArchiveError(f"归档包含禁止的链接成员: {member.name!r}")
+                if member.ischr() or member.isblk() or member.isfifo() or member.isdev():
+                    raise CheckpointArchiveError(f"归档包含禁止的特殊设备成员: {member.name!r}")
+                if not (member.isdir() or member.isfile()):
+                    raise CheckpointArchiveError(f"归档包含不支持的条目类型: {member.name!r}")
+                norm_cur = _normalize_member_path(member.name, allow_dir=member.isdir())
+                if norm_cur in seen_paths:
+                    raise CheckpointArchiveError(f"归档包含重复成员路径: {norm_cur!r}")
+                seen_paths.add(norm_cur)
+                if member.isfile() and norm_cur == norm_target:
+                    if member.size < 0 or member.size > max_bytes:
+                        raise CheckpointArchiveError(f"归档成员 {norm_target!r} 体积超过上限 ({max_bytes})。")
+                    extracted = tf.extractfile(member)
+                    if extracted is None:
+                        raise CheckpointArchiveError(f"无法读取归档成员: {norm_target!r}")
+                    data = extracted.read(max_bytes + 1)
+                    if len(data) != member.size or len(data) > max_bytes:
+                        raise CheckpointArchiveError(f"归档成员 {norm_target!r} 长度异常或超限。")
+                    found_data = data
+        gz_stream.drain_and_verify_eof()
+    except CheckpointArchiveError:
+        raise
     except (tarfile.TarError, EOFError, zlib.error, OSError) as exc:
         raise CheckpointArchiveError(f"读取 tar.gz 归档成员失败: {exc}") from exc
-    raise CheckpointNotFoundError(f"归档包中不存在成员 {norm_target!r}。")
+    if found_data is None:
+        raise CheckpointNotFoundError(f"归档包中不存在成员 {norm_target!r}。")
+    return found_data
 
 
 def _validate_stream_max_bytes(max_bytes: int | None) -> int | None:
