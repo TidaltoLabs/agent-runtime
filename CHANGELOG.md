@@ -2,6 +2,12 @@
 
 所有重要变更都将记录在本文件中。格式遵循 Keep a Changelog。
 
+## [1.5.1] - 2026-12-30
+
+### 变更
+- 全仓锁步升版至 `1.5.1`（单仓 3 个分发包：`tidaltolabs-agent-runtime`、`tidaltolabs-agent-runtime-fastapi`、`tidaltolabs-agent-runtime-sqlalchemy` 同步对齐，全部 `tidaltolabs-agent-*` 跨仓与内部依赖边界统一升至 `>=1.5.1,<2.0`）。
+- 本仓无功能代码或破坏性变更，随 `agent-kit v1.5.1` 锁步发版并对齐上游依赖。
+
 ## [1.5.0] - 2026-12-30
 
 ### 变更
