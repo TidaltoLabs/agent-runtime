@@ -12,6 +12,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -50,6 +51,11 @@ from tidaltolabs.agent_runtime import (
     normalize_etag,
     scan_state_leak_markers,
     validate_state_namespace,
+)
+from tidaltolabs.agent_runtime.checkpoint_ports import EvolveRunRecord
+from tidaltolabs.agent_runtime.evolve_services import (
+    TERMINAL_EVOLVE_STAGES,
+    WORKER_COMPLETION_EVOLVE_STAGES,
 )
 from tidaltolabs.agent_runtime.testing import InMemoryObjectStorageBackend
 
@@ -426,3 +432,158 @@ def test_v140_new_modules_zero_forbidden_imports_and_clean_subprocess() -> None:
     )
     proc = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=False)
     assert proc.returncode == 0, f"stderr={proc.stderr}\nstdout={proc.stdout}"
+
+
+@pytest.mark.asyncio
+async def test_f5_awaiting_review_records_and_preserves_worker_finished_at() -> None:
+    """F5：`awaiting_review` 即记录 Worker `finished_at`，后续人工审阅终态不覆盖且空分数不伪造 0.0。"""
+    assert "awaiting_review" not in TERMINAL_EVOLVE_STAGES
+    assert WORKER_COMPLETION_EVOLVE_STAGES == TERMINAL_EVOLVE_STAGES | {"awaiting_review"}
+
+    ev_store = InMemoryEvolveRunStore()
+    worker = EvolveWorkerService(
+        checkpoint_store=InMemoryCheckpointStore(),
+        evolve_run_store=ev_store,
+    )
+
+    t_start = datetime(2026, 12, 30, 1, 0, 0, tzinfo=timezone.utc)
+    t_worker_done = datetime(2026, 12, 30, 1, 15, 0, tzinfo=timezone.utc)
+    t_retry = datetime(2026, 12, 30, 1, 20, 0, tzinfo=timezone.utc)
+    t_review_promoted = t_worker_done + timedelta(days=3)
+
+    # 1. probing -> awaiting_review -> promoted 全链路
+    r_probing = await worker.ingest_run_event(
+        WorkerRunEventInput(
+            evolve_run_id="ev_f5_flow",
+            runtime_key="rt-f5",
+            stage="probing",
+            started_at=t_start,
+            event_timestamp=t_start,
+        )
+    )
+    assert r_probing.stage == "probing"
+    assert r_probing.finished_at is None
+    assert r_probing.diag_score is None
+    assert r_probing.regression_score is None
+    assert r_probing.holdout_score is None
+
+    r_awaiting = await worker.ingest_run_event(
+        WorkerRunEventInput(
+            evolve_run_id="ev_f5_flow",
+            runtime_key="rt-f5",
+            stage="awaiting_review",
+            diag_score=0.88,
+            regression_score=None,
+            holdout_score=None,
+            event_timestamp=t_worker_done,
+        )
+    )
+    assert r_awaiting.stage == "awaiting_review"
+    assert r_awaiting.finished_at == t_worker_done
+    assert r_awaiting.diag_score == 0.88
+    assert r_awaiting.regression_score is None
+    assert r_awaiting.holdout_score is None
+
+    # 重复上报 awaiting_review 或乱序旧阶段：不覆盖 finished_at 与已有非空分数
+    r_retry = await worker.ingest_run_event(
+        WorkerRunEventInput(
+            evolve_run_id="ev_f5_flow",
+            runtime_key="rt-f5",
+            stage="awaiting_review",
+            diag_score=None,
+            regression_score=0.95,
+            holdout_score=None,
+            finished_at=t_retry,
+            event_timestamp=t_retry,
+        )
+    )
+    assert r_retry.stage == "awaiting_review"
+    assert r_retry.finished_at == t_worker_done
+    assert r_retry.diag_score == 0.88
+    assert r_retry.regression_score == 0.95
+    assert r_retry.holdout_score is None
+
+    # 多天后人工审阅跃迁到 promoted：stage 更新为 promoted，finished_at 仍保留 Worker 完成时间
+    r_promoted = await worker.ingest_run_event(
+        WorkerRunEventInput(
+            evolve_run_id="ev_f5_flow",
+            runtime_key="rt-f5",
+            stage="promoted",
+            diag_score=None,
+            regression_score=None,
+            holdout_score=None,
+            finished_at=t_review_promoted,
+            event_timestamp=t_review_promoted,
+        )
+    )
+    assert r_promoted.stage == "promoted"
+    assert r_promoted.finished_at == t_worker_done
+    assert r_promoted.diag_score == 0.88
+    assert r_promoted.regression_score == 0.95
+    assert r_promoted.holdout_score is None
+
+    # 终态不可变仍然生效
+    r_after = await worker.ingest_run_event(
+        WorkerRunEventInput(
+            evolve_run_id="ev_f5_flow",
+            runtime_key="rt-f5",
+            stage="rejected",
+            finished_at=t_review_promoted + timedelta(hours=1),
+            event_timestamp=t_review_promoted + timedelta(hours=1),
+        )
+    )
+    assert r_after.stage == "promoted"
+    assert r_after.finished_at == t_worker_done
+
+    # 2. 直接以 stage="awaiting_review" 创建记录：finished_at 非空，diag_score=None 保持 None
+    r_direct = await worker.ingest_run_event(
+        WorkerRunEventInput(
+            evolve_run_id="ev_f5_direct",
+            runtime_key="rt-f5",
+            stage="awaiting_review",
+            diag_score=None,
+            regression_score=None,
+            holdout_score=None,
+            event_timestamp=t_worker_done,
+        )
+    )
+    assert r_direct.stage == "awaiting_review"
+    assert r_direct.finished_at == t_worker_done
+    assert r_direct.diag_score is None
+    assert r_direct.regression_score is None
+    assert r_direct.holdout_score is None
+
+    # 直接创建且显式传入 naive finished_at 时归一化为 UTC
+    t_naive = datetime(2026, 12, 30, 2, 30, 0)
+    r_direct_explicit = await worker.ingest_run_event(
+        WorkerRunEventInput(
+            evolve_run_id="ev_f5_direct_explicit",
+            runtime_key="rt-f5",
+            stage="awaiting_review",
+            finished_at=t_naive,
+            event_timestamp=t_worker_done,
+        )
+    )
+    assert r_direct_explicit.finished_at == t_naive.replace(tzinfo=timezone.utc)
+
+    # 3. 存量 awaiting_review（finished_at=None）跃迁至终态时补齐 finished_at
+    await ev_store.create_run(
+        EvolveRunRecord(
+            evolve_run_id="ev_f5_legacy",
+            runtime_key="rt-f5",
+            stage="awaiting_review",
+            started_at=t_start,
+            finished_at=None,
+        )
+    )
+    r_legacy_done = await worker.ingest_run_event(
+        WorkerRunEventInput(
+            evolve_run_id="ev_f5_legacy",
+            runtime_key="rt-f5",
+            stage="promoted",
+            finished_at=t_review_promoted,
+            event_timestamp=t_review_promoted,
+        )
+    )
+    assert r_legacy_done.stage == "promoted"
+    assert r_legacy_done.finished_at == t_review_promoted

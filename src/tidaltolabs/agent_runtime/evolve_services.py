@@ -24,6 +24,7 @@ from tidaltolabs.agent_runtime._evolve_service_helpers import (
     REVIEWED_CHECKPOINT_STATUSES,
     ROUTABLE_CHECKPOINT_STATUSES,
     TERMINAL_EVOLVE_STAGES,
+    WORKER_COMPLETION_EVOLVE_STAGES,
     CheckpointReviewResult,
     ReviewFeedbackRecord,
     WorkerCheckpointRegisterInput,
@@ -470,7 +471,7 @@ class EvolveWorkerService:
         ts = validate_tenant_scope(event.tenant_scope)
         now = datetime.now(timezone.utc)
         event_ts = as_utc(event.event_timestamp) or now
-        is_terminal = event.stage in TERMINAL_EVOLVE_STAGES
+        is_worker_completed = event.stage in WORKER_COMPLETION_EVOLVE_STAGES
 
         existing = await self.evolve_run_store.get_run(eid)
         if existing is None:
@@ -504,7 +505,7 @@ class EvolveWorkerService:
                 cost_usd=event.cost_usd,
                 error_message=event.error_message,
                 started_at=as_utc(event.started_at) or event_ts,
-                finished_at=(as_utc(event.finished_at) or event_ts) if is_terminal else None,
+                finished_at=(as_utc(event.finished_at) or event_ts) if is_worker_completed else None,
             )
             return await self.evolve_run_store.create_run(rec)
 
@@ -521,8 +522,13 @@ class EvolveWorkerService:
         incoming_order = EVOLVE_STAGE_ORDER.get(event.stage, 0)
         next_stage = existing.stage if incoming_order < existing_order else event.stage
         next_finished = existing.finished_at
-        if next_stage in TERMINAL_EVOLVE_STAGES:
-            next_finished = as_utc(event.finished_at) or existing.finished_at or event_ts
+        if next_stage in WORKER_COMPLETION_EVOLVE_STAGES:
+            # 保留 Worker 实际完成耗时时间戳，避免多天后人工审阅终态事件覆盖 finished_at
+            next_finished = (
+                existing.finished_at
+                if existing.finished_at is not None
+                else (as_utc(event.finished_at) or event_ts)
+            )
 
         updated = existing.model_copy(
             update={
@@ -743,6 +749,7 @@ __all__ = [
     "ROUTABLE_CHECKPOINT_STATUSES",
     "ReviewFeedbackRecord",
     "TERMINAL_EVOLVE_STAGES",
+    "WORKER_COMPLETION_EVOLVE_STAGES",
     "WorkerCheckpointRegisterInput",
     "WorkerRunEventInput",
     "merge_evolve_eval_summary",

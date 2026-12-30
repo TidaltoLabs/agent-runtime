@@ -22,6 +22,7 @@ ROUTABLE_CHECKPOINT_STATUSES: frozenset[str] = frozenset({"approved", "canary", 
 TERMINAL_EVOLVE_STAGES: frozenset[str] = frozenset(
     {"promoted", "rejected", "budget_exceeded", "failed", "cancelled"}
 )
+WORKER_COMPLETION_EVOLVE_STAGES: frozenset[str] = TERMINAL_EVOLVE_STAGES | {"awaiting_review"}
 EVOLVE_STAGE_ORDER: dict[str, int] = {
     "collecting": 1,
     "diagnosing": 2,
@@ -257,6 +258,7 @@ __all__ = [
     "ROUTABLE_CHECKPOINT_STATUSES",
     "ReviewFeedbackRecord",
     "TERMINAL_EVOLVE_STAGES",
+    "WORKER_COMPLETION_EVOLVE_STAGES",
     "WorkerCheckpointRegisterInput",
     "WorkerRunEventInput",
     "as_utc",
