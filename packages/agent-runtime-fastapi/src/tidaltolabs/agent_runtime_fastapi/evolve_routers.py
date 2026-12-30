@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import inspect
 import json
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Annotated, Any
 
@@ -13,6 +13,7 @@ from fastapi.params import Depends as DependsParam
 from fastapi.responses import StreamingResponse
 from pydantic import ValidationError
 from tidaltolabs.agent_runtime import (
+    DEFAULT_MAX_STATE_BYTES,
     CheckpointArchiver,
     CheckpointArchiveStorage,
     CheckpointRecord,
@@ -21,6 +22,7 @@ from tidaltolabs.agent_runtime import (
     EvolveRunRecord,
     EvolveRunStore,
     EvolveStage,
+    EvolveStateStore,
     RuntimeRoutingPolicy,
 )
 
@@ -42,6 +44,7 @@ from tidaltolabs.agent_runtime_fastapi.evolve_schemas import (
     WorkerCheckpointRegisterBody,
     WorkerRunEventBody,
 )
+from tidaltolabs.agent_runtime_fastapi.evolve_state_routers import mount_evolve_state_routes
 from tidaltolabs.agent_runtime_fastapi.evolve_worker_handlers import EvolveWorkerHandlers
 
 
@@ -357,6 +360,9 @@ def create_evolve_worker_router(
     archive_storage: CheckpointArchiveStorage | None = None,
     checkpoint_archiver: CheckpointArchiver | None = None,
     max_upload_bytes: int = 52_428_800,
+    evolve_state_store: EvolveStateStore | None = None,
+    max_state_bytes: int = DEFAULT_MAX_STATE_BYTES,
+    state_leak_markers: Sequence[str] | None = None,
     response_wrapper: Callable[[Any], Any] | None = None,
     prefix: str = "/internal/evolve",
 ) -> APIRouter:
@@ -451,6 +457,16 @@ def create_evolve_worker_router(
             limit=limit,
         )
         return await _wrap(res)
+
+    if evolve_state_store is not None:
+        mount_evolve_state_routes(
+            router,
+            evolve_state_store=evolve_state_store,
+            worker_dep=worker_dep,
+            actor_extractor=_extract_actor_name,
+            max_state_bytes=max_state_bytes,
+            state_leak_markers=state_leak_markers,
+        )
 
     return router
 

@@ -21,9 +21,13 @@ import tempfile
 import zlib
 from collections.abc import AsyncIterator
 from pathlib import Path, PurePosixPath
-from typing import Any, Protocol, runtime_checkable
+from typing import Protocol, runtime_checkable
 from urllib.parse import unquote, urlsplit
 
+from tidaltolabs.agent_runtime.artifacts.protocol import (
+    ObjectStorageBackend,
+    StreamingObjectStorageBackend,
+)
 from tidaltolabs.agent_runtime.checkpoint_archive import (
     _BoundedRawStream,
     _normalize_member_path,
@@ -374,44 +378,48 @@ class LocalFsCheckpointArchiveStorage:
         return target.is_file() and not target.is_symlink()
 
 
-def _try_method(obj: Any, name: str) -> Any:
-    """零 `getattr` 获取鸭子类型方法。"""
-    if name == "put_bytes":
-        try:
-            return obj.put_bytes
-        except AttributeError:
-            return None
-    if name == "put":
-        try:
-            return obj.put
-        except AttributeError:
-            return None
-    if name == "get_bytes":
-        try:
-            return obj.get_bytes
-        except AttributeError:
-            return None
-    if name == "get":
-        try:
-            return obj.get
-        except AttributeError:
-            return None
-    if name == "open_stream":
-        try:
-            return obj.open_stream
-        except AttributeError:
-            return None
-    if name == "get_stream":
-        try:
-            return obj.get_stream
-        except AttributeError:
-            return None
-    if name == "exists":
-        try:
-            return obj.exists
-        except AttributeError:
-            return None
-    return None
+@runtime_checkable
+class _LegacyPutGetBackend(Protocol):
+    """兼容仅实现 `put` / `get` 的轻量对象存储协议。"""
+
+    def put(self, key: str, data: bytes) -> object: ...
+
+    def get(self, key: str) -> object: ...
+
+
+@runtime_checkable
+class _BytesPutCapable(Protocol):
+    """具备 `put_bytes` 方法的对象存储协议子集。"""
+
+    def put_bytes(self, key: str, data: bytes) -> object: ...
+
+
+@runtime_checkable
+class _BytesGetCapable(Protocol):
+    """具备 `get_bytes` 方法的对象存储协议子集。"""
+
+    def get_bytes(self, key: str) -> object: ...
+
+
+@runtime_checkable
+class _OpenStreamCapable(Protocol):
+    """具备 `open_stream` 方法的流式读取协议子集。"""
+
+    def open_stream(self, key: str) -> object: ...
+
+
+@runtime_checkable
+class _LegacyStreamCapable(Protocol):
+    """兼容仅实现 `get_stream` 的流式读取协议子集。"""
+
+    def get_stream(self, key: str) -> object: ...
+
+
+@runtime_checkable
+class _ExistsCapable(Protocol):
+    """可选的 `exists` 存在性探测协议子集。"""
+
+    def exists(self, key: str) -> object: ...
 
 
 def _normalize_prefix(prefix: str) -> str:
@@ -422,16 +430,14 @@ def _normalize_prefix(prefix: str) -> str:
 
 
 class ObjectStorageCheckpointArchiveAdapter:
-    """纯鸭子协议的对象存储 `CheckpointArchiveStorage` 适配器（严禁导入 sqlalchemy/云 SDK）。
+    """面向 `ObjectStorageBackend` / `StreamingObjectStorageBackend` 的归档存储适配器。
 
-    同时兼容：
-    - `ObjectStorageBackend` / `StreamingObjectStorageBackend`（`put_bytes` / `get_bytes` / `open_stream`）；
-    - 通用轻量对象存储协议（`put` / `get` / `get_stream` / `exists`）。
+    严禁导入 sqlalchemy / 云 SDK，并兼容轻量 `put` / `get` / `get_stream` / `exists` 协议子集。
     """
 
     def __init__(
         self,
-        backend: Any,
+        backend: ObjectStorageBackend | StreamingObjectStorageBackend | _LegacyPutGetBackend,
         *,
         prefix: str = "checkpoints/",
         uri_scheme: str = "s3://",
@@ -498,14 +504,21 @@ class ObjectStorageCheckpointArchiveAdapter:
     ) -> tuple[str, str]:
         storage_key = self._resolve_key(key, for_write=True)
         digest = compute_sha256(data)
-        put_fn = _try_method(self._backend, "put_bytes") or _try_method(self._backend, "put")
-        if put_fn is None or not callable(put_fn):
+        backend = self._backend
+        if isinstance(backend, ObjectStorageBackend):
+            await backend.put_bytes(storage_key, data, content_type=content_type)
+            return self._build_uri(storage_key), digest
+        if isinstance(backend, _BytesPutCapable):
+            put_fn = backend.put_bytes
+        elif isinstance(backend, _LegacyPutGetBackend):
+            put_fn = backend.put
+        else:
             raise CheckpointArchiveError("对象存储后端缺少 put_bytes 或 put 方法。")
         sig = inspect.signature(put_fn)
         if "content_type" in sig.parameters or any(
             p.kind is inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
         ):
-            res = put_fn(storage_key, data, content_type=content_type)
+            res = put_fn(storage_key, data, content_type=content_type)  # type: ignore[call-arg]
         else:
             res = put_fn(storage_key, data)
         if inspect.isawaitable(res):
@@ -513,17 +526,27 @@ class ObjectStorageCheckpointArchiveAdapter:
         return self._build_uri(storage_key), digest
 
     async def _raw_get_bytes(self, storage_key: str) -> bytes:
-        get_fn = _try_method(self._backend, "get_bytes") or _try_method(self._backend, "get")
-        if get_fn is None or not callable(get_fn):
-            raise CheckpointArchiveError("对象存储后端缺少 get_bytes / get / 流式读取方法。")
+        backend = self._backend
         try:
-            res = get_fn(storage_key)
-            data = await res if inspect.isawaitable(res) else res
+            if isinstance(backend, ObjectStorageBackend):
+                data: object = await backend.get_bytes(storage_key)
+            elif isinstance(backend, _BytesGetCapable):
+                res = backend.get_bytes(storage_key)
+                data = await res if inspect.isawaitable(res) else res
+            elif isinstance(backend, _LegacyPutGetBackend):
+                res = backend.get(storage_key)
+                data = await res if inspect.isawaitable(res) else res
+            else:
+                raise CheckpointArchiveError("对象存储后端缺少 get_bytes / get / 流式读取方法。")
         except (FileNotFoundError, KeyError) as exc:
             raise CheckpointNotFoundError(f"归档对象不存在: {storage_key}") from exc
         if data is None:
             raise CheckpointNotFoundError(f"归档对象不存在: {storage_key}")
-        return bytes(data)
+        if isinstance(data, memoryview):
+            return data.tobytes()
+        if isinstance(data, (bytes, bytearray)):
+            return bytes(data)
+        raise CheckpointArchiveError(f"归档对象读取结果不是字节类型: {type(data).__name__}")
 
     async def open_archive_stream(
         self,
@@ -538,15 +561,21 @@ class ObjectStorageCheckpointArchiveAdapter:
         step = max(1024, int(chunk_size))
         hasher = hashlib.sha256()
         total_read = 0
+        backend = self._backend
 
-        stream_fn = _try_method(self._backend, "open_stream") or _try_method(self._backend, "get_stream")
-        if stream_fn is not None and callable(stream_fn):
+        stream_fn: object | None = None
+        if isinstance(backend, (StreamingObjectStorageBackend, _OpenStreamCapable)):
+            stream_fn = backend.open_stream
+        elif isinstance(backend, _LegacyStreamCapable):
+            stream_fn = backend.get_stream
+
+        if callable(stream_fn):
             try:
                 sig = inspect.signature(stream_fn)
                 if "chunk_size" in sig.parameters or any(
                     p.kind is inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
                 ):
-                    stream_obj = stream_fn(storage_key, chunk_size=step)
+                    stream_obj: object = stream_fn(storage_key, chunk_size=step)
                 else:
                     stream_obj = stream_fn(storage_key)
                 if inspect.isawaitable(stream_obj):
@@ -608,9 +637,9 @@ class ObjectStorageCheckpointArchiveAdapter:
             storage_key = self._resolve_key(uri_or_key)
         except CheckpointAccessError:
             return False
-        exists_fn = _try_method(self._backend, "exists")
-        if exists_fn is not None and callable(exists_fn):
-            res = exists_fn(storage_key)
+        backend = self._backend
+        if isinstance(backend, _ExistsCapable):
+            res = backend.exists(storage_key)
             return bool(await res if inspect.isawaitable(res) else res)
         try:
             await self._raw_get_bytes(storage_key)

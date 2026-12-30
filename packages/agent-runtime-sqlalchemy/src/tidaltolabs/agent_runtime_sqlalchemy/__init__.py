@@ -31,6 +31,10 @@ from tidaltolabs.agent_runtime_sqlalchemy.checkpoint_tables import (
     CheckpointTableBundle,
     build_checkpoint_tables,
 )
+from tidaltolabs.agent_runtime_sqlalchemy.evolve_state_tables import (
+    EVOLVE_STATE_TABLE_SUFFIX,
+    build_evolve_state_table,
+)
 from tidaltolabs.agent_runtime_sqlalchemy.migrations import (
     get_agent_schema_version,
     render_agent_schema_sql,
@@ -50,8 +54,10 @@ from tidaltolabs.agent_runtime_sqlalchemy.session import (
     normalize_dialect_name,
 )
 from tidaltolabs.agent_runtime_sqlalchemy.stores import (
+    MappedSqlEvolveStateStore,
     SqlAlchemyAuditStore,
     SqlAlchemyConversationStore,
+    SqlAlchemyEvolveStateStore,
     SqlAlchemyScheduleStore,
     SqlAlchemyStoreSuite,
     SqlAlchemyTaskLedgerStore,
@@ -77,6 +83,7 @@ __all__ = [
     "CheckpointTableBundle",
     "CompositeAuditStore",
     "DbExecutor",
+    "EVOLVE_STATE_TABLE_SUFFIX",
     "EmbeddedAuditOptions",
     "EmbeddedAuditTableSpec",
     "EmbeddedJsonAuditStore",
@@ -84,6 +91,7 @@ __all__ = [
     "MappedSqlCheckpointStore",
     "MappedSqlConversationStore",
     "MappedSqlEvolveRunStore",
+    "MappedSqlEvolveStateStore",
     "MappedSqlTaskLedgerStore",
     "MappedSqlToolAuditStore",
     "MessageCodecAdapter",
@@ -98,6 +106,7 @@ __all__ = [
     "SqlAlchemyCheckpointStore",
     "SqlAlchemyConversationStore",
     "SqlAlchemyEvolveRunStore",
+    "SqlAlchemyEvolveStateStore",
     "SqlAlchemyScheduleStore",
     "SqlAlchemyStoreSuite",
     "SqlAlchemyTaskLedgerStore",
@@ -106,6 +115,7 @@ __all__ = [
     "UNKNOWN_DIALECT",
     "build_agent_tables",
     "build_checkpoint_tables",
+    "build_evolve_state_table",
     "coerce_session_provider",
     "detect_dialect_name",
     "executor_dialect_name",

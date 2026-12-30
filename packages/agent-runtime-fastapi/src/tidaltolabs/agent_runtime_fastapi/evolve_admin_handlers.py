@@ -1,14 +1,11 @@
-"""独立于 `TurnLifecycleCoordinator` 的 Checkpoint 与 Evolve 管理端业务处理器。"""
+"""独立于 `TurnLifecycleCoordinator` 的 Checkpoint 与 Evolve 管理端薄委托适配器。
+
+核心门禁、归档纯内存验真、检视差异与路由激活校验已统一收口至主包 `CheckpointAdminService`。
+"""
 
 from __future__ import annotations
 
-import asyncio
-import gzip
 import inspect
-import io
-import json
-import tarfile
-import tempfile
 from collections.abc import AsyncIterator, Callable, Mapping
 from pathlib import Path
 from typing import Any
@@ -16,7 +13,8 @@ from urllib.parse import quote
 
 from fastapi.responses import StreamingResponse
 from tidaltolabs.agent_runtime import (
-    CheckpointArchiveError,
+    ROUTABLE_CHECKPOINT_STATUSES,
+    CheckpointAdminService,
     CheckpointArchiver,
     CheckpointArchiveStorage,
     CheckpointRecord,
@@ -25,13 +23,8 @@ from tidaltolabs.agent_runtime import (
     EvolveRunRecord,
     EvolveRunStore,
     EvolveStage,
-    LocalFsCheckpointArchiveStorage,
     RuntimeRoutingPolicy,
-    resolve_archive_bytes_and_verify,
-    validate_checkpoint_id,
-    validate_runtime_key,
     validate_tenant_scope,
-    verify_archive_sha256,
 )
 
 from tidaltolabs.agent_runtime_fastapi._evolve_inspection_helpers import (
@@ -59,11 +52,11 @@ from tidaltolabs.agent_runtime_fastapi.evolve_schemas import (
     UpdateRoutingBody,
 )
 
-_ROUTABLE_CHECKPOINT_STATUSES: frozenset[str] = frozenset({"approved", "canary", "active"})
+_ROUTABLE_CHECKPOINT_STATUSES = ROUTABLE_CHECKPOINT_STATUSES
 
 
 class EvolveAdminHandlers:
-    """独立可挂载的 Checkpoint / 路由 / 演进任务管理处理器（零 `TurnLifecycleCoordinator` 依赖）。"""
+    """独立可挂载的 Checkpoint / 路由 / 演进任务管理处理器（薄委托主包 `CheckpointAdminService`）。"""
 
     def __init__(
         self,
@@ -77,76 +70,25 @@ class EvolveAdminHandlers:
         trigger_evolve_run: Callable[..., Any] | None = None,
         cancel_evolve_run: Callable[..., Any] | None = None,
         leak_markers: tuple[str, ...] = (),
+        service: CheckpointAdminService | None = None,
     ) -> None:
-        self.checkpoint_store = checkpoint_store
-        self.evolve_run_store = evolve_run_store
-        self.default_runtime_key = (
-            validate_runtime_key(default_runtime_key) if default_runtime_key else None
+        self.service = service or CheckpointAdminService(
+            checkpoint_store=checkpoint_store,
+            evolve_run_store=evolve_run_store,
+            default_runtime_key=default_runtime_key,
+            archive_storage=archive_storage,
+            archive_base_dir=archive_base_dir,
+            checkpoint_archiver=checkpoint_archiver,
+            leak_markers=leak_markers,
         )
-        if archive_storage is not None:
-            self.archive_storage: CheckpointArchiveStorage | None = archive_storage
-        elif archive_base_dir is not None:
-            self.archive_storage = LocalFsCheckpointArchiveStorage(archive_base_dir)
-        else:
-            self.archive_storage = None
-        self.checkpoint_archiver = checkpoint_archiver or CheckpointArchiver(verdict_markers=leak_markers)
+        self.checkpoint_store = self.service.checkpoint_store
+        self.evolve_run_store = self.service.evolve_run_store
+        self.default_runtime_key = self.service.default_runtime_key
+        self.archive_storage = self.service.archive_storage
+        self.checkpoint_archiver = self.service.checkpoint_archiver
         self._trigger_evolve_run = trigger_evolve_run
         self._cancel_evolve_run = cancel_evolve_run
-        self._leak_markers = tuple(m for m in leak_markers if m)
-
-    def _require_checkpoint_store(self) -> CheckpointStore:
-        if self.checkpoint_store is None:
-            raise http_error(404, "CHECKPOINTS_DISABLED", "当前实例未挂载 CheckpointStore 端口。")
-        return self.checkpoint_store
-
-    def _require_evolve_run_store(self) -> EvolveRunStore:
-        if self.evolve_run_store is None:
-            raise http_error(404, "EVOLVE_RUNS_DISABLED", "当前实例未挂载 EvolveRunStore 端口。")
-        return self.evolve_run_store
-
-    def _resolve_runtime_key(self, runtime_key: str | None, *, required: bool = True) -> str | None:
-        if runtime_key:
-            return validate_runtime_key(runtime_key)
-        if self.default_runtime_key:
-            return self.default_runtime_key
-        if required:
-            raise http_error(400, "RUNTIME_KEY_REQUIRED", "未配置 default_runtime_key，请显式传入 runtimeKey 参数。")
-        return None
-
-    async def _verify_archive_bytes(self, archive_bytes: bytes, *, expected_sha256: str | None) -> str:
-        """写入临时文件调用 `CheckpointArchiver.verify` 并核验 SHA-256。"""
-
-        def _do_verify() -> str:
-            with tempfile.NamedTemporaryFile(suffix=".tar.gz", delete=True) as tmp:
-                tmp.write(archive_bytes)
-                tmp.flush()
-                res = self.checkpoint_archiver.verify(tmp.name)
-                verify_archive_sha256(res.sha256, expected_sha256)
-                return res.sha256
-
-        return await asyncio.to_thread(_do_verify)
-
-    def _read_archive_text_entries(self, archive_bytes: bytes) -> dict[str, str]:
-        """从已通过 `verify` 的归档字节安全解出白名单纯文本/JSON 条目。"""
-        entries: dict[str, str] = {}
-        with gzip.GzipFile(fileobj=io.BytesIO(archive_bytes), mode="rb") as gz_fh:
-            with tarfile.open(fileobj=gz_fh, mode="r|") as tf:
-                for member in tf:
-                    if not member.isfile():
-                        continue
-                    extracted = tf.extractfile(member)
-                    if extracted is None:
-                        continue
-                    raw = extracted.read()
-                    if b"\x00" in raw:
-                        raise CheckpointArchiveError(f"归档成员 {member.name!r} 疑似二进制文件，拒绝在线检视。")
-                    try:
-                        text = raw.decode("utf-8")
-                    except UnicodeDecodeError as exc:
-                        raise CheckpointArchiveError(f"归档成员 {member.name!r} 非 UTF-8 文本，拒绝在线检视。") from exc
-                    _scan_leak_markers(text, self._leak_markers, label=member.name)
-                    entries[member.name] = text
-        return entries
+        self._leak_markers = self.service.inspector.leak_markers
 
     async def list_checkpoints_page(
         self,
@@ -160,31 +102,14 @@ class EvolveAdminHandlers:
     ) -> tuple[list[CheckpointRecord], int, bool]:
         """分页列出 Checkpoint 版本并下推过滤至存储层，返回 `(items, total, has_more)`。"""
         async with domain_error_boundary():
-            store = self._require_checkpoint_store()
-            rk = validate_runtime_key(runtime_key) if runtime_key else None
-            ts = validate_tenant_scope(tenant_scope) if tenant_scope else None
-            items = await store.list_checkpoints(
-                rk,
-                tenant_scope=ts,
+            return await self.service.list_checkpoints_page(
+                runtime_key=runtime_key,
+                tenant_scope=tenant_scope,
                 status=status,
                 app_version=app_version,
                 limit=limit,
                 offset=offset,
             )
-            try:
-                count_fn = store.count_checkpoints
-            except AttributeError:
-                total = offset + len(items)
-                has_more = len(items) >= limit
-            else:
-                total = await count_fn(
-                    runtime_key=rk,
-                    tenant_scope=ts,
-                    status=status,
-                    app_version=app_version,
-                )
-                has_more = (offset + len(items)) < total
-            return items, total, has_more
 
     async def list_checkpoints(
         self,
@@ -215,24 +140,17 @@ class EvolveAdminHandlers:
     ) -> CheckpointDetailResponse:
         """获取单个 Checkpoint 详情及归档可用性摘要。"""
         async with domain_error_boundary():
-            store = self._require_checkpoint_store()
-            cid = validate_checkpoint_id(checkpoint_id)
-            rk = self._resolve_runtime_key(runtime_key, required=True)
-            assert rk is not None
-            ts = validate_tenant_scope(tenant_scope)
-            rec = await store.get(rk, cid, tenant_scope=ts)
-            if rec is None:
-                raise http_error(404, "CHECKPOINT_NOT_FOUND", f"Checkpoint {cid} 不存在。")
-            archive_available = False
-            if rec.archive_uri and self.archive_storage is not None:
-                archive_available = await self.archive_storage.exists(rec.archive_uri)
-            surface_count, patch_count = _count_bundle_assets(rec.bundle)
+            res = await self.service.get_checkpoint(
+                checkpoint_id,
+                runtime_key=runtime_key,
+                tenant_scope=tenant_scope,
+            )
             return CheckpointDetailResponse(
-                record=rec,
-                archive_available=archive_available,
-                archive_sha256=rec.archive_sha256,
-                surface_file_count=surface_count,
-                patch_count=patch_count,
+                record=res.record,
+                archive_available=res.archive_available,
+                archive_sha256=res.archive_sha256,
+                surface_file_count=res.surface_file_count,
+                patch_count=res.patch_count,
             )
 
     async def get_checkpoint_inspection(
@@ -244,156 +162,27 @@ class EvolveAdminHandlers:
         sections: str | None = None,
         max_bytes: int = DEFAULT_INSPECTION_MAX_BYTES,
     ) -> CheckpointInspectionResponse:
-        """只读安全检视 Checkpoint 归档与声明式差异（防 TarSlip、防二进制、防泄密、超限截断）。"""
+        """只读安全检视 Checkpoint 归档与声明式差异（零 `/tmp` 落盘）。"""
         async with domain_error_boundary():
-            store = self._require_checkpoint_store()
-            cid = validate_checkpoint_id(checkpoint_id)
-            rk = self._resolve_runtime_key(runtime_key, required=True)
-            assert rk is not None
-            ts = validate_tenant_scope(tenant_scope)
-            rec = await store.get(rk, cid, tenant_scope=ts)
-            if rec is None:
-                raise http_error(404, "CHECKPOINT_NOT_FOUND", f"Checkpoint {cid} 不存在。")
-
-            selected = _parse_sections(sections)
-            budget = max(1024, min(int(max_bytes), HARD_INSPECTION_MAX_BYTES))
-            truncated = False
-            reasons: list[str] = []
-
-            manifest: dict[str, Any] = {}
-            eval_report: dict[str, Any] | None = None
-            evidence_md: str | None = None
-            patches: list[dict[str, str]] = []
-            surface_files: list[dict[str, Any]] = []
-            surface_diff: dict[str, Any] | None = None
-            integrity_sha: str | None = rec.archive_sha256
-
-            if rec.archive_uri and self.archive_storage is not None:
-                archive_bytes, computed_sha = await resolve_archive_bytes_and_verify(
-                    self.archive_storage,
-                    rec.archive_uri,
-                    expected_sha256=rec.archive_sha256,
-                )
-                verified_sha = await self._verify_archive_bytes(archive_bytes, expected_sha256=rec.archive_sha256)
-                integrity_sha = verified_sha or computed_sha
-                entries = await asyncio.to_thread(self._read_archive_text_entries, archive_bytes)
-
-                if "manifest" in selected and "manifest.json" in entries:
-                    parsed_manifest = json.loads(entries["manifest.json"])
-                    if isinstance(parsed_manifest, dict):
-                        ok_m, budget, was_cut = _consume_json_budget(
-                            parsed_manifest, budget=budget, label="manifest.json", reasons=reasons
-                        )
-                        truncated = truncated or was_cut
-                        if ok_m:
-                            manifest = parsed_manifest
-                if "eval_report" in selected and "eval_report.json" in entries:
-                    parsed_eval = json.loads(entries["eval_report.json"])
-                    if isinstance(parsed_eval, dict):
-                        ok_e, budget, was_cut = _consume_json_budget(
-                            parsed_eval, budget=budget, label="eval_report.json", reasons=reasons
-                        )
-                        truncated = truncated or was_cut
-                        if ok_e:
-                            eval_report = parsed_eval
-                if "evidence" in selected and "EVIDENCE.md" in entries:
-                    evidence_md, budget, was_cut = _truncate_text(
-                        entries["EVIDENCE.md"], budget=budget, label="EVIDENCE.md", reasons=reasons
-                    )
-                    truncated = truncated or was_cut
-                if "patches" in selected:
-                    for name in sorted(k for k in entries if k.startswith("patches/")):
-                        body, budget, was_cut = _truncate_text(
-                            entries[name], budget=budget, label=name, reasons=reasons
-                        )
-                        truncated = truncated or was_cut
-                        patches.append({"path": name, "content": body})
-                if "surface_diff" in selected:
-                    for name in sorted(k for k in entries if k.startswith("surface/")):
-                        body, budget, was_cut = _truncate_text(
-                            entries[name], budget=budget, label=name, reasons=reasons
-                        )
-                        truncated = truncated or was_cut
-                        surface_files.append(
-                            {"path": name, "content": body, "size": len(entries[name].encode("utf-8"))}
-                        )
-            else:
-                if "manifest" in selected:
-                    fallback_manifest = {
-                        "runtimeKey": rec.runtime_key,
-                        "checkpointId": rec.checkpoint_id,
-                        "tenantScope": rec.tenant_scope,
-                        "appVersion": rec.app_version,
-                        "contentSha256": rec.content_sha256,
-                        "status": rec.status,
-                    }
-                    _scan_leak_markers(
-                        json.dumps(fallback_manifest, ensure_ascii=False),
-                        self._leak_markers,
-                        label="manifest",
-                    )
-                    ok_m, budget, was_cut = _consume_json_budget(
-                        fallback_manifest, budget=budget, label="manifest", reasons=reasons
-                    )
-                    truncated = truncated or was_cut
-                    if ok_m:
-                        manifest = fallback_manifest
-                if "eval_report" in selected and rec.eval_summary is not None:
-                    fallback_eval = dict(rec.eval_summary)
-                    _scan_leak_markers(
-                        json.dumps(fallback_eval, ensure_ascii=False),
-                        self._leak_markers,
-                        label="eval_report",
-                    )
-                    ok_e, budget, was_cut = _consume_json_budget(
-                        fallback_eval, budget=budget, label="eval_report", reasons=reasons
-                    )
-                    truncated = truncated or was_cut
-                    if ok_e:
-                        eval_report = fallback_eval
-                if "surface_diff" in selected:
-                    for path_key, text_val in sorted(_extract_bundle_surface_map(rec.bundle).items()):
-                        _scan_leak_markers(text_val, self._leak_markers, label=path_key)
-                        body, budget, was_cut = _truncate_text(
-                            text_val, budget=budget, label=path_key, reasons=reasons
-                        )
-                        truncated = truncated or was_cut
-                        surface_files.append({"path": path_key, "content": body, "size": len(text_val.encode("utf-8"))})
-
-            if "surface_diff" in selected:
-                parent_bundle: Mapping[str, Any] | None = None
-                if rec.parent_id:
-                    parent_rec = await store.get(rk, rec.parent_id, tenant_scope=ts)
-                    if parent_rec is not None:
-                        parent_bundle = parent_rec.bundle
-                diff_obj = _build_surface_diff(rec.bundle, parent_bundle)
-                _scan_leak_markers(
-                    json.dumps(diff_obj, ensure_ascii=False),
-                    self._leak_markers,
-                    label="surfaceDiff",
-                )
-                diff_text, budget, was_cut = _truncate_text(
-                    str(diff_obj.get("unifiedDiff") or ""),
-                    budget=budget,
-                    label="surfaceDiff",
-                    reasons=reasons,
-                )
-                truncated = truncated or was_cut
-                diff_obj["unifiedDiff"] = diff_text
-                surface_diff = diff_obj
-
+            res = await self.service.inspect_checkpoint(
+                checkpoint_id,
+                runtime_key=runtime_key,
+                tenant_scope=tenant_scope,
+                sections=sections,
+                max_bytes=max_bytes,
+            )
             return CheckpointInspectionResponse(
-                checkpoint_id=rec.checkpoint_id,
-                runtime_key=rec.runtime_key,
-                manifest=manifest,
-                eval_report=eval_report,
-                evidence_markdown=evidence_md,
-                patches=patches,
-                surface_files=surface_files,
-                surface_diff=surface_diff,
-                truncated=truncated,
-                truncation_reasons=reasons,
-                integrity_sha256=integrity_sha,
+                checkpoint_id=res.checkpoint_id,
+                runtime_key=res.runtime_key,
+                manifest=res.manifest,
+                eval_report=res.eval_report,
+                evidence_markdown=res.evidence_markdown,
+                patches=res.patches,
+                surface_files=res.surface_files,
+                surface_diff=res.surface_diff,
+                truncated=res.truncated,
+                truncation_reasons=res.truncation_reasons,
+                integrity_sha256=res.integrity_sha256,
             )
 
     async def download_checkpoint_archive(
@@ -403,33 +192,18 @@ class EvolveAdminHandlers:
         runtime_key: str | None = None,
         tenant_scope: str = "global",
     ) -> StreamingResponse:
-        """校验防穿越、TarSlip 与 SHA-256 后流式下载确定性 `.tar.gz` 归档包。"""
+        """校验防穿越、TarSlip 与 SHA-256 后流式下载确定性 `.tar.gz` 归档包（零 `/tmp` 落盘）。"""
         async with domain_error_boundary():
-            store = self._require_checkpoint_store()
-            cid = validate_checkpoint_id(checkpoint_id)
-            rk = self._resolve_runtime_key(runtime_key, required=True)
-            assert rk is not None
-            ts = validate_tenant_scope(tenant_scope)
-            rec = await store.get(rk, cid, tenant_scope=ts)
-            if rec is None:
-                raise http_error(404, "CHECKPOINT_NOT_FOUND", f"Checkpoint {cid} 不存在。")
-            if not rec.archive_uri:
-                raise http_error(404, "ARCHIVE_NOT_FOUND", f"Checkpoint {cid} 未关联可下载归档包。")
-            if self.archive_storage is None:
-                raise http_error(404, "ARCHIVE_STORAGE_DISABLED", "当前实例未配置 archive_storage。")
-
-            archive_bytes, _ = await resolve_archive_bytes_and_verify(
-                self.archive_storage,
-                rec.archive_uri,
-                expected_sha256=rec.archive_sha256,
+            payload = await self.service.prepare_archive_download(
+                checkpoint_id,
+                runtime_key=runtime_key,
+                tenant_scope=tenant_scope,
             )
-            verified_sha = await self._verify_archive_bytes(archive_bytes, expected_sha256=rec.archive_sha256)
-            filename = f"ckpt_{rk}_{cid}.tar.gz"
-            encoded_name = quote(filename, safe="")
+            encoded_name = quote(payload.filename, safe="")
 
             async def _iter_archive() -> AsyncIterator[bytes]:
-                for start in range(0, len(archive_bytes), 65536):
-                    yield archive_bytes[start : start + 65536]
+                for start in range(0, len(payload.data), 65536):
+                    yield payload.data[start : start + 65536]
 
             return StreamingResponse(
                 _iter_archive(),
@@ -437,8 +211,8 @@ class EvolveAdminHandlers:
                 headers={
                     "Content-Disposition": f"attachment; filename*=UTF-8''{encoded_name}",
                     "X-Content-Type-Options": "nosniff",
-                    "X-Checkpoint-Sha256": verified_sha,
-                    "Content-Length": str(len(archive_bytes)),
+                    "X-Checkpoint-Sha256": payload.sha256,
+                    "Content-Length": str(payload.size_bytes),
                 },
             )
 
@@ -452,54 +226,27 @@ class EvolveAdminHandlers:
     ) -> CheckpointReviewResponse:
         """提交 Checkpoint 人工审阅结论（默认 `approve -> approved`，门禁失败需 `forceOverride + reason`）。"""
         async with domain_error_boundary():
-            store = self._require_checkpoint_store()
-            cid = validate_checkpoint_id(checkpoint_id)
-            rk = self._resolve_runtime_key(body.runtime_key, required=True)
-            assert rk is not None
-            ts = validate_tenant_scope(body.tenant_scope)
-            existing = await store.get(rk, cid, tenant_scope=ts)
-            if existing is None:
-                raise http_error(404, "CHECKPOINT_NOT_FOUND", f"Checkpoint {cid} 不存在。")
-
-            if body.decision == "approve":
-                if _gate_failed(existing.eval_summary) and not (
-                    body.force_override is True and bool((body.reason or "").strip())
-                ):
-                    raise http_error(
-                        409,
-                        "CHECKPOINT_GATE_FAILED",
-                        "该 Checkpoint 评测门禁未通过（gatePassed=false），禁止直接批准；"
-                        "如确需放行请显式设置 forceOverride=true 并填写 reason。",
-                    )
-                next_status: CheckpointStatus = body.target_status or "approved"
-            else:
-                next_status = "rejected"
-
-            reviewer = admin_actor.strip() if (admin_actor and admin_actor.strip()) else body.reviewed_by
-            reviewer_name = (
-                admin_display_name.strip()
-                if (isinstance(admin_display_name, str) and admin_display_name.strip())
-                else body.reviewed_by_name
-            )
-            updated = await store.update_review(
-                rk,
-                cid,
-                status=next_status,
-                review_note=body.reason,
-                reviewed_by=reviewer,
-                reviewed_by_name=reviewer_name,
-                tenant_scope=ts,
-            )
-            if updated is None:
-                raise http_error(404, "CHECKPOINT_NOT_FOUND", f"Checkpoint {cid} 不存在。")
-            return CheckpointReviewResponse(
-                checkpoint_id=updated.checkpoint_id,
-                status=updated.status,
+            res = await self.service.review_checkpoint(
+                checkpoint_id,
                 decision=body.decision,
-                review_note=updated.review_note,
-                reviewed_by=updated.reviewed_by,
-                reviewed_by_name=updated.reviewed_by_name,
-                reviewed_at=updated.reviewed_at.isoformat() if updated.reviewed_at is not None else None,
+                reason=body.reason,
+                runtime_key=body.runtime_key,
+                tenant_scope=body.tenant_scope,
+                reviewed_by=body.reviewed_by,
+                reviewed_by_name=body.reviewed_by_name,
+                target_status=body.target_status,
+                force_override=body.force_override,
+                admin_actor=admin_actor,
+                admin_display_name=admin_display_name,
+            )
+            return CheckpointReviewResponse(
+                checkpoint_id=res.checkpoint_id,
+                status=res.status,
+                decision=res.decision,
+                review_note=res.review_note,
+                reviewed_by=res.reviewed_by,
+                reviewed_by_name=res.reviewed_by_name,
+                reviewed_at=res.reviewed_at,
             )
 
     async def get_routing(
@@ -510,14 +257,7 @@ class EvolveAdminHandlers:
     ) -> RuntimeRoutingPolicy:
         """读取当前运行时路由与灰度策略。"""
         async with domain_error_boundary():
-            store = self._require_checkpoint_store()
-            rk = self._resolve_runtime_key(runtime_key, required=True)
-            assert rk is not None
-            ts = validate_tenant_scope(tenant_scope)
-            policy = await store.get_routing(rk, tenant_scope=ts)
-            if policy is None:
-                raise http_error(404, "ROUTING_NOT_FOUND", f"运行时 {rk} 尚未配置路由策略。")
-            return policy
+            return await self.service.get_routing(runtime_key=runtime_key, tenant_scope=tenant_scope)
 
     async def update_routing(
         self,
@@ -527,40 +267,14 @@ class EvolveAdminHandlers:
     ) -> RuntimeRoutingPolicy:
         """更新运行时 `active_checkpoint_id` 与灰度规则。"""
         async with domain_error_boundary():
-            store = self._require_checkpoint_store()
-            rk = self._resolve_runtime_key(body.runtime_key, required=True)
-            assert rk is not None
-            ts = validate_tenant_scope(body.tenant_scope)
-            cid = validate_checkpoint_id(body.active_checkpoint_id)
-            rec = await store.get(rk, cid, tenant_scope=ts)
-            if rec is None:
-                raise http_error(404, "CHECKPOINT_NOT_FOUND", f"目标 Checkpoint {cid} 不存在。")
-            if rec.status not in _ROUTABLE_CHECKPOINT_STATUSES:
-                raise http_error(
-                    409,
-                    "CHECKPOINT_NOT_ROUTABLE",
-                    f"目标 Checkpoint {cid} 当前状态为 {rec.status!r}，仅允许激活 approved/canary/active 状态。",
-                )
-            for rule in body.canary_rules:
-                rule_cid = validate_checkpoint_id(rule.checkpoint_id)
-                rule_rec = rec if rule_cid == cid else await store.get(rk, rule_cid, tenant_scope=ts)
-                if rule_rec is None:
-                    raise http_error(404, "CHECKPOINT_NOT_FOUND", f"灰度目标 Checkpoint {rule_cid} 不存在。")
-                if rule_rec.status not in _ROUTABLE_CHECKPOINT_STATUSES:
-                    raise http_error(
-                        409,
-                        "CHECKPOINT_NOT_ROUTABLE",
-                        f"灰度目标 Checkpoint {rule_cid} 当前状态为 {rule_rec.status!r}，"
-                        "仅允许激活 approved/canary/active 状态。",
-                    )
-            policy = RuntimeRoutingPolicy(
-                runtime_key=rk,
-                tenant_scope=ts,
-                active_checkpoint_id=cid,
-                canary_rules=list(body.canary_rules),
-                updated_by=admin_actor.strip() if (admin_actor and admin_actor.strip()) else body.updated_by,
+            return await self.service.update_routing(
+                active_checkpoint_id=body.active_checkpoint_id,
+                runtime_key=body.runtime_key,
+                tenant_scope=body.tenant_scope,
+                canary_rules=body.canary_rules,
+                updated_by=body.updated_by,
+                admin_actor=admin_actor,
             )
-            return await store.set_routing(policy)
 
     async def list_evolve_runs_page(
         self,
@@ -574,31 +288,14 @@ class EvolveAdminHandlers:
     ) -> tuple[list[EvolveRunRecord], int, bool]:
         """分页查询 Harness² 演进运行账本并返回 `(items, total, has_more)`。"""
         async with domain_error_boundary():
-            store = self._require_evolve_run_store()
-            rk = validate_runtime_key(runtime_key) if runtime_key else None
-            ts = validate_tenant_scope(tenant_scope) if tenant_scope else None
-            items = await store.list_runs(
-                runtime_key=rk,
-                tenant_scope=ts,
+            return await self.service.list_evolve_runs_page(
+                runtime_key=runtime_key,
+                tenant_scope=tenant_scope,
                 app_version=app_version,
                 stage=stage,
                 limit=limit,
                 offset=offset,
             )
-            try:
-                count_fn = store.count_runs
-            except AttributeError:
-                total = offset + len(items)
-                has_more = len(items) >= limit
-            else:
-                total = await count_fn(
-                    runtime_key=rk,
-                    tenant_scope=ts,
-                    app_version=app_version,
-                    stage=stage,
-                )
-                has_more = (offset + len(items)) < total
-            return items, total, has_more
 
     async def list_evolve_runs(
         self,
@@ -630,7 +327,7 @@ class EvolveAdminHandlers:
         async with domain_error_boundary():
             if self._trigger_evolve_run is None:
                 raise http_error(501, "EVOLVE_TRIGGER_NOT_CONFIGURED", "当前实例未注入 trigger_evolve_run 回调。")
-            rk = self._resolve_runtime_key(body.runtime_key, required=True)
+            rk = self.service.resolve_runtime_key(body.runtime_key, required=True)
             assert rk is not None
             ts = validate_tenant_scope(body.tenant_scope)
             norm_body = body.model_copy(update={"runtime_key": rk, "tenant_scope": ts})

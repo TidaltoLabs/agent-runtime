@@ -4,19 +4,31 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import re
 from collections.abc import AsyncIterator, Mapping
 from datetime import datetime, timedelta
 from pathlib import Path
-from typing import Any, Protocol, cast, runtime_checkable
+from typing import Any, cast
 
 from sqlalchemy import CursorResult, RowMapping, Table, delete, select, update
 from sqlalchemy.exc import IntegrityError
 from tidaltolabs.agent_protocol import ArtifactRef
 from tidaltolabs.agent_runtime import (
     ArtifactSecurityError,
-    ArtifactTooLargeError,
+    ObjectStorageBackend,
+    StreamingObjectStorageBackend,
     validate_object_key,
+)
+from tidaltolabs.agent_runtime import (
+    check_artifact_size_limit as _check_size_limit,
+)
+from tidaltolabs.agent_runtime import (
+    sanitize_artifact_filename as _sanitize_filename,
+)
+from tidaltolabs.agent_runtime import (
+    validate_artifact_segment as _validate_segment,
+)
+from tidaltolabs.agent_runtime import (
+    validate_max_size_bytes as _validate_max_size_bytes,
 )
 
 from tidaltolabs.agent_runtime_sqlalchemy._utils import (
@@ -33,86 +45,6 @@ from tidaltolabs.agent_runtime_sqlalchemy.session import (
 )
 
 logger = logging.getLogger(__name__)
-
-_SAFE_SEGMENT_RE = re.compile(r"^[A-Za-z0-9._-]+$")
-_ENCODED_TRAVERSAL_RE = re.compile(r"%(?:2e%2e|2f|5c|00)", re.IGNORECASE)
-
-
-def _has_control_or_nul(value: str) -> bool:
-    return any(ord(ch) < 0x20 or ord(ch) == 0x7F or 0x80 <= ord(ch) <= 0x9F for ch in value)
-
-
-def _validate_segment(value: str, *, field_name: str) -> str:
-    if _has_control_or_nul(value) or "\\" in value or "/" in value or _ENCODED_TRAVERSAL_RE.search(value):
-        raise ArtifactSecurityError(f"非法 {field_name}: {value!r}")
-    cleaned = value.strip()
-    if not cleaned or cleaned in {".", ".."} or not _SAFE_SEGMENT_RE.match(cleaned):
-        raise ArtifactSecurityError(f"{field_name} 包含不允许的字符: {value!r}")
-    return cleaned
-
-
-def _sanitize_filename(filename: str) -> str:
-    cleaned = "".join(
-        ch for ch in filename if ord(ch) >= 0x20 and ord(ch) != 0x7F and not (0x80 <= ord(ch) <= 0x9F)
-    )
-    base = Path(cleaned.replace("\\", "/")).name.strip()
-    if not base or base in {".", ".."}:
-        return "artifact.bin"
-    return re.sub(r"[^A-Za-z0-9._\-\u4e00-\u9fff]", "_", base)
-
-
-def _validate_max_size_bytes(max_size_bytes: int | None) -> int | None:
-    if max_size_bytes is None:
-        return None
-    if isinstance(max_size_bytes, bool) or not isinstance(max_size_bytes, int) or max_size_bytes <= 0:
-        raise ValueError(f"max_size_bytes 必须为正整数或 None: {max_size_bytes!r}")
-    return max_size_bytes
-
-
-def _check_size_limit(size_bytes: int, max_size_bytes: int | None) -> None:
-    if max_size_bytes is not None and size_bytes > max_size_bytes:
-        raise ArtifactTooLargeError(
-            f"产物大小 {size_bytes} 字节超过允许上限 {max_size_bytes} 字节。",
-            size_bytes=size_bytes,
-            max_size_bytes=max_size_bytes,
-        )
-
-
-@runtime_checkable
-class ObjectStorageBackend(Protocol):
-    """零厂商耦合的最小对象存储后端协议（S3 / OSS / MinIO / GCS / 本地测试双打均可实现）。"""
-
-    async def put_bytes(
-        self,
-        key: str,
-        data: bytes,
-        *,
-        content_type: str = "application/octet-stream",
-    ) -> None: ...
-
-    async def get_bytes(self, key: str) -> bytes: ...
-
-    async def delete_object(self, key: str) -> bool: ...
-
-
-@runtime_checkable
-class StreamingObjectStorageBackend(ObjectStorageBackend, Protocol):
-    """可选流式对象存储扩展协议（支持大文件直传与分块异步流读取）。"""
-
-    async def put_file(
-        self,
-        key: str,
-        source_path: str | Path,
-        *,
-        content_type: str = "application/octet-stream",
-    ) -> int: ...
-
-    async def open_stream(
-        self,
-        key: str,
-        *,
-        chunk_size: int = 65536,
-    ) -> AsyncIterator[bytes]: ...
 
 
 class ObjectStorageSqlArtifactStore:
