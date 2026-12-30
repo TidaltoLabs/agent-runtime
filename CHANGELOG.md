@@ -2,6 +2,22 @@
 
 所有重要变更都将记录在本文件中。格式遵循 Keep a Changelog。
 
+## [1.4.0] - 2026-12-30
+
+### 变更
+- 全 9 仓锁步升版至 `1.4.0`（单仓 3 个分发包：`tidaltolabs-agent-runtime`、`tidaltolabs-agent-runtime-fastapi`、`tidaltolabs-agent-runtime-sqlalchemy` 同步对齐，跨仓与内部依赖边界统一升至 `>=1.4.0,<2.0`）。
+
+### 新增与架构收敛
+- **对象存储协议上移主包（A 刀 #4）**：在 `artifacts/protocol.py` 定义并导出 `ObjectStorageBackend`、`StreamingObjectStorageBackend` 及公共产物键/体积校验函数；`agent-runtime-sqlalchemy/adapters/artifact.py` 改为同源导入并兼容重导出；重构 `ObjectStorageCheckpointArchiveAdapter` 面向协议编程并移除 `_try_method` 字符串探测。
+- **纯内存/流化归档与严格单成员 gzip 校验（A 刀 #1）**：`CheckpointArchiver` 新增 `pack_bytes`、`verify_bytes`、`verify_stream`（含压缩流上限与单遍 SHA-256），`ArchivePackResult.archive_path` 支持 `Path | None`；新增 `_gzip_stream._StrictGzipStream` 校验单成员 gzip CRC32/ISIZE/EOF/无尾随垃圾与拼接，配合 `tarfile(bufsize=512)` 拦截对齐 EOF 的异常头块与尾随走私载荷。
+- **领域控制服务下沉主包（A 刀 #3）**：新增 `checkpoint_inspector.py`、`_evolve_service_helpers.py` 与 `evolve_services.py`（`CheckpointInspector`、`CheckpointAdminService`、`EvolveWorkerService`），归档检视/下载/上传校验全部走 `verify_bytes` 消除 `/tmp` 临时文件落盘；FastAPI `evolve_admin_handlers.py`、`evolve_worker_handlers.py` 及旧 `handlers.py` 全部改为薄委托，消除旧 `handlers.py` 分叉。
+- **`EvolveStateStore` 窄端口与可选 HTTP/SQL 适配**：新增 `evolve_state_ports.py`、`evolve_state_stores.py`（`InMemoryEvolveStateStore`、`ObjectStorageEvolveStateAdapter`）；FastAPI 新增 `evolve_state_routers.py` 支持可选挂载受 `worker_auth_dependency` 保护的 `GET/PUT/DELETE /internal/evolve/state/{namespace}`（默认不挂载 fail-closed）；SQLAlchemy 新增独立第 4 表 `build_evolve_state_table` 与 `MappedSqlEvolveStateStore` / `SqlAlchemyEvolveStateStore`（保留既有 3 表兼容）。
+
+### 安全与契约修复（R12）
+- 严格 RFC 9110 条件写校验：新增 `parse_strict_if_match` / `parse_if_none_match` / `parse_strict_expected_etag`，空/空白/弱 ETag/非法引号一律 fail-closed 返回 412；`PUT` 支持原子 `require_exists` 与 `put_state_with_status` 免预读大载荷，并校验 `X-Updated-By` 与 `Content-Type <= 128`。
+- 租户归档键隔离：`EvolveWorkerService.register_checkpoint` 归档键纳入 `tenant_scope`（`{rk}/{ts}/{cid}.tar.gz`）并校验三段防路径穿越，存量记录按已保存 `archive_uri` 兼容读取。
+- 字节/Unicode 防泄密扫描与输入加固：统一字节级私钥/标记词匹配、容错 UTF-8 与迭代式 JSON Unicode 转义展开（含深度护栏）；`_scan_manifest_forbidden_keys` 改迭代栈拦截超深 JSON 嵌套；`_normalize_member_path` 限制 UTF-8 `<= 1024B` 并拒绝控制字符；`ObjectStorageEvolveStateAdapter._decode_envelope` 强校验完整性并返回重算 ETag。
+
 ## [1.3.2] - 2026-12-30
 
 ### 变更
