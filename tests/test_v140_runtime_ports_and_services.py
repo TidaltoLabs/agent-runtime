@@ -566,7 +566,7 @@ async def test_f5_awaiting_review_records_and_preserves_worker_finished_at() -> 
     )
     assert r_direct_explicit.finished_at == t_naive.replace(tzinfo=timezone.utc)
 
-    # 3. 存量 awaiting_review（finished_at=None）跃迁至终态时补齐 finished_at
+    # 3. 存量 awaiting_review（finished_at=None）收到乱序旧阶段时不回填 finished_at；跃迁至终态时才补齐
     await ev_store.create_run(
         EvolveRunRecord(
             evolve_run_id="ev_f5_legacy",
@@ -576,6 +576,17 @@ async def test_f5_awaiting_review_records_and_preserves_worker_finished_at() -> 
             finished_at=None,
         )
     )
+    r_legacy_stale = await worker.ingest_run_event(
+        WorkerRunEventInput(
+            evolve_run_id="ev_f5_legacy",
+            runtime_key="rt-f5",
+            stage="probing",
+            event_timestamp=t_start - timedelta(minutes=5),
+        )
+    )
+    assert r_legacy_stale.stage == "awaiting_review"
+    assert r_legacy_stale.finished_at is None
+
     r_legacy_done = await worker.ingest_run_event(
         WorkerRunEventInput(
             evolve_run_id="ev_f5_legacy",

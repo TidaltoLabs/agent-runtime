@@ -522,13 +522,13 @@ class EvolveWorkerService:
         incoming_order = EVOLVE_STAGE_ORDER.get(event.stage, 0)
         next_stage = existing.stage if incoming_order < existing_order else event.stage
         next_finished = existing.finished_at
-        if next_stage in WORKER_COMPLETION_EVOLVE_STAGES:
-            # 保留 Worker 实际完成耗时时间戳，避免多天后人工审阅终态事件覆盖 finished_at
-            next_finished = (
-                existing.finished_at
-                if existing.finished_at is not None
-                else (as_utc(event.finished_at) or event_ts)
-            )
+        if (
+            next_stage in WORKER_COMPLETION_EVOLVE_STAGES
+            and existing.finished_at is None
+            and event.stage in WORKER_COMPLETION_EVOLVE_STAGES
+        ):
+            # 仅在入站事件本身为完成阶段且原记录尚无 finished_at 时补齐，防止乱序旧阶段回填早于 started_at 的时间戳
+            next_finished = as_utc(event.finished_at) or event_ts
 
         updated = existing.model_copy(
             update={
