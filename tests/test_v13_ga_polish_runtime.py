@@ -179,6 +179,20 @@ async def test_r6_open_archive_stream_max_bytes_enforcement(tmp_path: Path) -> N
     pulled_chunks = 0
 
     class _StreamingBackend:
+        async def put_bytes(
+            self, key: str, data: bytes, *, content_type: str = "application/octet-stream"
+        ) -> None:
+            del key, data, content_type
+            raise AssertionError("不应调用 put_bytes")
+
+        async def get_bytes(self, key: str) -> bytes:
+            del key
+            raise AssertionError("流式分支不应回落 get_bytes")
+
+        async def delete_object(self, key: str) -> bool:
+            del key
+            return False
+
         async def open_stream(self, key: str, *, chunk_size: int = 1024) -> AsyncIterator[bytes]:
             nonlocal pulled_chunks
             del key, chunk_size
@@ -194,9 +208,19 @@ async def test_r6_open_archive_stream_max_bytes_enforcement(tmp_path: Path) -> N
 
     # 3. 对象存储 _raw_get_bytes 分支：未 yield 任何字节即抛错
     class _BytesOnlyBackend:
+        async def put_bytes(
+            self, key: str, data: bytes, *, content_type: str = "application/octet-stream"
+        ) -> None:
+            del key, data, content_type
+            raise AssertionError("不应调用 put_bytes")
+
         async def get_bytes(self, key: str) -> bytes:
             del key
             return payload
+
+        async def delete_object(self, key: str) -> bool:
+            del key
+            return False
 
     b_adapter = ObjectStorageCheckpointArchiveAdapter(_BytesOnlyBackend())
     yielded = 0

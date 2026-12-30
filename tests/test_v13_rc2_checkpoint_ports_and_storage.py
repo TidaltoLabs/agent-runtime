@@ -98,6 +98,9 @@ class _TypedObjectBackend:
         for i in range(0, len(raw), chunk_size):
             yield raw[i : i + chunk_size]
 
+    async def delete_object(self, key: str) -> bool:
+        return self.data.pop(key, None) is not None
+
 
 @pytest.mark.asyncio
 async def test_local_fs_checkpoint_archive_storage_security_and_member_read(tmp_path: Path) -> None:

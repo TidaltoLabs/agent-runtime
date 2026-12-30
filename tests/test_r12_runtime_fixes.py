@@ -156,9 +156,10 @@ async def test_p1_2_strict_etag_parsing_and_store_fail_closed() -> None:
     """P1-2: 保留展示用 normalize_etag，严格 CAS 解析与双主包存储均 fail-closed 抛 412。"""
     assert normalize_etag('W/"abc123"') == "abc123"
     assert parse_strict_if_match(None) is None
-    assert parse_strict_if_match("*") is not None and parse_strict_if_match("*").wildcard is True
-    assert parse_strict_if_match('"abc", "def"') is not None
-    assert parse_strict_if_match('"abc", "def"').etags == ("abc", "def")
+    im_star = parse_strict_if_match("*")
+    assert im_star is not None and im_star.wildcard is True
+    im_list = parse_strict_if_match('"abc", "def"')
+    assert im_list is not None and im_list.etags == ("abc", "def")
 
     for bad_if_match in ("", "   ", '""', '"   "', 'W/"abc"', 'w/"abc"', '"abc', 'abc"', '*, "abc"', '"a",'):
         with pytest.raises(EvolveStateConflictError) as exc_im:
@@ -166,7 +167,8 @@ async def test_p1_2_strict_etag_parsing_and_store_fail_closed() -> None:
         assert exc_im.value.status_code == 412
 
     assert parse_if_none_match(None) is None
-    assert parse_if_none_match("*") is not None and parse_if_none_match("*").wildcard is True
+    inm_star = parse_if_none_match("*")
+    assert inm_star is not None and inm_star.wildcard is True
     inm = parse_if_none_match('W/"abc", "def"')
     assert inm is not None and inm.wildcard is False and inm.etags == ("abc", "def")
     for bad_inm in ("", "  ", '""', 'w/"abc"', '*, "a"', '"unclosed'):

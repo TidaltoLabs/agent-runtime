@@ -472,7 +472,7 @@ async def test_legacy_handlers_delegation_closes_security_forks(
     resp = await handlers.download_checkpoint_archive("ckpt_1")
     assert resp.headers["x-checkpoint-sha256"] == archive_sha
     chunks = [chunk async for chunk in resp.body_iterator]
-    assert b"".join(c if isinstance(c, bytes) else c.encode() for c in chunks) == archive_bytes
+    assert b"".join(bytes(c) if isinstance(c, (bytes, memoryview)) else c.encode() for c in chunks) == archive_bytes
 
     # 5. 未挂载 archive_storage 且无 archive_base_dir 时拒绝裸读本地 Path（404 ARCHIVE_STORAGE_DISABLED）
     handlers_no_storage = AgentRuntimeHandlers(_make_coord(), checkpoint_store=ckpt_store)

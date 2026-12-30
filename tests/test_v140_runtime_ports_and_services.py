@@ -158,7 +158,7 @@ def test_state_namespace_and_leak_helpers() -> None:
     assert effective_max_state_bytes(1024) == 1024
     assert effective_max_state_bytes(HARD_MAX_STATE_BYTES * 2) == HARD_MAX_STATE_BYTES
     with pytest.raises(ValueError):
-        effective_max_state_bytes(True)  # type: ignore[arg-type]
+        effective_max_state_bytes(True)
 
     assert normalize_etag('W/"abc123"') == "abc123"
     assert normalize_etag('"xyz"') == "xyz"
