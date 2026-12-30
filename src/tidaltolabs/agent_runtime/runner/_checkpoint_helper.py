@@ -72,7 +72,13 @@ def extract_resolver_cache(resolver: CheckpointResolver | None) -> Any:
 
 
 def _is_superadmin_for_resolver(resolver: CheckpointResolver, ctx: Any) -> bool:
-    """优先使用解析器自定义 `_is_superadmin`，缺失时回落 `default_is_superadmin`（零 getattr）。"""
+    """优先调用公开 `CheckpointResolver.is_superadmin`，旧自定义实现回落 `_is_superadmin` 或默认判定。"""
+    try:
+        public_fn = resolver.is_superadmin
+    except AttributeError:
+        public_fn = None
+    if callable(public_fn):
+        return bool(public_fn(ctx))
     try:
         check_fn = resolver._is_superadmin  # type: ignore[attr-defined]
     except AttributeError:

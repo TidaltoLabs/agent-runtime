@@ -2,8 +2,14 @@
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Mapping
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+from tidaltolabs.agent_runtime.errors import CheckpointConflictError, CheckpointNotFoundError
+
+if TYPE_CHECKING:
+    from tidaltolabs.agent_runtime.checkpoint_ports import EvolveRunRecord, EvolveStage
 
 SUPERADMIN_ROLES: frozenset[str] = frozenset({"superadmin", "super_admin"})
 
@@ -126,7 +132,102 @@ def extract_user_attributes(ctx: Any) -> dict[str, Any]:
     return merged
 
 
+class InMemoryEvolveRunStore:
+    """内置零 DB 内存 `EvolveRunStore` 实现（线程/协程安全）。"""
+
+    def __init__(self) -> None:
+        self._lock = asyncio.Lock()
+        self._runs: dict[str, EvolveRunRecord] = {}
+
+    async def create_run(self, record: EvolveRunRecord) -> EvolveRunRecord:
+        async with self._lock:
+            if record.evolve_run_id in self._runs:
+                raise CheckpointConflictError(
+                    f"演进运行 {record.evolve_run_id} 已存在。",
+                    runtime_key=record.runtime_key,
+                )
+            self._runs[record.evolve_run_id] = record
+            return record
+
+    async def get_run(self, evolve_run_id: str) -> EvolveRunRecord | None:
+        from tidaltolabs.agent_runtime.checkpoint_ports import validate_safe_identifier
+
+        eid = validate_safe_identifier(evolve_run_id, field_name="evolve_run_id")
+        async with self._lock:
+            return self._runs.get(eid)
+
+    async def update_run(self, record: EvolveRunRecord) -> EvolveRunRecord:
+        async with self._lock:
+            if record.evolve_run_id not in self._runs:
+                raise CheckpointNotFoundError(
+                    f"演进运行 {record.evolve_run_id} 不存在。",
+                    runtime_key=record.runtime_key,
+                )
+            self._runs[record.evolve_run_id] = record
+            return record
+
+    def _filter_runs_locked(
+        self,
+        *,
+        runtime_key: str | None = None,
+        tenant_scope: str | None = None,
+        app_version: str | None = None,
+        stage: EvolveStage | None = None,
+    ) -> list[EvolveRunRecord]:
+        items = list(self._runs.values())
+        if runtime_key is not None:
+            items = [r for r in items if r.runtime_key == runtime_key]
+        if tenant_scope is not None:
+            items = [r for r in items if r.tenant_scope == tenant_scope]
+        if app_version is not None:
+            items = [r for r in items if r.app_version == app_version]
+        if stage is not None:
+            items = [r for r in items if r.stage == stage]
+        return items
+
+    async def list_runs(
+        self,
+        *,
+        runtime_key: str | None = None,
+        tenant_scope: str | None = None,
+        app_version: str | None = None,
+        stage: EvolveStage | None = None,
+        limit: int = 50,
+        offset: int = 0,
+    ) -> list[EvolveRunRecord]:
+        async with self._lock:
+            items = self._filter_runs_locked(
+                runtime_key=runtime_key,
+                tenant_scope=tenant_scope,
+                app_version=app_version,
+                stage=stage,
+            )
+        items.sort(key=lambda r: (r.started_at, r.evolve_run_id), reverse=True)
+        safe_offset = max(0, int(offset))
+        safe_limit = max(0, int(limit))
+        return items[safe_offset : safe_offset + safe_limit]
+
+    async def count_runs(
+        self,
+        *,
+        runtime_key: str | None = None,
+        tenant_scope: str | None = None,
+        app_version: str | None = None,
+        stage: EvolveStage | None = None,
+    ) -> int:
+        async with self._lock:
+            return len(
+                self._filter_runs_locked(
+                    runtime_key=runtime_key,
+                    tenant_scope=tenant_scope,
+                    app_version=app_version,
+                    stage=stage,
+                )
+            )
+
+
 __all__ = [
+    "InMemoryEvolveRunStore",
     "SUPERADMIN_ROLES",
     "default_is_superadmin",
     "extract_user_attributes",

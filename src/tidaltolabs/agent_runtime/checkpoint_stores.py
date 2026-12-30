@@ -15,6 +15,7 @@ from typing import Any, Literal
 
 from tidaltolabs.agent_runtime._checkpoint_lease_cache import CheckpointLeaseCache
 from tidaltolabs.agent_runtime._checkpoint_store_helpers import (
+    InMemoryEvolveRunStore,
     default_is_superadmin,
     extract_user_attributes,
     extract_user_id,
@@ -28,15 +29,13 @@ from tidaltolabs.agent_runtime.checkpoint_ports import (
     CheckpointRecord,
     CheckpointStatus,
     CheckpointStore,
-    EvolveRunRecord,
-    EvolveStage,
     PinnedCheckpointRef,
     RuntimeRoutingPolicy,
     extract_user_roles,
+    is_checkpoint_epoch_compatible,
     match_canary_rule,
     validate_checkpoint_id,
     validate_runtime_key,
-    validate_safe_identifier,
     validate_tenant_scope,
 )
 from tidaltolabs.agent_runtime.errors import (
@@ -441,100 +440,11 @@ class StaticDirectoryCheckpointStore:
         )
 
 
-class InMemoryEvolveRunStore:
-    """内置零 DB 内存 `EvolveRunStore` 实现（线程/协程安全）。"""
-
-    def __init__(self) -> None:
-        self._lock = asyncio.Lock()
-        self._runs: dict[str, EvolveRunRecord] = {}
-
-    async def create_run(self, record: EvolveRunRecord) -> EvolveRunRecord:
-        async with self._lock:
-            if record.evolve_run_id in self._runs:
-                raise CheckpointConflictError(
-                    f"演进运行 {record.evolve_run_id} 已存在。",
-                    runtime_key=record.runtime_key,
-                )
-            self._runs[record.evolve_run_id] = record
-            return record
-
-    async def get_run(self, evolve_run_id: str) -> EvolveRunRecord | None:
-        eid = validate_safe_identifier(evolve_run_id, field_name="evolve_run_id")
-        async with self._lock:
-            return self._runs.get(eid)
-
-    async def update_run(self, record: EvolveRunRecord) -> EvolveRunRecord:
-        async with self._lock:
-            if record.evolve_run_id not in self._runs:
-                raise CheckpointNotFoundError(
-                    f"演进运行 {record.evolve_run_id} 不存在。",
-                    runtime_key=record.runtime_key,
-                )
-            self._runs[record.evolve_run_id] = record
-            return record
-
-    def _filter_runs_locked(
-        self,
-        *,
-        runtime_key: str | None = None,
-        tenant_scope: str | None = None,
-        app_version: str | None = None,
-        stage: EvolveStage | None = None,
-    ) -> list[EvolveRunRecord]:
-        items = list(self._runs.values())
-        if runtime_key is not None:
-            items = [r for r in items if r.runtime_key == runtime_key]
-        if tenant_scope is not None:
-            items = [r for r in items if r.tenant_scope == tenant_scope]
-        if app_version is not None:
-            items = [r for r in items if r.app_version == app_version]
-        if stage is not None:
-            items = [r for r in items if r.stage == stage]
-        return items
-
-    async def list_runs(
-        self,
-        *,
-        runtime_key: str | None = None,
-        tenant_scope: str | None = None,
-        app_version: str | None = None,
-        stage: EvolveStage | None = None,
-        limit: int = 50,
-        offset: int = 0,
-    ) -> list[EvolveRunRecord]:
-        async with self._lock:
-            items = self._filter_runs_locked(
-                runtime_key=runtime_key,
-                tenant_scope=tenant_scope,
-                app_version=app_version,
-                stage=stage,
-            )
-        items.sort(key=lambda r: (r.started_at, r.evolve_run_id), reverse=True)
-        safe_offset = max(0, int(offset))
-        safe_limit = max(0, int(limit))
-        return items[safe_offset : safe_offset + safe_limit]
-
-    async def count_runs(
-        self,
-        *,
-        runtime_key: str | None = None,
-        tenant_scope: str | None = None,
-        app_version: str | None = None,
-        stage: EvolveStage | None = None,
-    ) -> int:
-        async with self._lock:
-            return len(
-                self._filter_runs_locked(
-                    runtime_key=runtime_key,
-                    tenant_scope=tenant_scope,
-                    app_version=app_version,
-                    stage=stage,
-                )
-            )
+_VALID_EPOCH_MISMATCH_POLICIES: frozenset[str] = frozenset({"fallback", "allow", "error"})
 
 
 class DefaultCheckpointResolver:
-    """默认 `CheckpointResolver` 实现：支持超管显式覆盖鉴权、灰度分流、租约缓存与故障回落。"""
+    """默认 `CheckpointResolver` 实现：支持超管显式覆盖鉴权、灰度分流、世代守卫、租约缓存与故障回落。"""
 
     def __init__(
         self,
@@ -545,16 +455,53 @@ class DefaultCheckpointResolver:
         cache: CheckpointLeaseCache[CheckpointRecord] | None = None,
         fallback_checkpoint_id: str = BUILTIN_FALLBACK_CHECKPOINT_ID,
         fallback_sha256: str = BUILTIN_FALLBACK_SHA256,
+        current_app_base_commit: str | None = None,
+        current_app_version: str | None = None,
+        epoch_mismatch_policy: Literal["fallback", "allow", "error"] = "fallback",
+        allow_cross_epoch_explicit: bool = False,
     ) -> None:
+        if epoch_mismatch_policy not in _VALID_EPOCH_MISMATCH_POLICIES:
+            raise ValueError(
+                f"非法的 epoch_mismatch_policy: {epoch_mismatch_policy!r}，"
+                "仅支持 'fallback' / 'allow' / 'error'。"
+            )
         self.store = store
         self._is_superadmin = is_superadmin or default_is_superadmin
         self._role_extractor = role_extractor
         self.cache: CheckpointLeaseCache[CheckpointRecord] = cache or CheckpointLeaseCache()
         self.fallback_checkpoint_id = validate_checkpoint_id(fallback_checkpoint_id)
         self.fallback_sha256 = fallback_sha256
+        self.current_app_base_commit = current_app_base_commit
+        self.current_app_version = current_app_version
+        self.epoch_mismatch_policy: Literal["fallback", "allow", "error"] = epoch_mismatch_policy
+        self.allow_cross_epoch_explicit = bool(allow_cross_epoch_explicit)
 
-    def build_fallback_ref(self, runtime_key: str, *, tenant_scope: str = "global") -> PinnedCheckpointRef:
-        """构造存储故障或未配置基线时的确定性 `builtin_fallback` 引用。"""
+    def is_superadmin(self, ctx: Any) -> bool:
+        """判定请求上下文主体是否具备超管权限。"""
+        return bool(self._is_superadmin(ctx))
+
+    def lease(
+        self,
+        runtime_key: str,
+        checkpoint_id: str,
+        *,
+        tenant_scope: str = "global",
+    ) -> CheckpointRecord | None:
+        """从本地租约缓存读取已缓存的 Checkpoint 记录（未命中返回 `None`）。"""
+        rk = validate_runtime_key(runtime_key)
+        cid = validate_checkpoint_id(checkpoint_id)
+        ts = validate_tenant_scope(tenant_scope)
+        return self.cache.peek(self._cache_key(rk, ts, cid))
+
+    def build_fallback_ref(
+        self,
+        runtime_key: str,
+        *,
+        tenant_scope: str = "global",
+        fallback_reason: str | None = None,
+        stale_epoch_checkpoint_id: str | None = None,
+    ) -> PinnedCheckpointRef:
+        """构造存储故障、世代不兼容或未配置基线时的确定性 `builtin_fallback` 引用。"""
         return PinnedCheckpointRef(
             runtime_key=runtime_key,
             checkpoint_id=self.fallback_checkpoint_id,
@@ -563,6 +510,46 @@ class DefaultCheckpointResolver:
             source="builtin_fallback",
             record=None,
             is_fallback=True,
+            fallback_reason=fallback_reason,
+            stale_epoch_checkpoint_id=stale_epoch_checkpoint_id,
+        )
+
+    def _apply_epoch_guard(
+        self,
+        rec: CheckpointRecord,
+        *,
+        runtime_key: str,
+        tenant_scope: str,
+    ) -> PinnedCheckpointRef | None:
+        """按配置的世代守卫策略核验候选 Checkpoint；返回非 `None` 表示熔断回落。"""
+        compat = is_checkpoint_epoch_compatible(
+            rec,
+            current_app_base_commit=self.current_app_base_commit,
+            current_app_version=self.current_app_version,
+        )
+        if compat is not False:
+            return None
+        if self.epoch_mismatch_policy == "allow":
+            return None
+        if self.epoch_mismatch_policy == "error":
+            raise CheckpointConflictError(
+                f"Checkpoint {rec.checkpoint_id} 与当前应用世代不兼容（app_version={rec.app_version!r}, "
+                f"app_base_commit={rec.app_base_commit!r}）。",
+                runtime_key=runtime_key,
+                checkpoint_id=rec.checkpoint_id,
+                code="CHECKPOINT_STALE_EPOCH",
+                status_code=409,
+            )
+        logger.warning(
+            "Checkpoint 世代不兼容，熔断回落 builtin_fallback runtime_key=%s checkpoint_id=%s",
+            runtime_key,
+            rec.checkpoint_id,
+        )
+        return self.build_fallback_ref(
+            runtime_key,
+            tenant_scope=tenant_scope,
+            fallback_reason="epoch_mismatch",
+            stale_epoch_checkpoint_id=rec.checkpoint_id,
         )
 
     @staticmethod
@@ -599,13 +586,17 @@ class DefaultCheckpointResolver:
                     norm_explicit,
                     exc_info=True,
                 )
-                return self.build_fallback_ref(rk, tenant_scope=ts)
+                return self.build_fallback_ref(rk, tenant_scope=ts, fallback_reason="store_error")
             if rec is None:
                 raise CheckpointNotFoundError(
                     f"显式指定的 Checkpoint {norm_explicit} 不存在。",
                     runtime_key=rk,
                     checkpoint_id=norm_explicit,
                 )
+            if not self.allow_cross_epoch_explicit:
+                fallback_ref = self._apply_epoch_guard(rec, runtime_key=rk, tenant_scope=ts)
+                if fallback_ref is not None:
+                    return fallback_ref
             self.cache.put_if_changed(
                 self._cache_key(rk, ts, rec.checkpoint_id),
                 rec,
@@ -624,7 +615,7 @@ class DefaultCheckpointResolver:
         try:
             policy = await self.store.get_routing(rk, tenant_scope=ts)
             if policy is None:
-                return self.build_fallback_ref(rk, tenant_scope=ts)
+                return self.build_fallback_ref(rk, tenant_scope=ts, fallback_reason="missing_policy")
             target_id = policy.active_checkpoint_id
             source: Literal["canary", "active"] = "active"
             user_id = extract_user_id(ctx)
@@ -658,7 +649,10 @@ class DefaultCheckpointResolver:
                     rk,
                     target_id,
                 )
-                return self.build_fallback_ref(rk, tenant_scope=ts)
+                return self.build_fallback_ref(rk, tenant_scope=ts, fallback_reason="missing_record")
+            fallback_ref = self._apply_epoch_guard(rec, runtime_key=rk, tenant_scope=ts)
+            if fallback_ref is not None:
+                return fallback_ref
             self.cache.put_if_changed(
                 self._cache_key(rk, ts, rec.checkpoint_id),
                 rec,
@@ -673,16 +667,23 @@ class DefaultCheckpointResolver:
                 record=rec,
                 is_fallback=False,
             )
+        except CheckpointConflictError:
+            raise
         except Exception:
             logger.warning(
                 "读取 CheckpointStore 异常，自动回落 builtin_fallback runtime_key=%s",
                 rk,
                 exc_info=True,
             )
-            return self.build_fallback_ref(rk, tenant_scope=ts)
+            return self.build_fallback_ref(rk, tenant_scope=ts, fallback_reason="store_error")
 
-    async def verify_pinned_checkpoint(self, pinned: PinnedCheckpointRef) -> CheckpointRecord:
-        """校验已锁定（Pin-on-Ingress）引用在存储中仍存在且内容 SHA-256 未被篡改。"""
+    async def verify_pinned_checkpoint(
+        self,
+        pinned: PinnedCheckpointRef,
+        *,
+        check_epoch: bool = False,
+    ) -> CheckpointRecord:
+        """校验已锁定（Pin-on-Ingress）引用在存储中仍存在、摘要未篡改（可选校验世代兼容）。"""
         if pinned.is_fallback or pinned.checkpoint_id == BUILTIN_FALLBACK_CHECKPOINT_ID:
             raise CheckpointNotFoundError(
                 "builtin_fallback 占位引用无法校验存储中的实体 Checkpoint 记录。",
@@ -706,6 +707,20 @@ class DefaultCheckpointResolver:
                 runtime_key=pinned.runtime_key,
                 checkpoint_id=pinned.checkpoint_id,
             )
+        if check_epoch:
+            compat = is_checkpoint_epoch_compatible(
+                rec,
+                current_app_base_commit=self.current_app_base_commit,
+                current_app_version=self.current_app_version,
+            )
+            if compat is False:
+                raise CheckpointConflictError(
+                    f"锁定的 Checkpoint {pinned.checkpoint_id} 与当前应用世代不兼容。",
+                    runtime_key=pinned.runtime_key,
+                    checkpoint_id=pinned.checkpoint_id,
+                    code="CHECKPOINT_STALE_EPOCH",
+                    status_code=409,
+                )
         return rec
 
 

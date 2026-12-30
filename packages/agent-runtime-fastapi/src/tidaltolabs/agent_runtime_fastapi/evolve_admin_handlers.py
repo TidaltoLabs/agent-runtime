@@ -23,6 +23,8 @@ from tidaltolabs.agent_runtime import (
     EvolveRunRecord,
     EvolveRunStore,
     EvolveStage,
+    JobDispatcherPort,
+    JobDispatchSpec,
     RuntimeRoutingPolicy,
     validate_tenant_scope,
 )
@@ -69,6 +71,9 @@ class EvolveAdminHandlers:
         checkpoint_archiver: CheckpointArchiver | None = None,
         trigger_evolve_run: Callable[..., Any] | None = None,
         cancel_evolve_run: Callable[..., Any] | None = None,
+        job_dispatcher: JobDispatcherPort | None = None,
+        current_app_base_commit: str | None = None,
+        current_app_version: str | None = None,
         leak_markers: tuple[str, ...] = (),
         service: CheckpointAdminService | None = None,
     ) -> None:
@@ -80,6 +85,8 @@ class EvolveAdminHandlers:
             archive_base_dir=archive_base_dir,
             checkpoint_archiver=checkpoint_archiver,
             leak_markers=leak_markers,
+            current_app_base_commit=current_app_base_commit,
+            current_app_version=current_app_version,
         )
         self.checkpoint_store = self.service.checkpoint_store
         self.evolve_run_store = self.service.evolve_run_store
@@ -88,6 +95,7 @@ class EvolveAdminHandlers:
         self.checkpoint_archiver = self.service.checkpoint_archiver
         self._trigger_evolve_run = trigger_evolve_run
         self._cancel_evolve_run = cancel_evolve_run
+        self._job_dispatcher = job_dispatcher
         self._leak_markers = self.service.inspector.leak_markers
 
     async def list_checkpoints_page(
@@ -151,6 +159,8 @@ class EvolveAdminHandlers:
                 archive_sha256=res.archive_sha256,
                 surface_file_count=res.surface_file_count,
                 patch_count=res.patch_count,
+                epoch_compatible=res.record.epoch_compatible,
+                stale_epoch=res.record.stale_epoch,
             )
 
     async def get_checkpoint_inspection(
@@ -274,6 +284,8 @@ class EvolveAdminHandlers:
                 canary_rules=body.canary_rules,
                 updated_by=body.updated_by,
                 admin_actor=admin_actor,
+                force_override=body.force_override,
+                reason=body.reason,
             )
 
     async def list_evolve_runs_page(
@@ -323,36 +335,56 @@ class EvolveAdminHandlers:
         *,
         admin_actor: str | None = None,
     ) -> Any:
-        """触发一次 Harness² 演进任务（未注入回调时返回 HTTP 501）。"""
+        """触发一次 Harness² 演进任务（优先显式回调，其次委托 `job_dispatcher`，均未注入返 501）。"""
         async with domain_error_boundary():
-            if self._trigger_evolve_run is None:
+            if self._trigger_evolve_run is None and self._job_dispatcher is None:
                 raise http_error(501, "EVOLVE_TRIGGER_NOT_CONFIGURED", "当前实例未注入 trigger_evolve_run 回调。")
             rk = self.service.resolve_runtime_key(body.runtime_key, required=True)
             assert rk is not None
             ts = validate_tenant_scope(body.tenant_scope)
-            norm_body = body.model_copy(update={"runtime_key": rk, "tenant_scope": ts})
-            res = self._trigger_evolve_run(norm_body, admin_actor=admin_actor)
-            return await res if inspect.isawaitable(res) else res
+            if self._trigger_evolve_run is not None:
+                norm_body = body.model_copy(update={"runtime_key": rk, "tenant_scope": ts})
+                res = self._trigger_evolve_run(norm_body, admin_actor=admin_actor)
+                return await res if inspect.isawaitable(res) else res
+            assert self._job_dispatcher is not None
+            ref = await self._job_dispatcher.dispatch(
+                JobDispatchSpec(
+                    runtime_key=rk,
+                    tenant_scope=ts,
+                    app_version=body.app_version,
+                    base_checkpoint_id=body.base_checkpoint_id,
+                    trigger_source=body.trigger_source,
+                    reason=body.reason,
+                    requested_by=admin_actor,
+                    options=dict(body.options),
+                )
+            )
+            return ref.to_payload()
 
     async def cancel_evolve_run(
         self,
         evolve_run_id: str,
         *,
         admin_actor: str | None = None,
+        reason: str | None = None,
     ) -> CancelEvolveRunResponse:
-        """取消一次正在运行的演进任务（未注入回调时返回 HTTP 501）。"""
+        """取消一次正在运行的演进任务（优先显式回调，其次委托 `job_dispatcher`，均未注入返 501）。"""
         async with domain_error_boundary():
-            if self._cancel_evolve_run is None:
+            if self._cancel_evolve_run is None and self._job_dispatcher is None:
                 raise http_error(501, "EVOLVE_CANCEL_NOT_CONFIGURED", "当前实例未注入 cancel_evolve_run 回调。")
-            res = self._cancel_evolve_run(evolve_run_id, admin_actor=admin_actor)
-            out = await res if inspect.isawaitable(res) else res
-            if isinstance(out, CancelEvolveRunResponse):
-                return out
-            if isinstance(out, bool):
-                return CancelEvolveRunResponse(evolve_run_id=evolve_run_id, cancelled=out)
-            if isinstance(out, Mapping):
-                return CancelEvolveRunResponse.model_validate(dict(out))
-            return CancelEvolveRunResponse(evolve_run_id=evolve_run_id, cancelled=bool(out))
+            if self._cancel_evolve_run is not None:
+                res = self._cancel_evolve_run(evolve_run_id, admin_actor=admin_actor)
+                out = await res if inspect.isawaitable(res) else res
+                if isinstance(out, CancelEvolveRunResponse):
+                    return out
+                if isinstance(out, bool):
+                    return CancelEvolveRunResponse(evolve_run_id=evolve_run_id, cancelled=out)
+                if isinstance(out, Mapping):
+                    return CancelEvolveRunResponse.model_validate(dict(out))
+                return CancelEvolveRunResponse(evolve_run_id=evolve_run_id, cancelled=bool(out))
+            assert self._job_dispatcher is not None
+            cancelled = await self._job_dispatcher.cancel(evolve_run_id, reason=reason)
+            return CancelEvolveRunResponse(evolve_run_id=evolve_run_id, cancelled=bool(cancelled))
 
 
 __all__ = [

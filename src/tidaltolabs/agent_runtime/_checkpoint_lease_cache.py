@@ -134,6 +134,15 @@ class CheckpointLeaseCache(Generic[_ValueT]):
             self._retire_entry_locked(old)
             return True
 
+    def peek(self, key: str) -> _ValueT | None:
+        """非阻塞读取活跃槽位当前值（不递增租约计数，命中时刷新 LRU）。"""
+        with self._lock:
+            entry = self._entries.get(key)
+            if entry is None:
+                return None
+            self._entries.move_to_end(key)
+            return entry.value
+
     def acquire_handle(self, key: str, factory: Callable[[], _ValueT] | None = None) -> _LeaseEntry[_ValueT]:
         """获取指定键的租约句柄（调用方必须在 `try/finally` 中配对调用 `release_handle`）。"""
         with self._lock:

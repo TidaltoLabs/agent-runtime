@@ -61,16 +61,27 @@ class UpdateRoutingBody(_CamelModel):
     active_checkpoint_id: str = Field(min_length=1)
     canary_rules: list[CanaryRoutingRule] = Field(default_factory=list)
     updated_by: str | None = None
+    force_override: bool = False
+    reason: str | None = None
+
+    @model_validator(mode="after")
+    def _validate_force_override_reason(self) -> UpdateRoutingBody:
+        """跨世代强制覆写（forceOverride=true）时必须填写非空 reason。"""
+        if self.force_override and not (self.reason or "").strip():
+            raise ValueError("forceOverride 为 true 时必须提供非空 reason。")
+        return self
 
 
 class CheckpointDetailResponse(_CamelModel):
-    """单个 Checkpoint 详情响应体（附带归档可用性与资产统计摘要）。"""
+    """单个 Checkpoint 详情响应体（附带归档可用性、资产统计与世代兼容摘要）。"""
 
     record: CheckpointRecord
     archive_available: bool = False
     archive_sha256: str | None = None
     surface_file_count: int = 0
     patch_count: int = 0
+    epoch_compatible: bool | None = None
+    stale_epoch: bool | None = None
 
 
 class CheckpointInspectionResponse(_CamelModel):

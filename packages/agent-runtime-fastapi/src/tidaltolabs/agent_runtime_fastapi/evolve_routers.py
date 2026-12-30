@@ -23,6 +23,7 @@ from tidaltolabs.agent_runtime import (
     EvolveRunStore,
     EvolveStage,
     EvolveStateStore,
+    JobDispatcherPort,
     RuntimeRoutingPolicy,
 )
 
@@ -194,6 +195,9 @@ def create_evolve_admin_router(
     checkpoint_archiver: CheckpointArchiver | None = None,
     trigger_evolve_run: Callable[..., Any] | None = None,
     cancel_evolve_run: Callable[..., Any] | None = None,
+    job_dispatcher: JobDispatcherPort | None = None,
+    current_app_base_commit: str | None = None,
+    current_app_version: str | None = None,
     leak_markers: tuple[str, ...] = (),
     admin_display_name_extractor: Callable[[Any], str | None] | None = None,
     response_wrapper: Callable[[Any], Any] | None = None,
@@ -211,6 +215,9 @@ def create_evolve_admin_router(
         checkpoint_archiver=checkpoint_archiver,
         trigger_evolve_run=trigger_evolve_run,
         cancel_evolve_run=cancel_evolve_run,
+        job_dispatcher=job_dispatcher,
+        current_app_base_commit=current_app_base_commit,
+        current_app_version=current_app_version,
         leak_markers=leak_markers,
     )
     _rm, _wrap = _make_wrapper(response_wrapper)
@@ -345,9 +352,16 @@ def create_evolve_admin_router(
     @router.post("/evolve/runs/{evolve_run_id}/cancel", response_model=_rm(CancelEvolveRunResponse))
     async def cancel_evolve_run_endpoint(
         evolve_run_id: str,
+        reason: str | None = Query(default=None),
         admin: Any = admin_dep,
     ) -> Any:
-        return await _wrap(await handlers.cancel_evolve_run(evolve_run_id, admin_actor=_extract_actor_name(admin)))
+        return await _wrap(
+            await handlers.cancel_evolve_run(
+                evolve_run_id,
+                admin_actor=_extract_actor_name(admin),
+                reason=reason,
+            )
+        )
 
     return router
 

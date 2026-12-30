@@ -29,7 +29,12 @@ from tidaltolabs.agent_runtime._evolve_service_helpers import (
     ReviewFeedbackRecord,
     WorkerCheckpointRegisterInput,
     WorkerRunEventInput,
+    annotate_checkpoint_epoch,
     as_utc,
+    collect_review_feedback,
+    evaluate_routing_epoch,
+    find_stale_epoch_checkpoint_ids,
+    has_epoch_config,
     merge_evolve_eval_summary,
     parse_iso_since,
     validate_external_archive_uri,
@@ -88,9 +93,13 @@ class CheckpointAdminService:
         checkpoint_archiver: CheckpointArchiver | None = None,
         leak_markers: Sequence[str] = (),
         inspector: CheckpointInspector | None = None,
+        current_app_base_commit: str | None = None,
+        current_app_version: str | None = None,
     ) -> None:
         self.checkpoint_store = checkpoint_store
         self.evolve_run_store = evolve_run_store
+        self.current_app_base_commit = current_app_base_commit
+        self.current_app_version = current_app_version
         self.default_runtime_key = (
             validate_runtime_key(default_runtime_key) if default_runtime_key else None
         )
@@ -166,6 +175,18 @@ class CheckpointAdminService:
                 app_version=app_version,
             )
             has_more = (offset + len(items)) < total
+        if has_epoch_config(
+            current_app_base_commit=self.current_app_base_commit,
+            current_app_version=self.current_app_version,
+        ):
+            items = [
+                annotate_checkpoint_epoch(
+                    rec,
+                    current_app_base_commit=self.current_app_base_commit,
+                    current_app_version=self.current_app_version,
+                )
+                for rec in items
+            ]
         return items, total, has_more
 
     async def get_checkpoint(
@@ -184,6 +205,11 @@ class CheckpointAdminService:
         rec = await store.get(rk, cid, tenant_scope=ts)
         if rec is None:
             raise CheckpointNotFoundError(f"Checkpoint {cid} 不存在。", runtime_key=rk, checkpoint_id=cid)
+        rec = annotate_checkpoint_epoch(
+            rec,
+            current_app_base_commit=self.current_app_base_commit,
+            current_app_version=self.current_app_version,
+        )
         archive_available = False
         if rec.archive_uri and self.archive_storage is not None:
             archive_available = await self.archive_storage.exists(rec.archive_uri)
@@ -348,7 +374,7 @@ class CheckpointAdminService:
         runtime_key: str | None = None,
         tenant_scope: str = "global",
     ) -> RuntimeRoutingPolicy:
-        """读取当前运行时路由与灰度策略。"""
+        """读取当前运行时路由与灰度策略（配置世代基准时综合标注 `active` 与全部 `canary`）。"""
         store = self._require_checkpoint_store()
         rk = self.resolve_runtime_key(runtime_key, required=True)
         assert rk is not None
@@ -356,7 +382,12 @@ class CheckpointAdminService:
         policy = await store.get_routing(rk, tenant_scope=ts)
         if policy is None:
             raise RuntimeErrorBase("ROUTING_NOT_FOUND", f"运行时 {rk} 尚未配置路由策略。", status_code=404)
-        return policy
+        return await evaluate_routing_epoch(
+            store,
+            policy,
+            current_app_base_commit=self.current_app_base_commit,
+            current_app_version=self.current_app_version,
+        )
 
     async def update_routing(
         self,
@@ -367,8 +398,12 @@ class CheckpointAdminService:
         canary_rules: Sequence[CanaryRoutingRule] = (),
         updated_by: str | None = None,
         admin_actor: str | None = None,
+        force_override: bool = False,
+        reason: str | None = None,
     ) -> RuntimeRoutingPolicy:
-        """更新运行时路由与灰度规则（强校验主指针与全部灰度目标均为可路由状态）。"""
+        """更新运行时路由与灰度规则（强校验状态与世代兼容；跨世代需 `force_override + reason`）。"""
+        if force_override and not (reason or "").strip():
+            raise RuntimeErrorBase("REASON_REQUIRED", "forceOverride=true 时必须填写非空 reason。", status_code=422)
         store = self._require_checkpoint_store()
         rk = self.resolve_runtime_key(runtime_key, required=True)
         assert rk is not None
@@ -383,6 +418,7 @@ class CheckpointAdminService:
                 f"目标 Checkpoint {cid} 当前状态为 {rec.status!r}，仅允许激活 approved/canary/active 状态。",
                 status_code=409,
             )
+        checked_records: list[CheckpointRecord] = [rec]
         for rule in canary_rules:
             rule_cid = validate_checkpoint_id(rule.checkpoint_id)
             rule_rec = rec if rule_cid == cid else await store.get(rk, rule_cid, tenant_scope=ts)
@@ -399,6 +435,21 @@ class CheckpointAdminService:
                     "仅允许激活 approved/canary/active 状态。",
                     status_code=409,
                 )
+            checked_records.append(rule_rec)
+        stale_ids = find_stale_epoch_checkpoint_ids(
+            checked_records,
+            current_app_base_commit=self.current_app_base_commit,
+            current_app_version=self.current_app_version,
+        )
+        if stale_ids and not force_override:
+            raise CheckpointConflictError(
+                f"路由目标 Checkpoint {', '.join(stale_ids)} 与当前应用世代不兼容；"
+                "如确需放行请显式设置 forceOverride=true 并填写 reason。",
+                runtime_key=rk,
+                checkpoint_id=stale_ids[0],
+                code="CHECKPOINT_STALE_EPOCH",
+                status_code=409,
+            )
         policy = RuntimeRoutingPolicy(
             runtime_key=rk,
             tenant_scope=ts,
@@ -406,7 +457,14 @@ class CheckpointAdminService:
             canary_rules=list(canary_rules),
             updated_by=admin_actor.strip() if (admin_actor and admin_actor.strip()) else updated_by,
         )
-        return await store.set_routing(policy)
+        saved = await store.set_routing(policy)
+        if has_epoch_config(
+            current_app_base_commit=self.current_app_base_commit,
+            current_app_version=self.current_app_version,
+        ):
+            compatible = not stale_ids
+            return saved.model_copy(update={"epoch_compatible": compatible, "stale_epoch": not compatible})
+        return saved
 
     async def list_evolve_runs_page(
         self,
@@ -695,48 +753,13 @@ class EvolveWorkerService:
         """翻页扫描并返回已产生人工审阅回执的 Checkpoint 列表（防大量 draft 淹没）。"""
         rk = validate_runtime_key(runtime_key) if runtime_key else None
         ts = validate_tenant_scope(tenant_scope) if tenant_scope else None
-        since_dt = parse_iso_since(since)
-        safe_limit = max(1, min(int(limit), 200))
-        page_size = 200
-        offset = 0
-        feedback: list[tuple[datetime, ReviewFeedbackRecord]] = []
-        while True:
-            batch = await self.checkpoint_store.list_checkpoints(
-                rk,
-                tenant_scope=ts,
-                limit=page_size,
-                offset=offset,
-            )
-            if not batch:
-                break
-            for rec in batch:
-                if rec.status not in REVIEWED_CHECKPOINT_STATUSES or rec.reviewed_at is None:
-                    continue
-                rev_dt = as_utc(rec.reviewed_at)
-                if rev_dt is None:
-                    continue
-                if since_dt is not None and rev_dt < since_dt:
-                    continue
-                feedback.append(
-                    (
-                        rev_dt,
-                        ReviewFeedbackRecord(
-                            runtime_key=rec.runtime_key,
-                            tenant_scope=rec.tenant_scope,
-                            checkpoint_id=rec.checkpoint_id,
-                            status=rec.status,
-                            review_note=rec.review_note,
-                            reviewed_by=rec.reviewed_by,
-                            reviewed_by_name=rec.reviewed_by_name,
-                            reviewed_at=rev_dt.isoformat(),
-                        ),
-                    )
-                )
-            if len(batch) < page_size:
-                break
-            offset += len(batch)
-        feedback.sort(key=lambda pair: (pair[0], pair[1].checkpoint_id))
-        return [item for _, item in feedback[:safe_limit]]
+        return await collect_review_feedback(
+            self.checkpoint_store,
+            runtime_key=rk,
+            tenant_scope=ts,
+            since=since,
+            limit=limit,
+        )
 
 
 __all__ = [

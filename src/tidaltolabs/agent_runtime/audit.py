@@ -207,11 +207,113 @@ async def record_tool_audits_batch(
     return results
 
 
+class _TurnAuditSubStore(Protocol):
+    async def record_turn_audit(self, record: TurnAuditRecord) -> TurnAuditRecord: ...
+
+    async def list_turn_audits(
+        self,
+        *,
+        user_id: str | int | None = None,
+        conversation_uid: str | None = None,
+        mode: str | None = None,
+        status: TurnAuditStatus | str | None = None,
+        limit: int = 50,
+        offset: int = 0,
+    ) -> list[TurnAuditRecord]: ...
+
+
+class _ToolAuditSubStore(Protocol):
+    async def record_tool_audit(self, record: ToolAuditRecord) -> ToolAuditRecord: ...
+
+    async def list_tool_audits(
+        self,
+        *,
+        user_id: str | int | None = None,
+        conversation_uid: str | None = None,
+        run_id: str | None = None,
+        mode: str | None = None,
+        status: ToolAuditStatus | str | None = None,
+        limit: int = 50,
+        offset: int = 0,
+    ) -> list[ToolAuditRecord]: ...
+
+
+class CompositeAuditStore:
+    """组合审计门面：将 TurnAudit（如 EmbeddedJsonAuditStore）与 ToolAudit 合成为标准 AuditStore。"""
+
+    def __init__(
+        self,
+        *,
+        turn_store: _TurnAuditSubStore,
+        tool_store: _ToolAuditSubStore,
+    ) -> None:
+        self._turn_store = turn_store
+        self._tool_store = tool_store
+
+    async def record_turn_audit(self, record: TurnAuditRecord) -> TurnAuditRecord:
+        """委托底层轮次审计适配器写入单条轮次审计记录。"""
+        return await self._turn_store.record_turn_audit(record)
+
+    async def record_tool_audit(self, record: ToolAuditRecord) -> ToolAuditRecord:
+        """委托底层工具审计适配器写入单条工具审计记录。"""
+        return await self._tool_store.record_tool_audit(record)
+
+    async def record_tool_audits_batch(
+        self,
+        records: Sequence[ToolAuditRecord],
+    ) -> list[ToolAuditRecord]:
+        """委托底层工具审计适配器批量写入工具审计记录（未实现批量方法时自动回退）。"""
+        return await record_tool_audits_batch(self._tool_store, records)
+
+    async def list_turn_audits(
+        self,
+        *,
+        user_id: str | int | None = None,
+        conversation_uid: str | None = None,
+        mode: str | None = None,
+        status: TurnAuditStatus | str | None = None,
+        limit: int = 50,
+        offset: int = 0,
+    ) -> list[TurnAuditRecord]:
+        """委托底层轮次审计适配器分页查询轮次审计列表。"""
+        return await self._turn_store.list_turn_audits(
+            user_id=user_id,
+            conversation_uid=conversation_uid,
+            mode=mode,
+            status=status,
+            limit=limit,
+            offset=offset,
+        )
+
+    async def list_tool_audits(
+        self,
+        *,
+        user_id: str | int | None = None,
+        conversation_uid: str | None = None,
+        run_id: str | None = None,
+        mode: str | None = None,
+        status: ToolAuditStatus | str | None = None,
+        limit: int = 50,
+        offset: int = 0,
+    ) -> list[ToolAuditRecord]:
+        """委托底层工具审计适配器分页查询工具审计列表。"""
+        return await self._tool_store.list_tool_audits(
+            user_id=user_id,
+            conversation_uid=conversation_uid,
+            run_id=run_id,
+            mode=mode,
+            status=status,
+            limit=limit,
+            offset=offset,
+        )
+
+
 __all__ = [
     "AuditQueryPort",
     "AuditSink",
     "AuditStore",
     "BatchToolAuditWritePort",
+    "CompositeAuditStore",
     "InMemoryAuditStore",
     "ToolAuditWritePort",
     "record_tool_audits_batch",

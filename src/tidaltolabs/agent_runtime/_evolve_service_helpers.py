@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import re
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import PurePosixPath
@@ -13,8 +13,12 @@ from urllib.parse import unquote, urlsplit
 from tidaltolabs.agent_runtime.checkpoint_archive_storage import validate_archive_key
 from tidaltolabs.agent_runtime.checkpoint_ports import (
     CheckpointOrigin,
+    CheckpointRecord,
     CheckpointStatus,
+    CheckpointStore,
     EvolveStage,
+    RuntimeRoutingPolicy,
+    is_checkpoint_epoch_compatible,
 )
 from tidaltolabs.agent_runtime.errors import CheckpointAccessError
 
@@ -156,6 +160,144 @@ def as_utc(dt: datetime | None) -> datetime | None:
     return dt.replace(tzinfo=timezone.utc) if dt.tzinfo is None else dt.astimezone(timezone.utc)
 
 
+def has_epoch_config(
+    *,
+    current_app_base_commit: str | None = None,
+    current_app_version: str | None = None,
+) -> bool:
+    """判定是否已启用代码世代守卫（任一非空白 commit/version 即视为启用）。"""
+    return bool((current_app_base_commit or "").strip() or (current_app_version or "").strip())
+
+
+def annotate_checkpoint_epoch(
+    record: CheckpointRecord,
+    *,
+    current_app_base_commit: str | None = None,
+    current_app_version: str | None = None,
+) -> CheckpointRecord:
+    """在配置了 `current_app_*` 时计算并回填 Checkpoint 的非持久化世代兼容字段。"""
+    compat = is_checkpoint_epoch_compatible(
+        record,
+        current_app_base_commit=current_app_base_commit,
+        current_app_version=current_app_version,
+    )
+    if compat is None:
+        return record
+    return record.model_copy(update={"epoch_compatible": compat, "stale_epoch": not compat})
+
+
+async def evaluate_routing_epoch(
+    store: CheckpointStore,
+    policy: RuntimeRoutingPolicy,
+    *,
+    current_app_base_commit: str | None = None,
+    current_app_version: str | None = None,
+) -> RuntimeRoutingPolicy:
+    """综合校验路由策略主指针与全部灰度目标的世代兼容状态（任一跨世代或缺失均判不兼容）。"""
+    if not has_epoch_config(
+        current_app_base_commit=current_app_base_commit,
+        current_app_version=current_app_version,
+    ):
+        return policy
+    target_ids = [policy.active_checkpoint_id, *(r.checkpoint_id for r in policy.canary_rules)]
+    seen: set[str] = set()
+    compatible = True
+    for cid in target_ids:
+        if cid in seen:
+            continue
+        seen.add(cid)
+        rec = await store.get(policy.runtime_key, cid, tenant_scope=policy.tenant_scope)
+        if rec is None or is_checkpoint_epoch_compatible(
+            rec,
+            current_app_base_commit=current_app_base_commit,
+            current_app_version=current_app_version,
+        ) is False:
+            compatible = False
+            break
+    return policy.model_copy(update={"epoch_compatible": compatible, "stale_epoch": not compatible})
+
+
+def find_stale_epoch_checkpoint_ids(
+    records: Sequence[CheckpointRecord],
+    *,
+    current_app_base_commit: str | None = None,
+    current_app_version: str | None = None,
+) -> list[str]:
+    """返回候选记录集合中与当前应用世代不兼容的 checkpoint_id（去重保序）。"""
+    if not has_epoch_config(
+        current_app_base_commit=current_app_base_commit,
+        current_app_version=current_app_version,
+    ):
+        return []
+    stale: list[str] = []
+    seen: set[str] = set()
+    for rec in records:
+        if rec.checkpoint_id in seen:
+            continue
+        compat = is_checkpoint_epoch_compatible(
+            rec,
+            current_app_base_commit=current_app_base_commit,
+            current_app_version=current_app_version,
+        )
+        if compat is False:
+            seen.add(rec.checkpoint_id)
+            stale.append(rec.checkpoint_id)
+    return stale
+
+
+async def collect_review_feedback(
+    checkpoint_store: CheckpointStore,
+    *,
+    runtime_key: str | None = None,
+    tenant_scope: str | None = "global",
+    since: str | None = None,
+    limit: int = 50,
+) -> list[ReviewFeedbackRecord]:
+    """翻页扫描并返回已产生人工审阅回执的 Checkpoint 列表（防大量 draft 淹没）。"""
+    since_dt = parse_iso_since(since)
+    safe_limit = max(1, min(int(limit), 200))
+    page_size = 200
+    offset = 0
+    feedback: list[tuple[datetime, ReviewFeedbackRecord]] = []
+    while True:
+        batch = await checkpoint_store.list_checkpoints(
+            runtime_key,
+            tenant_scope=tenant_scope,
+            limit=page_size,
+            offset=offset,
+        )
+        if not batch:
+            break
+        for rec in batch:
+            if rec.status not in REVIEWED_CHECKPOINT_STATUSES or rec.reviewed_at is None:
+                continue
+            rev_dt = as_utc(rec.reviewed_at)
+            if rev_dt is None:
+                continue
+            if since_dt is not None and rev_dt < since_dt:
+                continue
+            feedback.append(
+                (
+                    rev_dt,
+                    ReviewFeedbackRecord(
+                        runtime_key=rec.runtime_key,
+                        tenant_scope=rec.tenant_scope,
+                        checkpoint_id=rec.checkpoint_id,
+                        status=rec.status,
+                        review_note=rec.review_note,
+                        reviewed_by=rec.reviewed_by,
+                        reviewed_by_name=rec.reviewed_by_name,
+                        reviewed_at=rev_dt.isoformat(),
+                    ),
+                )
+            )
+        if len(batch) < page_size:
+            break
+        offset += len(batch)
+    feedback.sort(key=lambda pair: (pair[0], pair[1].checkpoint_id))
+    return [item for _, item in feedback[:safe_limit]]
+
+
 def parse_iso_since(raw: str | None) -> datetime | None:
     """将 ISO-8601 时间戳（支持 `Z` 与时区偏移）解析为 UTC `datetime`。"""
     if not raw or not raw.strip():
@@ -261,7 +403,12 @@ __all__ = [
     "WORKER_COMPLETION_EVOLVE_STAGES",
     "WorkerCheckpointRegisterInput",
     "WorkerRunEventInput",
+    "annotate_checkpoint_epoch",
     "as_utc",
+    "collect_review_feedback",
+    "evaluate_routing_epoch",
+    "find_stale_epoch_checkpoint_ids",
+    "has_epoch_config",
     "merge_evolve_eval_summary",
     "parse_iso_since",
     "validate_external_archive_uri",

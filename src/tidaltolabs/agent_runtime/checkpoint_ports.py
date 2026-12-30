@@ -152,6 +152,9 @@ class CheckpointRecord(BaseModel):
     reviewed_by_name: str | None = None
     reviewed_at: datetime | None = None
     created_at: datetime = Field(default_factory=utc_now)
+    # 非持久化运行态世代兼容注解（零 DDL；仅在配置 current_app_* 时填充）
+    epoch_compatible: bool | None = None
+    stale_epoch: bool | None = None
 
     @field_validator("archive_sha256")
     @classmethod
@@ -355,6 +358,9 @@ class RuntimeRoutingPolicy(BaseModel):
     canary_rules: list[CanaryRoutingRule] = Field(default_factory=list)
     updated_by: str | None = None
     updated_at: datetime = Field(default_factory=utc_now)
+    # 非持久化运行态世代兼容注解（零 DDL；综合评估 active 与全部 canary 目标）
+    epoch_compatible: bool | None = None
+    stale_epoch: bool | None = None
 
     @field_validator("runtime_key")
     @classmethod
@@ -417,6 +423,35 @@ class EvolveRunRecord(BaseModel):
         return validate_tenant_scope(value)
 
 
+def is_checkpoint_epoch_compatible(
+    record: CheckpointRecord,
+    *,
+    current_app_base_commit: str | None = None,
+    current_app_version: str | None = None,
+) -> bool | None:
+    """判定 Checkpoint 与当前宿主应用代码世代是否兼容。
+
+    语义：
+    - `current_app_base_commit` 与 `current_app_version` 均未设或纯空白时返回 `None`（未启用守卫）；
+    - 仅设 commit 时严格比对 `record.app_base_commit.strip()`（记录为空串 Fail-Closed 返回 `False`）；
+    - 仅设 version 时严格比对 `record.app_version.strip()`（记录为空串 Fail-Closed 返回 `False`）；
+    - 两者均设时须同时匹配。
+    """
+    exp_commit = (current_app_base_commit or "").strip()
+    exp_version = (current_app_version or "").strip()
+    if not exp_commit and not exp_version:
+        return None
+    if exp_commit:
+        rec_commit = (record.app_base_commit or "").strip()
+        if not rec_commit or rec_commit != exp_commit:
+            return False
+    if exp_version:
+        rec_version = (record.app_version or "").strip()
+        if not rec_version or rec_version != exp_version:
+            return False
+    return True
+
+
 @dataclass(frozen=True, slots=True)
 class PinnedCheckpointRef:
     """单轮入口解析并焊死（Pin-on-Ingress）的 Checkpoint 溯源引用。"""
@@ -428,6 +463,8 @@ class PinnedCheckpointRef:
     source: Literal["explicit", "canary", "active", "pinned_resume", "builtin_fallback"] = "active"
     record: CheckpointRecord | None = None
     is_fallback: bool = False
+    fallback_reason: str | None = None
+    stale_epoch_checkpoint_id: str | None = None
 
     def to_metadata_dict(self) -> dict[str, str]:
         """导出协议统一的 camelCase 三元组溯源字段。"""
@@ -509,6 +546,16 @@ class CheckpointResolver(Protocol):
 
     async def verify_pinned_checkpoint(self, pinned: PinnedCheckpointRef) -> CheckpointRecord: ...
 
+    def is_superadmin(self, ctx: Any) -> bool: ...
+
+    def lease(
+        self,
+        runtime_key: str,
+        checkpoint_id: str,
+        *,
+        tenant_scope: str = "global",
+    ) -> CheckpointRecord | None: ...
+
 
 @runtime_checkable
 class EvolveRunStore(Protocol):
@@ -580,6 +627,7 @@ __all__ = [
     "compute_bundle_sha256",
     "default_is_superadmin",
     "extract_user_roles",
+    "is_checkpoint_epoch_compatible",
     "match_canary_rule",
     "validate_checkpoint_id",
     "validate_runtime_key",

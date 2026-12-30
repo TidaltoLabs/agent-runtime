@@ -145,7 +145,7 @@ class CheckpointNotFoundError(RuntimeErrorBase):
 
 
 class CheckpointConflictError(RuntimeErrorBase):
-    """不可变 Checkpoint 发生冲突或重复写入不同内容摘要。"""
+    """不可变 Checkpoint 发生冲突、跨世代阻断或重复写入不同内容摘要。"""
 
     def __init__(
         self,
@@ -153,8 +153,10 @@ class CheckpointConflictError(RuntimeErrorBase):
         *,
         runtime_key: str | None = None,
         checkpoint_id: str | None = None,
+        code: str = "CHECKPOINT_CONFLICT",
+        status_code: int = 409,
     ) -> None:
-        super().__init__("CHECKPOINT_CONFLICT", message, status_code=409)
+        super().__init__(code, message, status_code=status_code)
         self.runtime_key = runtime_key
         self.checkpoint_id = checkpoint_id
 
